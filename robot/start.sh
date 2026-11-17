@@ -1,0 +1,73 @@
+#!/bin/bash
+# Start Pupper on the robot (./run_pupper.sh runs this for you, after its setup checks).
+#   robot/start.sh              robot stack, robot server, eyes, and the app full-screen on the robot
+#                               (its mic and speaker)
+#   robot/start.sh --no-kiosk   without the app on the robot's screen: open it from a laptop
+#                               through an SSH tunnel instead (for debugging)
+# Stop everything with robot/stop.sh.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(dirname "$HERE")
+LOG=/tmp/gemini-pupper; mkdir -p $LOG
+KEY_FILE=${GEMINI_KEY_FILE:-$HOME/.config/gemini-pupper/api_key}
+KIOSK=1; [ "${1:-}" = "--no-kiosk" ] && KIOSK=0  # --kiosk is still accepted: it is the default
+free_port() {  # stop whatever is serving port 8000 (an older robot server)
+  local pids; pids=$(ss -ltnpH "sport = :8000" 2>/dev/null | grep -oP "pid=\\K[0-9]+" | sort -u)
+  [ -n "$pids" ] && kill $pids 2>/dev/null && sleep 1
+  return 0
+}
+ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/install/local_setup.bash; export ROS_LOCALHOST_ONLY=1"
+
+[ -f "$REPO/web/dist/index.html" ] || { echo "Missing $REPO/web/dist: run robot/setup.sh first (it builds the web app)"; exit 1; }
+if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then
+  echo "Missing $KEY_FILE. Run robot/setup.sh, or create it with:  mkdir -p $(dirname $KEY_FILE) && (umask 077; cat > $KEY_FILE)"; exit 1
+fi
+
+if pgrep -f "[r]os2_control_node" >/dev/null; then
+  echo "[1/3] robot stack already running"
+else
+  echo "[1/3] starting robot stack (about a minute; log $LOG/robot.log)"
+  rm -f $LOG/controllers_ready
+  setsid nohup bash -c "$ROS; exec ros2 launch $HERE/launch/gemini_pupper.launch.py" > $LOG/robot.log 2>&1 < /dev/null &
+  # spawn_controllers.py writes this once gemini_walk and every trick controller is loaded
+  for i in $(seq 1 240); do [ -f $LOG/controllers_ready ] && break; sleep 1; done
+  if [ -f $LOG/controllers_ready ]; then echo "      $(cat $LOG/controllers_ready)"
+  else echo "      controllers still loading after 4 min; see $LOG/robot.log"; fi
+fi
+
+echo "[2/3] starting robot server on localhost:8000 (log $LOG/server.log)"
+pkill -f "[r]obot/server.py" 2>/dev/null; free_port
+setsid nohup bash -c "$ROS; cd $HERE && exec python3 -u $HERE/server.py" > $LOG/server.log 2>&1 < /dev/null &
+for i in $(seq 1 30); do curl -s -o /dev/null localhost:8000/health && break; sleep 1; done
+curl -s -o /dev/null localhost:8000/health || { echo "robot server did not start; see $LOG/server.log"; exit 1; }
+
+# Blind mode's eyes service, on the Pi: the object detector and the depth sense (vision/eyes.py),
+# about 1 Hz. Without it find only turns. Gemma (for things the detector can't name) goes through Google's API with the Gemini
+# key; PUPPER_EYES_GEMMA=off for detector and depth only. PUPPER_EYES=off skips this. Log: $LOG/eyes.log.
+pkill -f "[v]ision/eyes.py" 2>/dev/null
+GEMMA="--no-gemma"; [ "${PUPPER_EYES_GEMMA:-on}" != "off" ] && [ -s "$KEY_FILE" ] && GEMMA="--gemma-api-key-file $KEY_FILE"
+if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL" 2>/dev/null; then
+  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --depth-size 224 --fetch-depth-model --fetch-detector-model \
+    > $LOG/eyes.log 2>&1 < /dev/null &
+  for i in $(seq 1 20); do curl -s -o /dev/null localhost:8100/health && break; sleep 1; done
+  curl -s -o /dev/null localhost:8100/health && echo "      eyes: detector + depth on the Pi (log $LOG/eyes.log)" \
+    || echo "      eyes: not up yet; see $LOG/eyes.log"
+else
+  echo "      eyes: python3 -m pip install -r $REPO/vision/requirements.txt mediapipe  (blind mode can't see until then)"
+fi
+
+if [ $KIOSK = 0 ]; then
+  echo "[3/3] ready. From a laptop:  ssh -N -L 8000:localhost:8000 pi@<pupper>  then open http://localhost:8000"
+  exit 0
+fi
+echo "[3/3] opening the app on the robot's screen"
+export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0
+sudo -n systemctl stop pupper-gui 2>/dev/null
+pkill -f "[g]emini-pupper-kiosk" 2>/dev/null; pkill -f "[r]obot/kiosk.py" 2>/dev/null; sleep 1
+amixer -q sset Master 100% 2>/dev/null; wpctl set-volume @DEFAULT_SINK@ 1.0 2>/dev/null
+setsid nohup chromium --ozone-platform=wayland --disable-features=WebRtcAllowInputVolumeAdjustment --kiosk --noerrdialogs --disable-infobars --no-first-run \
+  --password-store=basic --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required \
+  --remote-debugging-port=9222 --user-data-dir=$HOME/.cache/gemini-pupper-kiosk http://localhost:8000 \
+  > $LOG/chromium.log 2>&1 < /dev/null &
+setsid nohup python3 -u $HERE/kiosk.py "$KEY_FILE" > $LOG/kiosk.log 2>&1 < /dev/null &
+sleep 12; tail -2 $LOG/kiosk.log
+echo "ready. Stop with robot/stop.sh"
