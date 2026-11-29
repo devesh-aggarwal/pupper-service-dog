@@ -498,6 +498,13 @@ def debug_tuning(req: TuningIn):
     return behaviors.set_stop_bottom(req.stop_bottom).as_dict()
 
 
+@app.post("/heard")
+def heard(text: str = Body(..., embed=True)):
+    """What Gemini heard the person say (the app's input transcript), for the live log. Moves nothing."""
+    log.info("heard %r", text[:300])
+    return {"success": True}
+
+
 @app.get("/health")
 def health():
     return {"status": "running", "tools": tools is not None}

@@ -68,7 +68,7 @@ fi
 wpctl set-volume @DEFAULT_AUDIO_SINK@ "$(awk "BEGIN{print $VOLUME/100}")" 2>/dev/null && echo "volume: $VOLUME%"
 
 # --- 4. start
-"$HERE/robot/start.sh" || { echo "start failed; see /tmp/gemini-pupper/*.log"; "$HERE/robot/stop.sh"; exit 1; }
+PUPPER_DETACH=1 "$HERE/robot/start.sh" || { echo "start failed; see /tmp/gemini-pupper/*.log"; "$HERE/robot/stop.sh"; exit 1; }
 echo "state: $(curl -s localhost:8000/system/mode)"
 cat <<'EOF'
 

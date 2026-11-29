@@ -249,7 +249,8 @@ def update_target(name: str, box: list | None, score: float = 1.0, source: str =
 def target_box(name: str) -> tuple[list, str, bool] | None:
     """The freshest box for ``name``: the eyes service's, else the COCO detector's.
     (box, source, bottom_known) or None. A detector's box always has a real bottom edge."""
-    if TARGET["box"] is not None and TARGET["name"] == name and time.time() - TARGET["time"] <= TARGET_FRESH_S:
+    if (TARGET["box"] is not None and TARGET["name"] == name and time.time() - TARGET["time"] <= TARGET_FRESH_S
+            and vision.standing_ok(name, TARGET["box"])):  # go get help: Gemma's box must be someone standing too
         return TARGET["box"], TARGET["source"] or "eyes", bool(TARGET.get("bottom_known", True))
     hit = vision.visible(name)
     if hit:

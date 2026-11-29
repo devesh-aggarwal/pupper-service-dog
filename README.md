@@ -49,6 +49,17 @@ By voice (or text, with `lab/chat.py`):
   an alarm for 5 seconds while its screen flashes red. With no "I'm okay", it says it is calling
   911 and their emergency contacts. **Nothing is really called: that part is only said.** See
   [Collapse watch](#collapse-watch).
+- **Call for help** (`call_for_help`): "Help, I fell", "I can't get up", "call 911". The person asks
+  themselves, so no camera check: the alarm and flashing HELP NEEDED screen, then CALLING 911 (only
+  said). "I'm okay" (`emergency_response`) stops it.
+- **Go get help** (`go_get_help`): someone who fell says "go get help". Pupper turns its back on them,
+  searches for someone **standing** (blind mode's `find` for `standing person`: only person boxes
+  taller than wide count, `vision.standing_ok`, so the person on the floor is never the one it fetches),
+  walks up to them and sounds its alarm with SOMEONE NEEDS HELP on the screen. Collapse watch stays
+  quiet meanwhile so it doesn't walk back. It moves on its own: clear floor, hand near the e-stop.
+- **Reminders** (`remind`, `lab/reminders.py`): "remind me to take my pills in 2 minutes". When due,
+  the screen turns red with it, Pupper beeps for 10 s and says it out loud. Nothing moves; a restart
+  forgets them.
 
 ## What's where
 
@@ -66,7 +77,8 @@ By voice (or text, with `lab/chat.py`):
 │   ├── vision.py        blind mode's senses: the eyes service's detector and depth, the obstacle rule
 │   ├── fisheye_geom.py  Lab 5's lens calibration: where in the world a pixel looks
 │   ├── debug_view.py    what the debug page (GET /debug) shows, and its STOP_BOTTOM tuning
-│   ├── collapse_watch.py  someone collapses in view: walk up, ask, alarm
+│   ├── collapse_watch.py  someone collapses in view: walk up, ask, alarm; call_for_help, go_get_help
+│   ├── reminders.py     remind: red screen, beep and said out loud when due
 │   ├── test.py          python3 lab/test.py      (tests on a fake robot: the lab's and every mode's)
 │   └── chat.py          python3 lab/chat.py      (talk to Gemini in text)
 ├── tricks/              one folder per trick (policy.json + trick.yaml)
@@ -150,6 +162,36 @@ square", "follow me", "I'm deaf" (then knock on a table).
 
 Debugging: `tail -f /tmp/gemini-pupper/server.log` (your `lab/` code) and
 `/tmp/gemini-pupper/robot.log` (ROS 2); `curl localhost:8000/system/mode` shows the real state.
+
+### With uv, and the Mac's mic as Pupper's mic
+
+Python packages go in a uv venv that still sees ROS 2 (numpy stays at 1.26, which ROS 2 Jazzy
+needs; `run_pupper.sh`'s own `pip install mediapipe` now pulls numpy 2, so use `robot/start.sh`):
+
+```bash
+uv venv --system-site-packages --python /usr/bin/python3 && uv pip install -r requirements.txt   # once, on the Pupper
+```
+
+No mic on Pupper? Make the Mac's mic Pupper's mic. On the Mac, in this repo, **first** (the app picks
+its mic when it starts), and leave it running:
+
+```bash
+uv run mac_mic.py pi@<pupper>          # ffmpeg -> ssh -> robot/laptop_mic.sh; needs brew install ffmpeg
+```
+
+It opens a push-to-talk page (http://localhost:8765): hold the button or the space bar to talk.
+The rest of the time Pupper hears silence, so it never hears its own voice come back through the
+Mac (that echo made it answer itself, drift into other languages and play tricks nobody asked
+for). "Keep mic open" leaves it on, for deaf mode's sounds and the collapse demo's "I'm okay".
+
+`robot/start.sh`'s live view shows what Gemini heard you say (`server INFO heard '...'`, from the
+app's input transcript through `POST /heard`) next to each tool call, so a misheard command shows up
+as words. `robot/stop.sh` also ends the Mac's mic stream: start `mac_mic.py` again before each start.
+
+Then on the Pupper: `uv run --no-project robot/start.sh > ~/log1.txt 2>&1`. It holds the terminal
+once everything is up; Ctrl+C there (or the SSH session closing) stops everything. Keep the Mac next to
+Pupper: it is where Pupper hears from (its voice and beeps still come from its own speaker).
+Ctrl+C on the Mac, or `robot/stop.sh`, puts the Pupper's own default mic back.
 
 ### Slow Wi-Fi
 

@@ -139,6 +139,11 @@ class RobotBridge {
     return this.request('/system/mode', 'GET');
   }
 
+  /** What Gemini heard the person say, for the robot server's log (nothing moves). */
+  async logHeard(text: string) {
+    return this.request('/heard', 'POST', { text });
+  }
+
   async setFollowMode(enabled: boolean) {
     const endpoint = enabled ? '/following/activate' : '/following/deactivate';
     return this.request(endpoint, 'POST');

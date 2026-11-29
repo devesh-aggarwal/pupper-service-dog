@@ -47,6 +47,7 @@ export class GeminiLiveService {
   private events: RobotEvents | null = null;
   private lastOutputLevel = 0;
   private caption = '';
+  private heard = '';  // what Gemini heard the person say this turn (input transcript)
   private captionTimer: number | null = null;
 
   public robotBridge: RobotBridge;
@@ -177,6 +178,9 @@ export class GeminiLiveService {
       // the transcript of Pupper's own speech, shown on the face for people who can't hear it.
       liveConfig.outputAudioTranscription = {};
     }
+    // What Gemini heard the person say: logged (debug view, and the robot server's log) so a
+    // misheard command shows up as words, not as a surprise tool call.
+    liveConfig.inputAudioTranscription = {};
 
     if (isAudioOutput) {
       liveConfig.speechConfig = {
@@ -478,6 +482,16 @@ export class GeminiLiveService {
   }
 
   private async handleMessage(message: LiveServerMessage) {
+    // The person's words arrive in pieces; log them once Gemini starts answering or acting.
+    const heardPart = (message.serverContent as any)?.inputTranscription?.text;
+    if (heardPart) this.heard += heardPart;
+    if (this.heard.trim() && (message.toolCall || message.serverContent?.modelTurn || message.serverContent?.turnComplete)) {
+      const words = this.heard.trim();
+      this.heard = '';
+      this.log('user', `Heard: ${words}`);
+      this.robotBridge.logHeard(words);
+    }
+
     // Check for native audio output
     const audioData = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
     if (audioData && this.audioContext && this.analyser) {

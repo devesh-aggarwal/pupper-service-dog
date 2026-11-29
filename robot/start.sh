@@ -4,9 +4,20 @@
 #                               (its mic and speaker)
 #   robot/start.sh --no-kiosk   without the app on the robot's screen: open it from a laptop
 #                               through an SSH tunnel instead (for debugging)
-# Stop everything with robot/stop.sh.
+# It stays running once everything is up: Ctrl+C (or closing the SSH session) stops everything
+# (robot/stop.sh). PUPPER_DETACH=1 returns right away instead (run_pupper.sh uses it).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(dirname "$HERE")
+# Ctrl+C / hang-up at any point (even mid-start) runs robot/stop.sh
+[ "${PUPPER_DETACH:-0}" = 1 ] || trap 'echo; echo "stopping..."; "$HERE/stop.sh"; exit 0' INT TERM HUP
+stay() {  # hold the terminal and show tool calls and events live, as run_pupper.sh does
+  [ "${PUPPER_DETACH:-0}" = 1 ] && exit 0
+  echo "running. Ctrl+C here stops everything (robot/stop.sh)"
+  echo "--- live tool calls and events ---"
+  # --pid: the viewer ends with this script (background jobs ignore Ctrl+C, so it would hold the terminal)
+  tail -n 0 -F --pid=$$ $LOG/server.log 2>/dev/null | grep --line-buffered -E "server INFO (tool|heard) |robot_api (INFO|WARNING|ERROR)|(events|hearing|vision|collapse) (INFO|WARNING|ERROR)" &
+  wait
+}
 LOG=/tmp/gemini-pupper; mkdir -p $LOG
 KEY_FILE=${GEMINI_KEY_FILE:-$HOME/.config/gemini-pupper/api_key}
 KIOSK=1; [ "${1:-}" = "--no-kiosk" ] && KIOSK=0  # --kiosk is still accepted: it is the default
@@ -57,7 +68,7 @@ fi
 
 if [ $KIOSK = 0 ]; then
   echo "[3/3] ready. From a laptop:  ssh -N -L 8000:localhost:8000 pi@<pupper>  then open http://localhost:8000"
-  exit 0
+  stay
 fi
 echo "[3/3] opening the app on the robot's screen"
 export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0
@@ -70,4 +81,5 @@ setsid nohup chromium --ozone-platform=wayland --disable-features=WebRtcAllowInp
   > $LOG/chromium.log 2>&1 < /dev/null &
 setsid nohup python3 -u $HERE/kiosk.py "$KEY_FILE" > $LOG/kiosk.log 2>&1 < /dev/null &
 sleep 12; tail -2 $LOG/kiosk.log
-echo "ready. Stop with robot/stop.sh"
+echo "ready."
+stay

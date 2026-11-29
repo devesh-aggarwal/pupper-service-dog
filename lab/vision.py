@@ -362,11 +362,26 @@ def detector_knows(name: str) -> bool:
     return any(matches(name, c) for c in COCO_NAMES)
 
 
+# Go get help (collapse_watch.go_get_help) looks for someone on their feet, never the person on the floor:
+# a standing person's box is taller than wide; someone lying (or sitting) on the floor is not.
+STANDING_PERSON = "standing person"
+STANDING_RATIO = 1.2  # box height / width, in pixels, at least this
+
+
+def standing_ok(name: str, box: list | None) -> bool:
+    """False only when looking for a 'standing person' and ``box`` ([x, y, w, h] fractions) isn't one."""
+    if name != STANDING_PERSON:
+        return True
+    if not box or len(box) < 4 or box[2] <= 0:
+        return False
+    return box[3] * (VISION["height"] or 3) >= STANDING_RATIO * box[2] * (VISION["width"] or 4)
+
+
 def visible(name: str, since: float = 0.0) -> dict | None:
     """The best fresh detection of ``name`` (seen after ``since``), or None."""
     if VISION["time"] < since:
         return None
-    hits = [d for d in fresh() or [] if matches(name, d["label"])]
+    hits = [d for d in fresh() or [] if matches(name, d["label"]) and standing_ok(name, d["box"])]
     return max(hits, key=lambda d: d["score"]) if hits else None
 
 
@@ -396,6 +411,6 @@ async def seen_now(name: str) -> dict | None:
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
         log.warning("eyes /exists failed: %s", e)
         return None
-    if reply.get("found"):
+    if reply.get("found") and standing_ok(name, reply.get("box")):
         return {"source": reply.get("source", "eyes"), "box": reply.get("box")}
     return None

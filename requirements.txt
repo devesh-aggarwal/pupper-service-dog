@@ -1,0 +1,16 @@
+# Python packages for the robot server and the eyes service (vision/eyes.py).
+# Install into a venv that still sees ROS 2 (rclpy is a system package):
+#   uv venv --system-site-packages --python /usr/bin/python3 && uv pip install -r requirements.txt
+# numpy stays at 1.26: ROS 2 Jazzy message libraries are built against numpy 1.x.
+numpy==1.26.4
+opencv-contrib-python<4.12
+mediapipe<0.11
+onnxruntime
+pillow
+fastapi
+uvicorn
+psutil
+pydantic
+websockets
+pyyaml
+google-genai

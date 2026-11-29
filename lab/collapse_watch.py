@@ -276,11 +276,11 @@ async def emergency(robot: Robot, seen: dict) -> None:
     await alarm_then_call(robot)
 
 
-async def alarm_then_call(robot: Robot) -> None:
+async def alarm_then_call(robot: Robot, text: str = "ARE YOU OKAY?") -> None:
     """The siren for ALARM_S, then CALLING 911: the alarm always comes first."""
     global _stage
     _stage = "alarm"
-    show_emergency("ARE YOU OKAY?", ALARM_DETAIL, ALARM_S, siren=True)
+    show_emergency(text, ALARM_DETAIL, ALARM_S, siren=True)
     await robot.sleep(ALARM_S)
     await say_calling(robot)
 
@@ -328,6 +328,67 @@ async def emergency_response(robot: Robot, okay: bool) -> Result:
                         " tell them you are calling 911 and their emergency contacts")
 
 
+# ============================================================ what the robot does: asked for help
+GO_HELP_S = 120.0  # go get help: how long to search for someone standing
+HELP_SAY = ("[go get help, from your body] You reached someone standing up. Say out loud to them, in one short"
+            " sentence: \"Someone has fallen and needs help, please come with me.\" Don't mention beeping.")
+
+
+async def call_for_help(robot: Robot, reason: str = "") -> Result:
+    """The person asks for help themselves ("help, I fell"): the alarm, then CALLING 911. No camera check."""
+    global _task
+    if _stage in ("alarm", "calling"):
+        return Result(True, "the alarm is already on (CALLING 911 comes next, or is on the screen); tell them help is coming")
+    await _cancel(robot)  # walking up to them or asking: straight to the alarm
+    log.info("call for help: %s", reason)
+    _task = asyncio.ensure_future(alarm_then_call(robot, "HELP NEEDED"))
+    await asyncio.sleep(0)  # let it start the siren
+    return Result(True, f"the alarm is sounding (about {ALARM_S:.0f} s), then the screen says CALLING 911 (only said:"
+                        " nothing is really called). Tell them in one sentence that help is coming. If they then say"
+                        " they are okay, call emergency_response with okay true")
+
+
+async def go_get_help(robot: Robot, max_seconds: float = GO_HELP_S) -> Result:
+    """'Go get help': turn away from the person on the floor, find someone standing, walk up and sound the alarm."""
+    global _task
+    if robot.fallen:
+        return Result(False, FELL_MESSAGE)
+    try:
+        max_s = max(20.0, min(180.0, float(max_seconds)))
+    except (TypeError, ValueError):
+        max_s = GO_HELP_S
+    await _cancel(robot)  # an alarm going on stops: Pupper goes for help instead
+    end_emergency("going to get help", max_s + 60.0, robot)  # and the watch doesn't walk back to them meanwhile
+    show_emergency("SOMEONE NEEDS HELP", "Pupper is getting help", max_s, siren=False)
+    _task = asyncio.ensure_future(_fetch_help(robot, max_s))
+    await asyncio.sleep(0)
+    return Result(True, "turning my back on the person who asked, then looking for someone standing up (never the"
+                        f" person on the floor) for up to {max_s:.0f} s; when I reach them I sound my alarm and you are"
+                        " told. Tell the person in one sentence that you are going to get help")
+
+
+async def _fetch_help(robot: Robot, max_s: float) -> None:
+    from blind_mode import BEACON, find, stop_beacon  # here: blind_mode is loaded by the time this runs
+
+    stops = robot.stops
+    turned = await _turn(robot, 180.0)
+    if not turned.ok:
+        EVENTS.emit("help", f"go get help: couldn't turn ({turned.message})", for_gemini=(
+            f"[go get help, from your body] I couldn't turn around: {turned.message}. Tell the person in one sentence."))
+        return
+    queued = await find(robot, vision.STANDING_PERSON, max_s)  # standing only: vision.standing_ok
+    if not queued.ok:
+        EVENTS.emit("help", f"go get help: can't search ({queued.message})", for_gemini=(
+            f"[go get help, from your body] I can't search: {queued.message}. Tell the person in one sentence."))
+        return
+    while robot.current is not None or not robot.commands.empty():  # the search, then the walk-up
+        await robot.sleep(0.2)
+    if robot.stops != stops or BEACON["name"] != vision.STANDING_PERSON:
+        return  # stopped, or never got there (the search already said why)
+    stop_beacon()
+    show_emergency("SOMEONE NEEDS HELP", "Someone fell. Please come with me.", 30.0, siren=True, for_gemini=HELP_SAY)
+
+
 # ============================================================ what Gemini reads
 @tool(
     "emergency_response",
@@ -361,3 +422,25 @@ async def collapse_watch_tool(robot: Robot, enabled: bool) -> Result:
                              " checks (~/.config/gemini-pupper/api_key)")
     WATCHING, _quiet_until = True, 0.0
     return Result(True, "collapse watch on: if I see someone collapsed on the floor, I go to them and raise the alarm")
+
+
+@tool(
+    "call_for_help",
+    "When the person says they need help themselves: they fell, are hurt, can't get up, or ask you to call"
+    " for help or 911. Sounds your alarm and flashes the screen, then says you are calling 911 (nothing is"
+    " really called). No camera check needed. Not for 'go get help' (that is go_get_help).",
+    reason=Param("string", "What they said, in a few words: 'fell and can't get up'.", required=False),
+)
+async def call_for_help_tool(robot: Robot, reason: str = "") -> Result:
+    return await call_for_help(robot, reason)
+
+
+@tool(
+    "go_get_help",
+    "When someone who fell or is hurt asks you to go get help, get someone, or bring a person: you turn your"
+    " back on them, look for someone standing up (never the person on the floor), walk up to them and sound"
+    " your alarm so they come. You are told when you get there. Only when asked.",
+    max_seconds=Param("number", f"How long to search, 20 to 180 s (default {GO_HELP_S:g}).", required=False),
+)
+async def go_get_help_tool(robot: Robot, max_seconds: float = GO_HELP_S) -> Result:
+    return await go_get_help(robot, max_seconds)
