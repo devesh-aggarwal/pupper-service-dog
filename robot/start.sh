@@ -9,7 +9,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(dirname "$HERE")
 # Ctrl+C / hang-up at any point (even mid-start) runs robot/stop.sh
-[ "${PUPPER_DETACH:-0}" = 1 ] || trap 'echo; echo "stopping..."; "$HERE/stop.sh"; exit 0' INT TERM HUP
+[ "${PUPPER_DETACH:-0}" = 1 ] || trap 'trap "" INT TERM HUP; echo; echo "stopping..."; "$HERE/stop.sh"; exit 0' INT TERM HUP  # once, however many Ctrl+C
 stay() {  # hold the terminal and show tool calls and events live, as run_pupper.sh does
   [ "${PUPPER_DETACH:-0}" = 1 ] && exit 0
   echo "running. Ctrl+C here stops everything (robot/stop.sh)"
