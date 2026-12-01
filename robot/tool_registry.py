@@ -65,6 +65,7 @@ LAB_MODULES = [
     "debug_view",  # GET /debug: what blind mode's senses see (no tools)
     "collapse_watch",  # someone collapses in view -> walk up, ask, alarm, "calling 911" (only said)
     "reminders",  # "remind me to take my pills in 2 minutes": red screen, beep, said out loud
+    "navigation",  # "take me to Green Library": GPS, compass and Google's walking directions, a step at a time
 ]
 
 

@@ -63,6 +63,11 @@ By voice (or text, with `lab/chat.py`):
 - **Reminders** (`remind`, `lab/reminders.py`): "remind me to take my pills in 2 minutes". When due,
   the screen turns red with it, Pupper beeps for 10 s and says it out loud. Nothing moves; a restart
   forgets them.
+- **Navigation** (`navigate`, `navigation`, `lab/navigation.py`): outdoors, "take me to Green Library".
+  Pupper gets Google Maps walking directions from its GPS position and walks them one step at a time,
+  steering by GPS and the IMU's compass, stopping at the end of each step until the person says
+  "continue" (they decide when to turn and cross). Needs a GPS source and a Google Maps key. See
+  [Navigation](#navigation).
 
 ## What's where
 
@@ -82,6 +87,7 @@ By voice (or text, with `lab/chat.py`):
 │   ├── debug_view.py    what the debug page (GET /debug) shows, and its STOP_BOTTOM tuning
 │   ├── collapse_watch.py  someone collapses in view: walk up, ask, alarm; call_for_help, go_get_help
 │   ├── reminders.py     remind: red screen, beep and said out loud when due
+│   ├── navigation.py    navigate, navigation: Google walking directions, GPS + IMU compass, a step at a time
 │   ├── test.py          python3 lab/test.py      (tests on a fake robot: the lab's and every mode's)
 │   └── chat.py          python3 lab/chat.py      (talk to Gemini in text)
 ├── tricks/              one folder per trick (policy.json + trick.yaml)
@@ -167,6 +173,13 @@ square", "follow me", "I'm deaf" (then knock on a table).
 Debugging: `tail -f /tmp/gemini-pupper/server.log` (your `lab/` code) and
 `/tmp/gemini-pupper/robot.log` (ROS 2); `curl localhost:8000/system/mode` shows the real state.
 
+IMU heading check: `python3 robot/imu_heading.py` (robot stack running, ROS 2 sourced as in
+`robot/start.sh`) prints the IMU's yaw as a compass heading, its noise and the body tilt, twice a
+second. It only listens to `/imu_sensor_broadcaster/imu` and never moves the robot. The IMU's
+rotation vector is magnetometer-fused, so it may work as a compass; the motors may spoil that.
+Press Enter while Pupper faces north (by a phone's compass), then point it N, E, S, W lying, standing
+and walking, and compare.
+
 ### With uv, and the Mac's mic as Pupper's mic
 
 Python packages go in a uv venv that still sees ROS 2 (numpy stays at 1.26, which ROS 2 Jazzy
@@ -230,6 +243,7 @@ python3 lab/test.py todo9      # one TODO
 python3 lab/test.py deaf       # deaf mode (robot/test_deaf_mode.py)
 python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one group: blind find
 python3 lab/test.py collapse   # collapse watch (robot/test_collapse.py)
+python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world, GPS and routes)
 python3 hearing/test_signal.py # the sound detector's signal chain (needs numpy and scipy)
 python3 lab/chat.py            # your prompt and tools, on a fake robot: nothing moves
 python3 lab/chat.py --show     # print every tool description as Gemini reads it, then chat
@@ -495,6 +509,64 @@ Notes:
 - Turns aim from where the person is across the picture, taking the undistorted view as 220 degrees wide
   (`CAMERA_HFOV_DEG`); each turn looks again, so they correct themselves.
 - **Checks:** `python3 lab/test.py collapse` (on a fake robot, with a fake camera check).
+
+## Navigation
+
+`lab/navigation.py` (the `navigate` and `navigation` tools), with `GET`/`POST /gps` on the robot
+server. Outdoors only: GPS needs open sky. **It moves the robot a long way**, so walk beside it with
+the gamepad (right stick = e-stop), and try it first on a short path with no street to cross.
+
+**How it walks.** `navigate(destination)` asks Google's Routes API (travel mode WALK) for a route from
+Pupper's GPS position, refuses one longer than 2 km (`MAX_ROUTE_M`: probably the wrong place), and
+walks its first step. Each step is a line Pupper follows by pure pursuit: it aims at the point 6 m
+further along (`LOOKAHEAD_M`), steers toward it by its compass, walks at 0.4 m/s (`NAV_SPEED`),
+and turns in place when it faces more than 35 degrees off. At the end of each step (within 5 m,
+`ARRIVE_M`) it stops, says the next instruction, and waits: `navigation(action="continue")` only
+when the person says to go on, so the person decides when to turn and when a street is safe to
+cross (Pupper can't see traffic). A long step also stops every 150 m (`CHECKPOINT_M`). It stops and
+says why when something has been in its way for 10 s (blind mode's obstacle rule, checked every
+tick: it never walks into it), when GPS is lost for 20 s or rougher than 15 m for 15 s, when it is
+more than 20 m off the route, and on `stop` or the e-stop; `navigation(action="status")` says where it is.
+**Obstacles outdoors.** The obstacle rule follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
+(its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...);
+poles, bollards, low walls and curbs do not. Walk beside it, or start with
+`PUPPER_DEPTH_OBSTACLES=on robot/start.sh` to have the depth sense stop it too (more false stops).
+
+**Stairs.** Google's walking routes can't avoid stairs ("Turn right / Take the stairs" came up on the
+first real route on campus), and Pupper can't climb them. `navigate` says up front which steps take
+stairs, Pupper never walks one, and after someone carries it past, `navigation(action="skip")` moves on
+to the next step.
+Collapse watch is held off while it walks (people sit and lie on lawns). It refuses to walk without
+the eyes service, a GPS fix good to 20 m, a fresh compass reading, or a Maps key.
+
+These walks are longer than one `move` may be (`MoveLimits.distance_max`, 7 m): like `find`'s roam,
+a step is many short ticks with the obstacle rule on each, capped by the checkpoint distance and a
+time limit (`STEP_MAX_S`, 600 s). The speed and turn limits are unchanged.
+
+**Where it is: GPS.** The robot server reads NMEA from `$PUPPER_GPS` when it starts:
+
+| Source | How |
+| --- | --- |
+| USB receiver (u-blox, e.g. a VK-162) | plug it into a black USB 2.0 port (USB 3 noise can stop a fix); it is read from `/dev/ttyACM0` with no setting |
+| iPhone with GPS2IP | in GPS2IP, turn on the TCP server (port 11123), then start with `PUPPER_GPS=tcp://<phone-ip>:11123`. Phone and Pupper must reach each other: the iPhone's Personal Hotspot is the reliable way (the phone is then `172.20.10.1`); campus Wi-Fi often blocks it. GPS2IP Lite sends a new fix only every 5-6 s (it repeats the old one in between; repeats are ignored, so a fix up to 8 s old counts, `GPS_STALE_S`), and its server stopped when the app was in the background: keep it open with the screen on |
+| By hand or a phone page | `POST /gps` with `{"lat": .., "lon": .., "accuracy_m": ..}` |
+
+`curl localhost:8000/gps` shows the fix, its age, the source's state, the compass heading and the route.
+
+**Which way it faces: the IMU's compass.** The IMU (a BNO08x) runs its magnetometer-fused rotation
+vector, so its yaw is a compass. `robot/imu_heading.py` measured it (lying down and standing, against an
+iPhone's compass): yaw -44 deg faces north and every direction was within about 10 deg. That is
+`NORTH_YAW_DEG`; to change it without editing code, put `{"north_yaw_deg": <yaw facing north>}` in
+`~/.config/gemini-pupper/heading.json`. If Pupper drifts off the line in one direction, re-measure it.
+
+**The Google Maps key.** Not the Gemini key: a Google Cloud project with billing on and the Routes API
+enabled (Google's monthly free usage covers testing). Put the key in
+`~/.config/gemini-pupper/maps_api_key` on the Pupper (or `$GOOGLE_MAPS_API_KEY`), never in the repo.
+Read Google Maps Platform's Service Specific Terms before relying on it: older versions of the terms
+forbade using directions for autonomous vehicle control.
+
+**Checks:** `python3 lab/test.py nav` walks routes in a simulated world (the fake robot moves by the speeds
+it sends; the IMU and GPS report back), with a fake in place of Google.
 
 ## Safety
 

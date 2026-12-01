@@ -238,6 +238,8 @@ class Robot:
         # Tilt e-stops: the controller that latched one, until a safe stand-up clears it.
         self.fallen: str | None = None
         self.imu: collections.deque = collections.deque()  # (monotonic t, tilt deg, gyro rad/s)
+        self.yaw_deg: float | None = None  # the IMU's latest yaw (navigation's compass), and when
+        self.yaw_time = 0.0
         self.node.create_subscription(Imu, "/imu_sensor_broadcaster/imu", self._on_imu, 10)
         self.node.create_subscription(Log, "/rosout", self._on_rosout, 100)
         log.info("tool server ready: %d tricks, locomotion controller %s", len(self.tricks), LOCOMOTION_CONTROLLER)
@@ -272,6 +274,10 @@ class Robot:
         up = max(-1.0, min(1.0, 1.0 - 2.0 * (q.x * q.x + q.y * q.y)))
         now = time.monotonic()
         self.imu.append((now, math.degrees(math.acos(up)), math.sqrt(w.x * w.x + w.y * w.y + w.z * w.z)))
+        # Yaw (counter-clockwise, degrees): the IMU's rotation vector is magnetometer-fused, so this is
+        # a compass once lab/navigation.py's NORTH_YAW_DEG says which yaw faces north.
+        self.yaw_deg = math.degrees(math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+        self.yaw_time = now
         while self.imu and self.imu[0][0] < now - SAFE_STILL_S - 0.5:
             self.imu.popleft()
 

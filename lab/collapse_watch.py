@@ -97,6 +97,12 @@ def end_emergency(why: str, quiet_s: float, robot: Robot) -> None:
     EVENTS.emit("emergency_end", f"emergency over: {why}")
 
 
+def hold_off(robot: Robot, seconds: float) -> None:
+    """No checks for the next ``seconds`` (navigation calls this while it walks a route outdoors)."""
+    global _quiet_until
+    _quiet_until = max(_quiet_until, robot.now() + seconds)
+
+
 # ============================================================ what the robot does: watching
 def latest_frame(robot: Robot) -> bytes | None:
     """The newest camera JPEG (left in place for the app's camera view), or None."""
