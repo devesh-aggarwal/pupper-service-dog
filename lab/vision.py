@@ -132,7 +132,9 @@ def update_freespace(strips: list, mode: str = "relative", eyes_url: str = "", c
             clean.append({"name": name,
                           "closest_m": None if closest is None else max(0.0, float(closest)),
                           "near_frac": None if near is None else max(0.0, min(1.0, float(near))),
-                          "nearness": None if nearness is None else max(0.0, min(1.0, float(nearness)))})
+                          "nearness": None if nearness is None else max(0.0, min(1.0, float(nearness))),
+                          **{k: None if st.get(k) is None else max(0.0, min(1.0, float(st[k])))
+                             for k in ("sidewalk_frac", "road_frac")}})
         except (KeyError, TypeError, ValueError):
             continue
     try:
@@ -241,6 +243,33 @@ def freespace_blocked(vx: float, vy: float) -> str | None:
         if st["name"] in AHEAD else f"on my {'left' if st['name'] in LEFT else 'right'}"
     return (f"blocked: something low is {where}, {why}; my depth sense sees it even though I can't name it"
             " (a chair leg, a cable, a shoe?). I won't walk into it")
+
+
+# ============================================================ the surface sense (navigation's sidewalk rule)
+# The eyes service's segmenter (vision/eyes.py, Surface) labels the ground just ahead of the feet in each
+# strip: sidewalk_frac is the share of it that is sidewalk (road_frac: road). Navigation walks only where
+# it sees sidewalk (lab/nav_agent.py); no surface data (no model, stale posts) leaves the rule out of the way.
+SIDEWALK_MIN = 0.5  # a strip is walkable when at least this much of its ground ahead is sidewalk
+
+
+def strip_walkable(st: dict) -> bool | None:
+    """Is this strip's ground ahead sidewalk? None: the strip has no surface data."""
+    f = st.get("sidewalk_frac")
+    return None if f is None else f >= SIDEWALK_MIN
+
+
+def surface_strips() -> dict[str, float] | None:
+    """{strip: sidewalk_frac} from the latest fresh summary, or None when there is no surface data."""
+    out = {st["name"]: st["sidewalk_frac"] for st in (fresh_freespace() or []) if st.get("sidewalk_frac") is not None}
+    return out or None
+
+
+def sidewalk_seen() -> bool | None:
+    """Is there sidewalk in any strip ahead? None: no surface data (the rule doesn't apply)."""
+    fr = surface_strips()
+    if fr is None:
+        return None
+    return any(f >= SIDEWALK_MIN for n, f in fr.items() if n in AHEAD)
 
 
 # ============================================================ the detector

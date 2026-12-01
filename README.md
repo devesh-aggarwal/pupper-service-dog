@@ -66,8 +66,8 @@ By voice (or text, with `lab/chat.py`):
 - **Navigation** (`navigate`, `navigation`, `lab/nav_agent.py`, `lab/navigation.py`): outdoors, "take me to
   Green Library". A navigator agent (Gemini, function calling) takes Google Maps' walking route as its plan
   and walks it, by GPS and the IMU's compass: a local planner steers around things in the way, and when
-  it is stuck the agent looks, detours, reroutes or asks. It asks the person before any road (they see
-  traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
+  it is stuck the agent looks, detours, reroutes or asks. It walks only on sidewalk it can see, and asks
+  the person before any road (they see traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
 
 ## What's where
 
@@ -523,7 +523,7 @@ and try it first on a short path with no street to cross.
 | --- | --- |
 | Navigator agent | Gemini with function calling (`PUPPER_NAV_MODEL`, default `gemini-3.5-flash-lite`, the Gemini key), deciding between moves and whenever the layer below reports: `follow_route` (walk the current step), `detour` (a few metres to one side), `reroute` (a new Google route from here), `look` (a question about the camera's view), `surroundings`, `wait`, `say`, `ask_person`, `finish`. It never sends a speed. Without Gemini, or when a call fails, `RuleBrain` decides by fixed rules (detour each side, then reroute, then ask); `PUPPER_NAV_BRAIN=rules` uses only the rules |
 | Local planner | 20 Hz, no LLM: steers toward the subgoal (6 m ahead on the route's line, or a detour point) through what is open, by the depth strips and the detector's boxes (`choose_heading`): straight when the way is open, else the open direction nearest the goal with room for its body, keeping to one side while going around something. Reports `stuck` when nothing is open for 8 s or it gets no closer for 15 s |
-| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; and a crossing gate: a step whose instruction names a road or a crossing needs the person's OK first |
+| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; a crossing gate: a step whose instruction names a road or a crossing needs the person's OK first; and the sidewalk rule (below) |
 
 Between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s) the position is dead reckoned from the speeds
 sent and the compass, and pulled toward each new fix. One navigation is one queued job: `stop` and the
@@ -555,6 +555,22 @@ steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robo
 (its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
 local planner still steers by the depth sense either way, but nothing unnamed (a pole, a bollard, a curb)
 makes it stop. Walk beside it, or start with `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` (more false stops).
+
+**Sidewalk only.** Pupper walks only on sidewalk it can see. The eyes service's segmenter (SegFormer-B0 trained
+on Cityscapes, `Surface` in `vision/eyes.py`, about 15 MB, fetched once by `robot/start.sh`) labels each frame,
+and every depth strip also carries `sidewalk_frac`: the share of the ground 0.5-3 m ahead in that strip that is
+sidewalk (people, bikes and poles standing on it are left out). A strip under 50% sidewalk
+(`vision.SIDEWALK_MIN`) is closed to the local planner, so it steers back onto the sidewalk when GPS pulls it
+toward a lawn or the street. The supervisor never takes a forward step into a strip that isn't sidewalk. When
+none is visible ahead for 5 s, or the rule alone keeps it from getting closer, `follow_route` / `detour` stop
+with `no_sidewalk`: `RuleBrain` turns toward the side with more sidewalk once, then asks the person to guide it
+back. The rule is lifted on a road step the person has approved, so crossings still work. It stays out of the
+way when there is no surface data (no segmenter, or the depth model is off: the segmenter rides on its posts),
+with one warning in the log. `PUPPER_SIDEWALK_ONLY=off robot/start.sh` turns it off, for a campus path the
+model doesn't call sidewalk. To see what it sees, `GET /debug` shows `walkable` per strip and
+`verdict.sidewalk_ahead`, or run `python3 vision/eyes.py --image frame.jpg` on a saved frame. The model was
+trained on dashcam video and our camera is a fisheye 22 cm off the ground, so check it at a sidewalk's edge
+before you trust it.
 
 **Stairs.** Google's walking routes can't avoid stairs ("Turn right / Take the stairs" came up on the first
 real route on campus). `navigate` says up front which steps take them; Pupper never walks one: the agent

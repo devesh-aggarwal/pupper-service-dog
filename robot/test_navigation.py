@@ -58,10 +58,11 @@ class World:
     """Where the fake robot is and which way it faces, moved by every speed it sends."""
 
     def __init__(self, rig: Rig, x=0.0, y=0.0, heading=90.0, gps_offset=(0.0, 0.0), acc=4.0, obstacles=(),
-                 strips=True) -> None:
+                 strips=True, sidewalk=None) -> None:
         self.rig, self.x, self.y, self.heading = rig, x, y, heading
         self.obstacles = list(obstacles)  # (x, y, radius) circles the depth sense sees
         self.strips = strips  # False: leave whatever eyes() posted
+        self.sidewalk = sidewalk  # (x, y) -> bool: where the segmenter sees sidewalk (None: no surface sense)
         self.clearance = float("inf")  # the closest the robot's middle came to an obstacle's edge
         self.cmd = (0.0, 0.0)  # (vx m/s, wz deg/s) being walked
         self.last = rig.clock.now
@@ -103,12 +104,19 @@ class World:
                 best = min(best, max(0.0, t - math.sqrt(r * r - d2)))
         return best
 
+    def ground(self, compass_deg: float) -> float:
+        """The share of the ground 0.5-2 m ahead along a bearing that is sidewalk (the segmenter's strip)."""
+        h = math.radians(compass_deg)
+        pts = [(self.x + d * math.sin(h), self.y + d * math.cos(h)) for d in (0.5, 1.0, 1.5, 2.0)]
+        return sum(bool(self.sidewalk(x, y)) for x, y in pts) / len(pts)
+
     def sense(self, force: bool = False) -> None:
         """The IMU (every call), the depth strips (every call) and the GPS (once a second)."""
         for ox, oy, r in self.obstacles:
             self.clearance = min(self.clearance, math.hypot(self.x - ox, self.y - oy) - r)
         if self.strips:
-            vision.update_freespace([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12))}
+            vision.update_freespace([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12)),
+                                      **({"sidewalk_frac": self.ground(self.heading + b)} if self.sidewalk else {})}
                                      for n, b in agent.SECTORS], "metric", source="test")
         yaw = math.radians(nav.north_yaw() - self.heading)  # the IMU's yaw is counter-clockwise
         self.rig.robot.send("/imu_sensor_broadcaster/imu", _Msg(
@@ -158,6 +166,23 @@ def nav_events(before: int) -> list[dict]:
 
 async def unit_tests() -> None:
     print("Navigation: the pieces")
+    try:
+        import numpy as np
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vision"))
+        import eyes
+    except ImportError:
+        print("  (numpy missing: the segmenter's strip summary is not checked)")
+    else:
+        lab = np.full((64, 64), 9, np.int16)  # terrain (grass) ...
+        lab[:, :32] = eyes.SIDEWALK  # ... sidewalk on the left, road on the right
+        lab[:, 40:] = eyes.ROAD
+        surf = eyes.surface_strips(lab)
+        check("segmenter strips: sidewalk on the left, road on the right", surf["left"]["sidewalk_frac"] == 1.0
+              and surf["center-left"]["sidewalk_frac"] == 1.0 and surf["right"]["road_frac"] == 1.0
+              and surf["center-right"]["sidewalk_frac"] == 0.0, str(surf))
+        lab[:, 26:38] = 11  # a person standing in the middle hides the ground there
+        check("... a strip hidden by a person has no surface (the depth sense handles the person)",
+              "center" not in eyes.surface_strips(lab))
     pts = nav.decode_polyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@")
     check("decodes Google's polyline example", [tuple(round(v, 3) for v in p) for p in pts]
           == [(38.5, -120.2), (40.7, -120.95), (43.252, -126.453)], str(pts))
@@ -397,6 +422,55 @@ async def agent_tests() -> None:
     check("Gemini unreachable: the rules decide each turn and it still arrives", w.at(0, 25) <= agent.ARRIVE_M + 1.0
           and not nav.ROUTE, f"at ({w.x:.1f}, {w.y:.1f})")
     rig.close()
+
+    # 11. The sidewalk rule. The route's line runs 2 m east of a 2 m-wide sidewalk (GPS is off by that much):
+    # it walks on the sidewalk, never on the grass beside it.
+    def walk_strip(x, y):
+        return -3.0 <= x <= -1.0 or y < 1.0  # it starts on a little plaza that joins the sidewalk
+
+    rig, w = fresh(route(("north", 30, "Head north on the path")), heading=0.0, sidewalk=walk_strip)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    off = [(x, y) for x, y in w.path if not walk_strip(x, y) and not (-3.3 <= x <= -0.7)]  # 0.3 m: the body; the camera sees from 0.5 m ahead
+    check("sidewalk rule: the route's line is beside the sidewalk; it walks on the sidewalk, not the grass",
+          not off and w.y > 30 - agent.ARRIVE_M - 1.0 and not asked(before),
+          f"{len(off)} points off it (first {off[:1]}), at ({w.x:.1f}, {w.y:.1f}), asked {asked(before)}")
+    rig.close()
+
+    # 12. The sidewalk ends at a lawn: it stops at the edge, looks once, then asks the person.
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, sidewalk=lambda x, y: y < 8.0)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    q = asked(before)
+    stepped = [(x, y) for x, y in w.path if y >= 8.3]  # 0.3 m: the body; the camera sees from 0.5 m ahead
+    check("the sidewalk ends: it never steps onto the lawn, and asks to be guided back onto sidewalk",
+          not stepped and q and "sidewalk" in q[-1], f"{q}, furthest y {max(y for _, y in w.path):.1f}")
+    rig.close()
+
+    # 13. An approved road step with no sidewalk on it: the rule is lifted, it crosses.
+    rig, w = fresh(route(("north", 20, "Head north"), ("west", 12, "Turn left onto Serra St")), heading=0.0,
+                   sidewalk=lambda x, y: x > -1.0 and y < 21.0)
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    await rig.call("navigation", action="continue", reply="it's clear, go")
+    w.advance()
+    check("an approved road step: walked though there is no sidewalk on it", w.at(-12, 20) <= agent.ARRIVE_M + 1.0
+          and not nav.ROUTE, f"at ({w.x:.1f}, {w.y:.1f}), route {bool(nav.ROUTE)}")
+    rig.close()
+
+    # 14. PUPPER_SIDEWALK_ONLY=off: it walks the lawn as before.
+    agent.SIDEWALK_ONLY = False
+    try:
+        rig, w = fresh(route(("north", 20, "Head north")), heading=0.0, sidewalk=lambda x, y: y < 5.0)
+        await rig.call("navigate", destination="the bookstore")
+        w.advance()
+        check("PUPPER_SIDEWALK_ONLY=off: no sidewalk rule", w.at(0, 20) <= agent.ARRIVE_M + 1.0 and not nav.ROUTE,
+              f"at ({w.x:.1f}, {w.y:.1f})")
+        rig.close()
+    finally:
+        agent.SIDEWALK_ONLY = True
 
     # 10. stop and navigation stop.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)

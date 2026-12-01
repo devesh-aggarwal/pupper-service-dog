@@ -17,8 +17,13 @@ Google's route is the agent's *plan*, not its commands. Three layers drive the r
   SAFETY SUPERVISOR always on, below the agent, in code (the agent can't talk its way past it): the move
                     limits, blind mode's obstacle stop (vision.path_blocked, which follows robot/start.sh's
                     PUPPER_DEPTH_OBSTACLES), falls and the e-stop, lost or rough GPS, a geofence around the
-                    route (GEOFENCE_M), never walking a stairs step, and the crossing gate: a step onto or
-                    across a road needs the person's OK first (they see traffic; Pupper can't).
+                    route (GEOFENCE_M), never walking a stairs step, the crossing gate: a step onto or
+                    across a road needs the person's OK first (they see traffic; Pupper can't), and the
+                    sidewalk rule: it walks only where the eyes service's segmenter sees sidewalk
+                    (vision.sidewalk_seen; PUPPER_SIDEWALK_ONLY=off turns it off), except on a road step the
+                    person approved. A direction that isn't sidewalk is closed to the planner, so it steers
+                    back onto the sidewalk; no sidewalk ahead for NO_SIDEWALK_S: it stops and reports
+                    "no_sidewalk". No surface data (no model, stale posts): the rule stays out of the way.
 
 Where it is between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s): dead reckoning from the
 speeds sent and the IMU's compass, pulled toward each new fix (Pose).
@@ -75,6 +80,10 @@ REROUTES_MAX = 5  # per navigation
 JOB_MAX_S = 900.0  # one run of the agent (until it asks the person or finishes)
 TURNS_MAX = 40  # agent decisions per run
 WAIT_MAX_S = 20.0
+SIDEWALK_ONLY = os.environ.get("PUPPER_SIDEWALK_ONLY", "on") != "off"
+NOT_SIDEWALK_M = 0.6  # a strip that isn't sidewalk reads this open: under CLEAR_M (never walked into), over
+#                       SIDE_M (a lawn beside a narrow sidewalk still leaves room for the body)
+NO_SIDEWALK_S = 5.0  # no sidewalk in any strip ahead this long: stop and report no_sidewalk
 ROAD_WORDS = re.compile(r"\b(cross|crosswalk|crossing|st|street|ave|avenue|rd|road|blvd|boulevard|hwy|highway|"
                         r"dr|drive|way|ln|lane|pkwy|parkway|expy|expressway)\b", re.I)
 
@@ -133,6 +142,37 @@ def local_ranges() -> dict[float, float]:
     return ranges
 
 
+def sidewalk_ranges(ranges: dict[float, float]) -> dict[float, float]:
+    """The sidewalk rule on the planner's ranges: a strip whose ground ahead isn't sidewalk is closed
+    (NOT_SIDEWALK_M). Strips without surface data are left as they are."""
+    fr = vision.surface_strips() or {}
+    out = dict(ranges)
+    for n, b in SECTORS:
+        if n in fr and fr[n] < vision.SIDEWALK_MIN:
+            out[b] = min(out[b], NOT_SIDEWALK_M)
+    return out
+
+
+NO_SURFACE_WARNED = {"done": False}
+
+
+def no_sidewalk(robot: Robot, why: str, walked: float) -> dict:
+    """Stop, and the outcome the agent gets when the sidewalk rule is what stops the walk."""
+    robot.send_speed(0, 0, 0)
+    return {"outcome": "no_sidewalk", "detail": f"{why}: I only walk on sidewalk I can see (grass, a road or a"
+            " parking lot isn't)", "sidewalk_by_strip": {n: round(f, 2) for n, f in (vision.surface_strips() or {}).items()},
+            "walked_m": round(walked, 1)}
+
+
+def sidewalk_toward(choice: float) -> bool | None:
+    """Is the strip a walk toward choice (deg, + right) would step onto sidewalk? None: no surface data."""
+    fr = vision.surface_strips()
+    if fr is None:
+        return None
+    name = min(SECTORS, key=lambda nb: abs(nb[1] - choice))[0]
+    return None if name not in fr else fr[name] >= vision.SIDEWALK_MIN
+
+
 def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.0) -> float | None:
     """Which way to walk, relative to straight ahead (+ right), to make progress toward a goal at goal_rel
     through what is open; None when nothing is. Straight at the goal when that is open; otherwise the open
@@ -161,11 +201,12 @@ def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.
 
 
 async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: float,
-                line: nav.Line | None, still_ours, to_go=None, on_tick=None) -> dict:
+                line: nav.Line | None, still_ours, to_go=None, on_tick=None, sidewalk_only: bool = False) -> dict:
     """Walk toward goal() -> (x, y) until within tol, through the local planner, under the supervisor.
     speed: m/s, or a function giving it (read every tick, so "slower" takes effect at once). line: the
     route's line, for the geofence (None: no geofence). to_go() -> metres left, for the progress watchdog
-    (default: the distance to goal()). on_tick(): called every tick (the narrator). An outcome dict."""
+    (default: the distance to goal()). on_tick(): called every tick (the narrator). sidewalk_only: walk
+    only onto sidewalk the eyes see (the sidewalk rule; off on an approved road step). An outcome dict."""
     speeds = robot.speeds()
     limits = speeds.limits
     start = robot.now()
@@ -174,6 +215,8 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     vx = 0.0
     side = 0.0  # going around something: +1 on the right, -1 on the left
     best_dist, progress_at = float("inf"), robot.now()  # the watchdog: closer by PROGRESS_M every PROGRESS_S
+    no_sidewalk_since = None
+    held_at = -1e9  # when the sidewalk rule last changed what the planner or the supervisor did
     while robot.now() - start < max_s:
         if robot.fallen:
             return {"outcome": "fell", "detail": FELL_MESSAGE}
@@ -202,12 +245,29 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         if togo < best_dist - PROGRESS_M:
             best_dist, progress_at = togo, robot.now()
         elif robot.now() - progress_at > PROGRESS_S:
+            if robot.now() - held_at < STUCK_S:  # not getting closer because the way there isn't sidewalk
+                return no_sidewalk(robot, "no sidewalk toward where I'm going", walked)
             robot.send_speed(0, 0, 0)
             return {"outcome": "stuck", "detail": f"not getting closer for {PROGRESS_S:.0f} s ({dist:.0f} m to go)",
                     "open_m": {f"{b:+.0f}deg": round(r, 1) for b, r in local_ranges().items()}, "walked_m": round(walked, 1)}
         rel = nav.wrap(nav.bearing_to(gx - pose.x, gy - pose.y) - head)
         ranges = local_ranges()
-        choice = choose_heading(rel, ranges, side)
+        seen = vision.sidewalk_seen() if sidewalk_only else None
+        if sidewalk_only and seen is None and not NO_SURFACE_WARNED["done"]:
+            NO_SURFACE_WARNED["done"] = True  # once until surface data comes back
+            log.warning("sidewalk rule: no surface data from the eyes service; walking without it")
+        elif seen is not None:
+            NO_SURFACE_WARNED["done"] = False
+        if seen is False:
+            no_sidewalk_since = robot.now() if no_sidewalk_since is None else no_sidewalk_since
+            if robot.now() - no_sidewalk_since > NO_SIDEWALK_S:
+                return no_sidewalk(robot, f"no sidewalk ahead for {NO_SIDEWALK_S:.0f} s", walked)
+        else:
+            no_sidewalk_since = None
+        plan_ranges = sidewalk_ranges(ranges) if sidewalk_only else ranges
+        choice = choose_heading(rel, plan_ranges, side)
+        if sidewalk_only and choice != choose_heading(rel, ranges, side):  # the rule changed the way it walks
+            held_at = robot.now()
         if choice is None or choice == rel:
             side = 0.0  # the way to the goal is open (or nothing is): no side to keep to
         elif not side and choice:
@@ -222,6 +282,8 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             close = min(ranges.values()) < 1.5
             vx = max(limits.vx_min, min(SLOW_SPEED, spd)) if close else spd
             wz = max(-MAX_STEER_DEG_S, min(MAX_STEER_DEG_S, -STEER_GAIN * choice))
+        if vx and sidewalk_only and sidewalk_toward(choice) is False:  # the supervisor: never step off the sidewalk
+            vx, why, held_at = 0.0, "no sidewalk that way", robot.now()
         if vx:
             blocked = vision.path_blocked(vx, 0.0)  # the supervisor: whatever the planner chose
             if blocked:  # no step forward; turning in place toward the open way is still allowed (it frees a wedge)
@@ -230,8 +292,10 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         if why:
             stuck_since = robot.now() if stuck_since is None else stuck_since
             if robot.now() - stuck_since > STUCK_S:
+                if robot.now() - held_at < 1.0:
+                    return no_sidewalk(robot, "no sidewalk toward where I'm going", walked)
                 robot.send_speed(0, 0, 0)
-                return {"outcome": "stuck", "detail": why, "open_m": {f"{b:+.0f}deg": round(r, 1) for b, r in ranges.items()},
+                return {"outcome": "stuck", "detail": why, "open_m": {f"{b:+.0f}deg": round(r, 1) for b, r in plan_ranges.items()},
                         "walked_m": round(walked, 1)}
         else:
             stuck_since = None
@@ -269,7 +333,8 @@ AGENT_TOOLS = [
     {"name": "get_status", "description": "Where you are, which way you face, how good GPS is, and the plan: the current"
      " step and the next few (stairs? needs the person's OK?).", "parameters": {"type": "OBJECT", "properties": {}}},
     {"name": "surroundings", "description": "What is around you right now: how far each direction ahead is open (metres,"
-     " by bearing from straight ahead, + right) and what the object detector names.", "parameters": {"type": "OBJECT", "properties": {}}},
+     " by bearing from straight ahead, + right), what the object detector names, and how much of the ground ahead in"
+     " each strip is sidewalk (0..1; null: no surface sense).", "parameters": {"type": "OBJECT", "properties": {}}},
     {"name": "look", "description": "Ask a question about your camera's view (wide, about 220 degrees): 'is the path ahead"
      " blocked?', 'is there a way around on the left?', 'is this a street crossing?'.",
      "parameters": {"type": "OBJECT", "properties": {"question": {"type": "STRING"}}, "required": ["question"]}},
@@ -305,6 +370,9 @@ to a place outdoors. You decide; a local planner walks; a safety layer can refus
   it is safe, and only go on once they approve (follow_route refuses until they do).
 - A step with stairs: you can't climb them. Reroute once; if the new route has them too, ask_person to carry you
   past (they will say skip).
+- You walk only on sidewalk you can see; follow_route and detour enforce it (except on an approved road step).
+  "no_sidewalk" means none is visible ahead: call surroundings (sidewalk_by_strip) or look, then detour toward the
+  side with sidewalk, reroute, or ask_person to guide you back onto it. Never try to walk on grass or a road.
 - If GPS is lost or weak, wait a little, then ask_person. Keep messages to the person short. When follow_route says
   the destination is reached, call finish with arrived true.
 - Make one tool call at a time and use the results; don't invent positions."""
@@ -316,6 +384,7 @@ class RuleBrain:
     def __init__(self) -> None:
         self.detours = 0
         self.rerouted_for_stairs = False
+        self.no_sidewalk = 0
 
     async def decide(self, last: dict | None) -> tuple[str, dict]:
         if last is None:
@@ -325,7 +394,7 @@ class RuleBrain:
             return "finish", {"arrived": True, "summary": "arrived"}
         if out in ("reached", "segment_done", "rerouted", "waited", "said"):
             if out == "reached":
-                self.detours = 0
+                self.detours = self.no_sidewalk = 0
             return "follow_route", {}
         if out == "detoured":
             return "follow_route", {}
@@ -338,6 +407,15 @@ class RuleBrain:
                 return "reroute", {}
             return "ask_person", {"question": "The route takes stairs, which I can't climb. Please carry me to the top"
                                               " (or bottom), then say skip."}
+        if out == "no_sidewalk":  # once: turn toward the side with more sidewalk and look again; then the person
+            self.no_sidewalk += 1
+            if self.no_sidewalk == 1:
+                fr = last.get("sidewalk_by_strip") or {}
+                left = sum(fr.get(n, 0.0) for n in vision.LEFT)
+                right = sum(fr.get(n, 0.0) for n in vision.RIGHT)
+                return "detour", {"bearing_deg": 60.0 if right > left else -60.0, "metres": 1.5}
+            return "ask_person", {"question": "I can't see sidewalk ahead, and I only walk on sidewalk. Can you guide"
+                                              " me back onto it, then say continue?"}
         if out == "stuck":
             self.detours += 1
             if self.detours <= 4:
@@ -489,7 +567,8 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             named = [{"label": d["label"], "bearing_deg": round(bearing_deg(d["box"])), "close": vision.is_close(d)}
                      for d in (vision.fresh() or [])]
             return {"outcome": "surroundings", "open_m_by_bearing": {f"{b:+.0f}": round(r, 1) for b, r in ranges.items()},
-                    "detected": named, "depth_sense": vision.fresh_freespace() is not None}, None
+                    "detected": named, "depth_sense": vision.fresh_freespace() is not None,
+                    "sidewalk_by_strip": vision.surface_strips()}, None
         if name == "look":
             return {"outcome": "looked", "answer": await ASK_CAMERA(robot, str(args.get("question", "what is ahead?")))}, None
         if name == "follow_route":
@@ -520,8 +599,9 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             out = await drive(robot, pose, goal, max_s=SEGMENT_S, tol=0.5, line=line, still_ours=still_ours,
                               speed=lambda: min(SLOW_SPEED, R.get("speed", NAV_SPEED)) if args.get("slow")
                               else R.get("speed", NAV_SPEED),
-                              to_go=lambda: math.hypot(end[0] - pose.x, end[1] - pose.y), on_tick=tick)
-            if out["outcome"] in ("segment_done", "reached") and math.hypot(end[0] - pose.x, end[1] - pose.y) <= ARRIVE_M:
+                              to_go=lambda: math.hypot(end[0] - pose.x, end[1] - pose.y), on_tick=tick,
+                              sidewalk_only=SIDEWALK_ONLY and not needs_ok(st))  # a road step (approved): off the sidewalk
+            if out["outcome"] in ("segment_done", "reached", "stuck", "no_sidewalk") and math.hypot(end[0] - pose.x, end[1] - pose.y) <= ARRIVE_M:
                 R["waypoint"] = i + 1
                 if R["waypoint"] >= len(R["steps"]):
                     if narrator is not None:
@@ -552,7 +632,8 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 AGENT["narrator"].on_detour(b)
             out = await drive(robot, pose, lambda: target, speed=lambda: min(SLOW_SPEED, R.get("speed", NAV_SPEED)),
                               max_s=m / SLOW_SPEED * 3 + 10,
-                              tol=DETOUR_ARRIVE_M, line=line, still_ours=still_ours)
+                              tol=DETOUR_ARRIVE_M, line=line, still_ours=still_ours,
+                              sidewalk_only=SIDEWALK_ONLY and not (i < len(R["steps"]) and needs_ok(R["steps"][i])))
             if out["outcome"] == "reached":
                 return {"outcome": "detoured", "detail": f"walked {m:g} m at {b:+.0f} deg"}, None
             if out["outcome"] == "stuck":

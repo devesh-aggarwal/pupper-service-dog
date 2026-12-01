@@ -17,6 +17,9 @@ while another eyes service is posting:
      free-space summary to POST /vision/freespace: for five vertical strips of the lower half of the
      frame, how close the nearest surface is. lab/vision.py turns that into "blocked" and stops
      find's walking. This is class-agnostic: a chair leg, a cable, a shoe all count,
+     With the sidewalk segmenter (``Surface``, SegFormer-B0 on Cityscapes), each strip also says how much
+     of the ground just ahead of the feet is sidewalk (``sidewalk_frac``) or road (``road_frac``):
+     navigation walks only on sidewalk it sees (lab/nav_agent.py),
   3. runs the COCO object detector and posts its boxes to POST /vision/detections,
   4. asks the robot what find's walk-up wants (GET /vision/wanted) and, when there is something, asks
      Gemma where it is in the frame and posts the box to POST /vision/target (about once a second),
@@ -28,8 +31,9 @@ while another eyes service is posting:
 
 Gemma is a vision model asked through Google's API with the Gemini key (gemini-3.5-flash-lite by
 default; ``--no-gemma`` turns it off). Depth needs the ONNX file (see
-fetch_depth_model() or --depth-model). Without the depth model this still does 3-5; without Gemma it
-still does 1-2.
+fetch_depth_model() or --depth-model), the segmenter its own (--fetch-surface-model, about 15 MB).
+Without the depth model this still does 3-5; without Gemma it still does 1-2; without the segmenter
+the strips carry no sidewalk_frac, and navigation's sidewalk rule stays out of the way.
 
 Install:  python3 -m pip install -r vision/requirements.txt
 """
@@ -278,6 +282,88 @@ class Depth:
             depth = np.maximum(y, 0.05)
             return 1.0 / depth, depth
         return np.maximum(y, 0.0), None  # relative inverse depth: bigger = closer
+
+
+# ============================================================ the sidewalk segmenter (navigation's sidewalk rule)
+DEFAULT_SURFACE_MODEL = HERE / "models" / "segformer_b0_cityscapes.onnx"
+# SegFormer-B0 fine-tuned on Cityscapes (NVIDIA), exported to ONNX by Xenova (~15 MB). Cityscapes keeps road,
+# sidewalk and terrain (grass, dirt) apart, which is the split the rule needs. 256 px on a laptop: ~15 ms.
+SURFACE_MODEL_URL = ("https://huggingface.co/Xenova/segformer-b0-finetuned-cityscapes-512-1024/resolve/main/"
+                     "onnx/model.onnx")
+SURFACE_INPUT = 256
+ROAD, SIDEWALK = 0, 1  # Cityscapes' train ids
+# Things standing on the ground (person, rider, car ... bicycle, pole, traffic light and sign): they hide
+# the ground, so they are left out of a strip's count (obstacles are the depth sense's and the detector's job).
+SURFACE_OBJECTS = [5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18]
+GROUND_NEAR_M, GROUND_FAR_M = 0.5, 3.0  # the ground each strip is judged on: this far ahead of the camera
+MIN_GROUND_SEEN = 0.2  # a strip whose band is less than this much ground (a crowd in the way) posts no surface
+
+
+class Surface:
+    """SegFormer-B0 (Cityscapes) through onnxruntime: a label for every pixel of the disc crop."""
+
+    def __init__(self, model: Path, threads: int = 4, size: int = SURFACE_INPUT):
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads
+        self.session = ort.InferenceSession(str(model), opts, providers=["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+        self.size = size
+
+    def labels(self, image) -> np.ndarray:
+        """Cityscapes train ids, an n x n map of the crop (n = the model's output: a quarter of size)."""
+        from PIL import Image
+
+        im = image.convert("RGB").resize((self.size, self.size), Image.BILINEAR)
+        x = ((np.asarray(im, dtype=np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD).transpose(2, 0, 1)[None]
+        logits = self.session.run(None, {self.input_name: x.astype(np.float32)})[0]
+        return np.argmax(logits[0], axis=0).astype(np.int16)
+
+
+def ground_rows(n: int, cam_height_m: float) -> tuple[int, int]:
+    """The rows of an n-row disc crop where the ground GROUND_NEAR_M .. GROUND_FAR_M ahead is, for a level
+    camera cam_height_m up: ground d away is atan(h / d) below the horizon, and on the equidistant fisheye
+    elevation is linear in the row (the same model as nearest_surface_deg)."""
+    def row(d: float) -> int:
+        return int(round(n * (0.5 + np.degrees(np.arctan2(cam_height_m, d)) / 180.0)))
+
+    top, bottom = row(GROUND_FAR_M), row(GROUND_NEAR_M)
+    return top, max(bottom, top + 1)
+
+
+def surface_strips(labels: np.ndarray, mask: np.ndarray | None = None, hfov_deg: float = HFOV_DEG,
+                   cam_height_m: float = CAM_HEIGHT_STANDING_M) -> dict[str, dict]:
+    """For each strip: sidewalk_frac and road_frac, the shares of its ground band labelled so (things
+    standing on it left out), or nothing for a strip that sees too little ground."""
+    n, w = labels.shape
+    valid = np.ones_like(labels, dtype=bool) if mask is None else mask
+    if valid.shape != labels.shape:  # the mask was made for another size: scale it
+        yy = (np.arange(n) * valid.shape[0] // n)[:, None]
+        xx = (np.arange(w) * valid.shape[1] // w)[None, :]
+        valid = valid[yy, xx]
+    top, bottom = ground_rows(n, cam_height_m)
+    out = {}
+    for name, x0, x1 in zip(STRIPS, (e := strip_edges(w, hfov_deg))[:-1], e[1:]):
+        lab = labels[top:bottom, x0:x1][valid[top:bottom, x0:x1]]
+        ground = lab[~np.isin(lab, SURFACE_OBJECTS)]
+        if lab.size == 0 or ground.size < MIN_GROUND_SEEN * lab.size:
+            continue
+        out[name] = {"sidewalk_frac": round(float(np.mean(ground == SIDEWALK)), 2),
+                     "road_frac": round(float(np.mean(ground == ROAD)), 2)}
+    return out
+
+
+def fetch_surface_model(path: Path = DEFAULT_SURFACE_MODEL, url: str = SURFACE_MODEL_URL) -> Path:
+    """Download the sidewalk segmenter once (about 15 MB) into vision/models/."""
+    if path.exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"downloading {url} -> {path} ...", file=sys.stderr)
+    tmp = path.with_suffix(".part")
+    urllib.request.urlretrieve(url, tmp)
+    tmp.rename(path)
+    return path
 
 
 # ============================================================ the COCO detector (MediaPipe)
@@ -600,8 +686,9 @@ def next_period(status: dict, hz: float) -> float | None:
 class Eyes:
     def __init__(self, robot: RobotLink | None, depth: Depth | None, gemma: Gemma | None, *, hz: float,
                  describe_every: float, advertise: str, hfov_deg: float = HFOV_DEG, wb: bool = True,
-                 detector: "Detector | None" = None, source: str = "", always: bool = False):
-        self.robot, self.depth, self.gemma, self.detector = robot, depth, gemma, detector
+                 detector: "Detector | None" = None, source: str = "", always: bool = False,
+                 surface: Surface | None = None):
+        self.robot, self.depth, self.gemma, self.detector, self.surface = robot, depth, gemma, detector, surface
         self.source = source or socket.gethostname()
         self.always = always  # no gating: full rate whatever the robot is doing (for testing)
         self.state = "full"  # full | idle | standby, for /health
@@ -616,7 +703,7 @@ class Eyes:
         self.circle: tuple[float, float, float] = (0.5, 0.5, 0.5)  # the fisheye's disc, found from the frames
         self.mask = circle_mask(depth.size if depth else DEPTH_INPUT)
         self.cam_height_m = CAM_HEIGHT_STANDING_M  # the robot says which (standing or lying) with each reply
-        self.stats = {"frames": 0, "depth_ms": 0.0, "gemma_ms": 0.0}
+        self.stats = {"frames": 0, "depth_ms": 0.0, "gemma_ms": 0.0, "surface_ms": 0.0}
 
     def crop(self, jpeg: bytes):
         """The latest frame cropped to its disc: (PIL image, crop geometry, full size)."""
@@ -678,13 +765,23 @@ class Eyes:
                                 self.robot.post_target(self.wanted, None, 0.0, source="detector")  # Gemma had its turn too
                     except Exception as e:
                         log.warning("detector failed: %s", e)
-                if self.depth:
+                if self.depth:  # (the segmenter rides on the depth posts: strips without depth would read "all open")
                     try:
                         crop, geom, size = self.crop(jpeg)
-                        closeness, metric = self.depth.closeness(crop)
                         mask = self.mask if self.circle[2] < 0.5 else None
+                        closeness, metric = self.depth.closeness(crop)
                         self.summary = freespace_from_closeness(closeness, metric, self.hfov_deg, mask, self.cam_height_m, geom, size)
                         self.stats["depth_ms"] = (time.time() - t0) * 1000
+                        if self.surface:
+                            t1 = time.time()
+                            try:
+                                surf = surface_strips(self.surface.labels(crop), mask, self.hfov_deg, self.cam_height_m)
+                            except Exception as e:  # the segmenter failing must not take the depth sense with it
+                                log.warning("segmenter failed: %s", e)
+                                surf = {}
+                            for st in self.summary:
+                                st.update(surf.get(st["name"], {}))
+                            self.stats["surface_ms"] = (time.time() - t1) * 1000
                         reply = self.robot.post_freespace(self.summary, "metric", self.advertise if self.gemma else "", self.circle,
                                                           frame_age_s=time.time() - t0, source=self.source)
                         self.wanted = reply.get("wanted") or None
@@ -875,6 +972,9 @@ def main() -> None:
     ap.add_argument("--metric", action="store_true", help="the depth model outputs metres (a metric-indoor export)")
     ap.add_argument("--depth-size", type=int, default=DEPTH_INPUT, help="the depth model's input in pixels (a multiple of 14; the Pi: 168)")
     ap.add_argument("--no-depth", action="store_true")
+    ap.add_argument("--surface-model", type=Path, default=DEFAULT_SURFACE_MODEL, help="the sidewalk segmenter (navigation)")
+    ap.add_argument("--fetch-surface-model", action="store_true", help="download the sidewalk segmenter if it is missing (about 15 MB)")
+    ap.add_argument("--no-surface", action="store_true", help="no sidewalk segmenter: navigation's sidewalk rule stays off")
     ap.add_argument("--detector-model", type=Path, default=DEFAULT_DETECTOR_MODEL)
     ap.add_argument("--fetch-detector-model", action="store_true", help="download the COCO detector model if it is missing (about 4 MB)")
     ap.add_argument("--no-detector", action="store_true")
@@ -902,6 +1002,22 @@ def main() -> None:
             log.info("depth model %s (%s, %d px)", a.depth_model.name, "metric" if a.metric else "relative", depth.size)
         else:
             log.warning("no depth model at %s: run with --fetch-depth-model (about 99 MB); depth is off", a.depth_model)
+    surface = None
+    if not a.no_surface:
+        try:
+            if a.fetch_surface_model:
+                fetch_surface_model(a.surface_model)
+            if a.surface_model.exists():
+                surface = Surface(a.surface_model, threads=a.threads)
+                log.info("sidewalk segmenter %s (%d px)", a.surface_model.name, surface.size)
+            else:
+                log.warning("no sidewalk segmenter at %s: run with --fetch-surface-model (about 15 MB);"
+                            " navigation's sidewalk rule is off", a.surface_model)
+        except Exception as e:
+            log.warning("sidewalk segmenter unavailable (%s); navigation's sidewalk rule is off", e)
+    if surface and not depth and not a.image:
+        log.warning("the sidewalk segmenter needs the depth model (its strips ride on the depth posts); it is off")
+        surface = None
     detector = None
     if not a.no_detector:
         if a.fetch_detector_model:
@@ -955,6 +1071,17 @@ def main() -> None:
                       f"surface base {st['base_deg']:5.1f} deg down the disc -> Lab 5 row {st['nearness']:.3f}"
                       f" ({'blocked' if st['nearness'] is not None and st['nearness'] >= 0.68 else 'clear'})"))
             print(f"  ({ms:.0f} ms; blocked when the base's Lab 5 row >= 0.68 of the image; the stop row is 0.794: lab/fisheye_geom.py)")
+        if surface:
+            t0 = time.time()
+            surf = surface_strips(surface.labels(crop), circle_mask(surface.size // 4) if circle[2] < 0.5 else None,
+                                  a.hfov, a.cam_height)
+            ms = (time.time() - t0) * 1000
+            for name in STRIPS:
+                st = surf.get(name)
+                print(f"  {name:>13}: " + ("too little ground in view" if st is None else
+                      f"sidewalk {st['sidewalk_frac']:.0%}, road {st['road_frac']:.0%}"
+                      f" ({'walkable' if st['sidewalk_frac'] >= 0.5 else 'not sidewalk'})"))
+            print(f"  ({ms:.0f} ms; navigation walks a strip at sidewalk >= 50%: lab/vision.py SIDEWALK_MIN)")
         if gemma and a.look:
             print("  Gemma:", gemma.answer(jpeg, a.look))
         elif gemma:
@@ -962,7 +1089,8 @@ def main() -> None:
         return
 
     eyes = Eyes(RobotLink(a.robot), depth, gemma, hz=a.hz, describe_every=a.describe_every, advertise=a.advertise,
-                hfov_deg=a.hfov, wb=not a.no_white_balance, detector=detector, source=a.source, always=a.always)
+                hfov_deg=a.hfov, wb=not a.no_white_balance, detector=detector, source=a.source, always=a.always,
+                surface=surface)
     eyes.serve(a.port)
     log.info("serving /look on port %d (robot reaches it at %s); frames from %s", a.port, a.advertise, a.robot)
     threading.Thread(target=eyes.gemma_loop, daemon=True).start()

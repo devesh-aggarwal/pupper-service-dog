@@ -107,6 +107,7 @@ def debug_state(robot=None) -> dict:
     dets = [_detection(d) for d in vision.VISION["detections"]] if now - vision.VISION["time"] <= vision.FRESH_S else []
     fresh = vision.fresh_freespace()
     strips = [{**st, "bearings": STRIP_BEARINGS.get(st["name"]), "blocked": vision.strip_blocked(st),
+               "walkable": vision.strip_walkable(st),  # navigation's sidewalk rule (None: no segmenter)
                "curve": row_curve(st["nearness"], *STRIP_BEARINGS[st["name"]], 2.0)
                if st.get("nearness") is not None and st["name"] in STRIP_BEARINGS else []}
               for st in (fresh or [])]
@@ -118,7 +119,7 @@ def debug_state(robot=None) -> dict:
     return {
         "time": now,
         "verdict": {"forward": vision.path_blocked(walk, 0.0), "by_detector": vision.detection_blocked(walk, 0.0),
-                    "by_depth": vision.freespace_blocked(walk, 0.0)},
+                    "by_depth": vision.freespace_blocked(walk, 0.0), "sidewalk_ahead": vision.sidewalk_seen()},
         "detections": dets,
         "detections_age_s": round(now - vision.VISION["time"], 1) if vision.VISION["time"] else None,
         "min_score": vision.MIN_SCORE,
