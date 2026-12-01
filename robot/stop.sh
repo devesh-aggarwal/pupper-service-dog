@@ -14,6 +14,9 @@ pkill -f "[v]ision/eyes.py"  # blind mode's eyes service on the Pi
 pkill -INT -f "[g]emini_pupper.launch.py"
 for i in $(seq 1 15); do pgrep -f "[r]os2_control_node" >/dev/null || break; sleep 1; done
 pkill -9 -f "[g]emini_pupper.launch.py"; pkill -9 -f "[/]opt/ros/jazzy/lib/"; pkill -9 -f "[/]home/pi/pupperv3-monorepo/ros2_ws/install/"
+# The launch file's camera white-balance setter (a bash "until ros2 param set /camera ..." loop) runs
+# ros2 from /opt/ros/jazzy/bin, which the line above misses: a loop left from one start kept going.
+pkill -f "[u]ntil ros2 param set /camera"; pkill -f "[/]opt/ros/jazzy/bin/ros2 param set /camera"
 # The person follower runs from the follow_me_pupper repo, outside the paths above.
 # SIGTERM first so it releases the Hailo; a respawned copy can outlive the launch.
 pkill -f "[f]ollow_service.py" && sleep 2; pkill -9 -f "[f]ollow_service.py"
