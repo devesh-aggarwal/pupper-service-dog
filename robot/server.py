@@ -112,6 +112,7 @@ async def lifespan(app: FastAPI):
     tools.vision = make_vision()
     tools.gemini_view = undistort_jpeg  # collapse watch's camera check sees what Gemini Live sees
     tasks = [asyncio.create_task(detections.run()), asyncio.create_task(behaviors.watch_for_collapse(tools))]
+    log.info("navigation: %s", behaviors.start_gps())  # NMEA from a USB receiver or GPS2IP ($PUPPER_GPS)
     yield
     for task in tasks:
         task.cancel()
@@ -496,6 +497,26 @@ def debug_state():
 def debug_tuning(req: TuningIn):
     """Move the stop row (Lab 5's STOP_BOTTOM) until the server restarts. Moves nothing."""
     return behaviors.set_stop_bottom(req.stop_bottom).as_dict()
+
+
+class GpsIn(BaseModel):
+    lat: float
+    lon: float
+    accuracy_m: float | None = None
+    source: str = "post"
+
+
+@app.get("/gps")
+def gps():
+    """Navigation's GPS fix, compass heading and route (lab/navigation.py). Moves nothing."""
+    return behaviors.gps_state(T())
+
+
+@app.post("/gps")
+def gps_post(req: GpsIn):
+    """A GPS fix from a phone page or by hand, for navigation. Moves nothing."""
+    ok = behaviors.update_gps(req.lat, req.lon, req.accuracy_m, req.source)
+    return {"success": ok, "message": "fix stored" if ok else "not a valid position"}
 
 
 @app.post("/heard")

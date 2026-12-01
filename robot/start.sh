@@ -27,6 +27,9 @@ free_port() {  # stop whatever is serving port 8000 (an older robot server)
   return 0
 }
 ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/install/local_setup.bash; export ROS_LOCALHOST_ONLY=1"
+# Walks stop only for things the detector names (a person, a chair): the depth sense saw obstacles on
+# clear floor (lab/vision.py, USE_DEPTH). PUPPER_DEPTH_OBSTACLES=on robot/start.sh brings it back.
+export PUPPER_DEPTH_OBSTACLES=${PUPPER_DEPTH_OBSTACLES:-off}
 
 [ -f "$REPO/web/dist/index.html" ] || { echo "Missing $REPO/web/dist: run robot/setup.sh first (it builds the web app)"; exit 1; }
 if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then
@@ -52,12 +55,12 @@ for i in $(seq 1 30); do curl -s -o /dev/null localhost:8000/health && break; sl
 curl -s -o /dev/null localhost:8000/health || { echo "robot server did not start; see $LOG/server.log"; exit 1; }
 
 # Blind mode's eyes service, on the Pi: the object detector and the depth sense (vision/eyes.py),
-# about 1 Hz. Without it find only turns. Gemma (for things the detector can't name) goes through Google's API with the Gemini
+# about 1 Hz, and navigation's sidewalk segmenter (about 15 MB, fetched once). Without it find only turns. Gemma (for things the detector can't name) goes through Google's API with the Gemini
 # key; PUPPER_EYES_GEMMA=off for detector and depth only. PUPPER_EYES=off skips this. Log: $LOG/eyes.log.
 pkill -f "[v]ision/eyes.py" 2>/dev/null
 GEMMA="--no-gemma"; [ "${PUPPER_EYES_GEMMA:-on}" != "off" ] && [ -s "$KEY_FILE" ] && GEMMA="--gemma-api-key-file $KEY_FILE"
 if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL" 2>/dev/null; then
-  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --depth-size 224 --fetch-depth-model --fetch-detector-model \
+  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --depth-size 224 --fetch-depth-model --fetch-detector-model --fetch-surface-model \
     > $LOG/eyes.log 2>&1 < /dev/null &
   for i in $(seq 1 20); do curl -s -o /dev/null localhost:8100/health && break; sleep 1; done
   curl -s -o /dev/null localhost:8100/health && echo "      eyes: detector + depth on the Pi (log $LOG/eyes.log)" \

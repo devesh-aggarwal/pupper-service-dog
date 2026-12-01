@@ -57,9 +57,17 @@ By voice (or text, with `lab/chat.py`):
   taller than wide count, `vision.standing_ok`, so the person on the floor is never the one it fetches),
   walks up to them and sounds its alarm with SOMEONE NEEDS HELP on the screen. Collapse watch stays
   quiet meanwhile so it doesn't walk back. It moves on its own: clear floor, hand near the e-stop.
+  Then "lead me to them" (`lead_to_fallen`): it looks for the person on the floor (turning about first,
+  then 60 degrees at a time), and walks back to them with collapse watch's own careful approach (a fresh
+  camera check each step, stopping about 1 m away) so the helper can follow; "stop" or "I'm okay" ends it.
 - **Reminders** (`remind`, `lab/reminders.py`): "remind me to take my pills in 2 minutes". When due,
   the screen turns red with it, Pupper beeps for 10 s and says it out loud. Nothing moves; a restart
   forgets them.
+- **Navigation** (`navigate`, `navigation`, `lab/nav_agent.py`, `lab/navigation.py`): outdoors, "take me to
+  Green Library". A navigator agent (Gemini, function calling) takes Google Maps' walking route as its plan
+  and walks it, by GPS and the IMU's compass: a local planner steers around things in the way, and when
+  it is stuck the agent looks, detours, reroutes or asks. It walks only on sidewalk it can see, and asks
+  the person before any road (they see traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
 
 ## What's where
 
@@ -79,6 +87,7 @@ By voice (or text, with `lab/chat.py`):
 │   ├── debug_view.py    what the debug page (GET /debug) shows, and its STOP_BOTTOM tuning
 │   ├── collapse_watch.py  someone collapses in view: walk up, ask, alarm; call_for_help, go_get_help
 │   ├── reminders.py     remind: red screen, beep and said out loud when due
+│   ├── navigation.py    navigate, navigation: Google walking directions, GPS + IMU compass, a step at a time
 │   ├── test.py          python3 lab/test.py      (tests on a fake robot: the lab's and every mode's)
 │   └── chat.py          python3 lab/chat.py      (talk to Gemini in text)
 ├── tricks/              one folder per trick (policy.json + trick.yaml)
@@ -146,6 +155,7 @@ alerts) and outcome live. Ctrl+C stops everything (`robot/stop.sh`).
 | `robot/stop.sh` | the same stop, from another terminal (also if Pupper overheats) |
 | `PUPPER_EYES_GEMMA=off ./run_pupper.sh` | blind mode's eyes send nothing to Google (detector and depth only) |
 | `PUPPER_EYES=off ./run_pupper.sh` | no eyes service at all (`find` then only turns) |
+| `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` | walks stop for the depth sense's unnamed obstacles too (`start.sh` turns them off: on clear floor in a new room it saw "something low" and stopped every walk short; named things like a person or a chair always stop a walk) |
 
 Under it, `robot/start.sh` starts the robot stack, the robot server, the eyes service and the app
 full-screen on Pupper's own screen (its mic and speaker): that kiosk is the default.
@@ -162,6 +172,13 @@ square", "follow me", "I'm deaf" (then knock on a table).
 
 Debugging: `tail -f /tmp/gemini-pupper/server.log` (your `lab/` code) and
 `/tmp/gemini-pupper/robot.log` (ROS 2); `curl localhost:8000/system/mode` shows the real state.
+
+IMU heading check: `python3 robot/imu_heading.py` (robot stack running, ROS 2 sourced as in
+`robot/start.sh`) prints the IMU's yaw as a compass heading, its noise and the body tilt, twice a
+second. It only listens to `/imu_sensor_broadcaster/imu` and never moves the robot. The IMU's
+rotation vector is magnetometer-fused, so it may work as a compass; the motors may spoil that.
+Press Enter while Pupper faces north (by a phone's compass), then point it N, E, S, W lying, standing
+and walking, and compare.
 
 ### With uv, and the Mac's mic as Pupper's mic
 
@@ -205,7 +222,7 @@ the Pi) stay quick, the Wi-Fi uplink is the bottleneck. At a venue Pupper's upli
   off stops the frames altogether. The session also ends a turn after about 0.6 s without speech
   (`realtimeInputConfig` there, end sensitivity high) rather than waiting for a quiet a noisy room
   never gives.
-- **Collapse watch**: one frame every 3 s to `gemini-flash-latest`, shrunk to 768 px (`MAX_PX` in
+- **Collapse watch**: one frame about every 2 s to `gemini-3.5-flash-lite`, shrunk to 512 px (`MAX_PX` in
   `vision/gemini_vision.py`). "Stop watching for falls" turns it off for the session.
 - **The eyes service**: a frame every 5 s while idle, about one a second while a search or follow
   runs, to the eyes' model through Google's API. `PUPPER_EYES_GEMMA=off ./run_pupper.sh` keeps the
@@ -226,6 +243,7 @@ python3 lab/test.py todo9      # one TODO
 python3 lab/test.py deaf       # deaf mode (robot/test_deaf_mode.py)
 python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one group: blind find
 python3 lab/test.py collapse   # collapse watch (robot/test_collapse.py)
+python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world with obstacles, GPS, routes, a scripted Gemini)
 python3 hearing/test_signal.py # the sound detector's signal chain (needs numpy and scipy)
 python3 lab/chat.py            # your prompt and tools, on a fake robot: nothing moves
 python3 lab/chat.py --show     # print every tool description as Gemini reads it, then chat
@@ -448,12 +466,12 @@ the ground and a hand near the e-stop.
 
 **Watching.** It is on from the moment the robot server starts (`collapse_watch(enabled=false)`
 turns it off; the prompt has Gemini do that when someone asks it to stop watching for falls).
-Every 3 s the server's watcher sends Pupper's latest camera frame to Gemini
-(`gemini-flash-latest`, or `$PUPPER_VISION_MODEL`) and asks whether a person is lying or slumped
+About every 2 s (`CHECK_EVERY_S` 1 s apart, each call about 1 s) the server's watcher sends Pupper's latest camera frame to Gemini
+(`gemini-3.5-flash-lite`, or `$PUPPER_VISION_MODEL`; `gemini-flash-latest` thinks first and took 7-10 s a check) and asks whether a person is lying or slumped
 on the floor and may have collapsed: not sitting, not on a bed or sofa, not exercising. It needs
 internet and the Gemini key (`~/.config/gemini-pupper/api_key` or `$GEMINI_API_KEY`); without a
-key it stays off and the server log says so. Each check is one Gemini API call, about 1,200 an
-hour, and the frames go to Google (the undistorted view, at most 768 px on the long side, `MAX_PX`
+key it stays off and the server log says so. Each check is one Gemini API call, about 1,800 an
+hour, and the frames go to Google (the undistorted view, at most 512 px on the long side, `MAX_PX`
 in `vision/gemini_vision.py`; see [Slow Wi-Fi](#slow-wi-fi)).
 
 **What happens.** Seen twice in a row (one odd frame isn't enough):
@@ -491,6 +509,103 @@ Notes:
 - Turns aim from where the person is across the picture, taking the undistorted view as 220 degrees wide
   (`CAMERA_HFOV_DEG`); each turn looks again, so they correct themselves.
 - **Checks:** `python3 lab/test.py collapse` (on a fake robot, with a fake camera check).
+
+## Navigation
+
+`lab/nav_agent.py` (the navigator and the `navigate` / `navigation` tools) on `lab/navigation.py` (GPS, the
+compass, Google's routes), with `GET`/`POST /gps` on the robot server. Outdoors only: GPS needs open sky.
+**It moves the robot a long way on its own**, so walk beside it with the gamepad (right stick = e-stop),
+and try it first on a short path with no street to cross.
+
+**Three layers.** Google's route is the plan, not the commands:
+
+| Layer | What it does |
+| --- | --- |
+| Navigator agent | Gemini with function calling (`PUPPER_NAV_MODEL`, default `gemini-3.5-flash-lite`, the Gemini key), deciding between moves and whenever the layer below reports: `follow_route` (walk the current step), `detour` (a few metres to one side), `reroute` (a new Google route from here), `look` (a question about the camera's view), `surroundings`, `wait`, `say`, `ask_person`, `finish`. It never sends a speed. Without Gemini, or when a call fails, `RuleBrain` decides by fixed rules (detour each side, then reroute, then ask); `PUPPER_NAV_BRAIN=rules` uses only the rules |
+| Local planner | 20 Hz, no LLM: steers toward the subgoal (6 m ahead on the route's line, or a detour point) through what is open, by the depth strips and the detector's boxes (`choose_heading`): straight when the way is open, else the open direction nearest the goal with room for its body, keeping to one side while going around something. Reports `stuck` when nothing is open for 8 s or it gets no closer for 15 s |
+| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; a crossing gate: a step whose instruction names a road or a crossing needs the person's OK first; and the sidewalk rule (below) |
+
+Between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s) the position is dead reckoned from the speeds
+sent and the compass, and pulled toward each new fix. One navigation is one queued job: `stop` and the
+e-stop end it. When the agent asks the person something, the job ends and the plan waits; `navigation(action=
+"continue", reply="...")` carries their answer back (and approves a road step), `skip` moves past a step they
+carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collapse watch is held off while it
+walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
+compass reading or a Maps key, and refuses a route over 2 km (probably the wrong place).
+
+**Turn-by-turn narration** (`lab/nav_narration.py`). While it walks, Pupper tells the person what is coming,
+in their steps (about 0.75 m each, rounded): "Let's go. Head north on Lomita Mall. Then in about 80 steps, turn
+left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there so you can check for
+traffic."; "In about 15 steps..."; "Turn left onto the path now."; "A bench on your right."; "Something's in the
+way. Going around it on the left."; "This way is blocked. Finding another way."; "Arriving in about 40 steps";
+"We've arrived at ...". Street names are said in full ("Serra St" -> "Serra Street"). A thing close by is said
+once while it stays in view. These cues are `nav_say` events (no display, no `for_gemini`): the web app says
+them in the browser's own voice (`speakWhenQuiet` in `web/services/speak.ts`), once Gemini Live stops talking
+(a turn cue waits at most 6 s, any other is dropped after 4 s), and captions them. So they are instant, word
+for word, and work without Gemini; Gemini is told not to repeat them. Verbosity: `detailed` (the default:
+turns, arrival, detours, things close by, and "Still on Lomita Mall, about 100 steps to go" every 50 m or a
+minute on a long stretch), `normal` (no reminders), `quiet` (turns, roads and arrival only).
+
+**Voice controls** (`navigation`'s actions, also while walking): "slower" / "faster" (0.25, 0.32, 0.4, 0.5 m/s;
+the planner reads it every tick), "talk less" / "more detail" (`quieter` / `more_detail`), and "where are we?"
+(`status`: "We're on Lomita Mall, heading north. In about 40 steps we turn right onto Panama Mall. About 70
+steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robot/start.sh` doesn't).
+
+**Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
+(its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
+local planner still steers by the depth sense either way, but nothing unnamed (a pole, a bollard, a curb)
+makes it stop. Walk beside it, or start with `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` (more false stops).
+
+**Sidewalk only.** Pupper walks only on sidewalk it can see. The eyes service's segmenter (SegFormer-B0 trained
+on Cityscapes, `Surface` in `vision/eyes.py`, about 15 MB, fetched once by `robot/start.sh`) labels each frame,
+and every depth strip also carries `sidewalk_frac`: the share of the ground 0.5-3 m ahead in that strip that is
+sidewalk (people, bikes and poles standing on it are left out). A strip under 50% sidewalk
+(`vision.SIDEWALK_MIN`) is closed to the local planner, so it steers back onto the sidewalk when GPS pulls it
+toward a lawn or the street. The supervisor never takes a forward step into a strip that isn't sidewalk. When
+none is visible ahead for 5 s, or the rule alone keeps it from getting closer, `follow_route` / `detour` stop
+with `no_sidewalk`: `RuleBrain` turns toward the side with more sidewalk once, then asks the person to guide it
+back. The rule is lifted on a road step the person has approved, so crossings still work. It stays out of the
+way when there is no surface data (no segmenter, or the depth model is off: the segmenter rides on its posts),
+with one warning in the log. `PUPPER_SIDEWALK_ONLY=off robot/start.sh` turns it off, for a campus path the
+model doesn't call sidewalk. To see what it sees, `GET /debug` shows `walkable` per strip and
+`verdict.sidewalk_ahead`, or run `python3 vision/eyes.py --image frame.jpg` on a saved frame. The model was
+trained on dashcam video and our camera is a fisheye 22 cm off the ground, so check it at a sidewalk's edge
+before you trust it.
+
+**Stairs.** Google's walking routes can't avoid stairs ("Turn right / Take the stairs" came up on the first
+real route on campus). `navigate` says up front which steps take them; Pupper never walks one: the agent
+reroutes once, then asks to be carried and the person says skip.
+
+These walks are longer than one `move` may be (`MoveLimits.distance_max`, 7 m): like `find`'s roam, they are
+many short ticks with the obstacle rule on each, capped per run (`JOB_MAX_S`, 900 s; 40 decisions). The
+speed and turn limits are unchanged.
+
+**Where it is: GPS.** The robot server reads NMEA from `$PUPPER_GPS` when it starts:
+
+| Source | How |
+| --- | --- |
+| USB receiver (u-blox, e.g. a VK-162) | plug it into a black USB 2.0 port (USB 3 noise can stop a fix); it is read from `/dev/ttyACM0` with no setting |
+| iPhone with GPS2IP | in GPS2IP, turn on the TCP server (port 11123), then start with `PUPPER_GPS=tcp://<phone-ip>:11123`. Phone and Pupper must reach each other: the iPhone's Personal Hotspot is the reliable way (the phone is then `172.20.10.1`); campus Wi-Fi often blocks it. GPS2IP Lite sends a new fix only every 5-6 s (it repeats the old one in between; repeats are ignored, so a fix up to 8 s old counts, `GPS_STALE_S`), and its server stopped when the app was in the background: keep it open with the screen on |
+| By hand or a phone page | `POST /gps` with `{"lat": .., "lon": .., "accuracy_m": ..}` |
+
+`curl localhost:8000/gps` shows the fix, its age, the source's state, the compass heading and the route.
+
+**Which way it faces: the IMU's compass.** The IMU (a BNO08x) runs its magnetometer-fused rotation
+vector, so its yaw is a compass. `robot/imu_heading.py` measured it (lying down and standing, against an
+iPhone's compass): yaw -44 deg faces north and every direction was within about 10 deg. That is
+`NORTH_YAW_DEG`; to change it without editing code, put `{"north_yaw_deg": <yaw facing north>}` in
+`~/.config/gemini-pupper/heading.json`. If Pupper drifts off the line in one direction, re-measure it.
+
+**The Google Maps key.** Not the Gemini key: a Google Cloud project with billing on and the Routes API
+enabled (Google's monthly free usage covers testing). Put the key in
+`~/.config/gemini-pupper/maps_api_key` on the Pupper (or `$GOOGLE_MAPS_API_KEY`), never in the repo.
+Read Google Maps Platform's Service Specific Terms before relying on it: older versions of the terms
+forbade using directions for autonomous vehicle control.
+
+**Checks:** `python3 lab/test.py nav` walks routes in a simulated world: the fake robot moves by the speeds it
+sends, and the IMU, the GPS and the depth strips (from obstacles placed in the world) report back. It covers
+walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS, every narration cue in order and at the right distance, the voice controls,
+a scripted Gemini (each result goes back as a functionResponse), Gemini being unreachable, and stop.
 
 ## Safety
 

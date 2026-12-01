@@ -132,7 +132,9 @@ def update_freespace(strips: list, mode: str = "relative", eyes_url: str = "", c
             clean.append({"name": name,
                           "closest_m": None if closest is None else max(0.0, float(closest)),
                           "near_frac": None if near is None else max(0.0, min(1.0, float(near))),
-                          "nearness": None if nearness is None else max(0.0, min(1.0, float(nearness)))})
+                          "nearness": None if nearness is None else max(0.0, min(1.0, float(nearness))),
+                          **{k: None if st.get(k) is None else max(0.0, min(1.0, float(st[k])))
+                             for k in ("sidewalk_frac", "road_frac")}})
         except (KeyError, TypeError, ValueError):
             continue
     try:
@@ -243,6 +245,33 @@ def freespace_blocked(vx: float, vy: float) -> str | None:
             " (a chair leg, a cable, a shoe?). I won't walk into it")
 
 
+# ============================================================ the surface sense (navigation's sidewalk rule)
+# The eyes service's segmenter (vision/eyes.py, Surface) labels the ground just ahead of the feet in each
+# strip: sidewalk_frac is the share of it that is sidewalk (road_frac: road). Navigation walks only where
+# it sees sidewalk (lab/nav_agent.py); no surface data (no model, stale posts) leaves the rule out of the way.
+SIDEWALK_MIN = 0.5  # a strip is walkable when at least this much of its ground ahead is sidewalk
+
+
+def strip_walkable(st: dict) -> bool | None:
+    """Is this strip's ground ahead sidewalk? None: the strip has no surface data."""
+    f = st.get("sidewalk_frac")
+    return None if f is None else f >= SIDEWALK_MIN
+
+
+def surface_strips() -> dict[str, float] | None:
+    """{strip: sidewalk_frac} from the latest fresh summary, or None when there is no surface data."""
+    out = {st["name"]: st["sidewalk_frac"] for st in (fresh_freespace() or []) if st.get("sidewalk_frac") is not None}
+    return out or None
+
+
+def sidewalk_seen() -> bool | None:
+    """Is there sidewalk in any strip ahead? None: no surface data (the rule doesn't apply)."""
+    fr = surface_strips()
+    if fr is None:
+        return None
+    return any(f >= SIDEWALK_MIN for n, f in fr.items() if n in AHEAD)
+
+
 # ============================================================ the detector
 def in_lens(box: list) -> float | None:
     """How much of a box (0..1) is inside the camera's image disc, as the eyes service measured it.
@@ -346,7 +375,13 @@ def detection_blocked(vx: float, vy: float) -> str | None:
 def path_blocked(vx: float, vy: float) -> str | None:
     """None if nothing close is in the way of a move at (vx, vy), else why not. The detector names
     what it knows (a chair, a person); the depth sense catches anything else without naming it."""
-    return detection_blocked(vx, vy) or freespace_blocked(vx, vy)
+    return detection_blocked(vx, vy) or (freespace_blocked(vx, vy) if USE_DEPTH else None)
+
+
+# The depth sense can see "something low" on clear floor (it did in a new room, and every walk stopped
+# short). PUPPER_DEPTH_OBSTACLES=off (robot/start.sh sets it) leaves only the detector's named things
+# (a person, a chair) to stop a walk; the depth sense still picks roam directions and ranges.
+USE_DEPTH = os.environ.get("PUPPER_DEPTH_OBSTACLES", "on") != "off"
 
 
 # ============================================================ is a thing in view?
@@ -382,7 +417,11 @@ def visible(name: str, since: float = 0.0) -> dict | None:
     if VISION["time"] < since:
         return None
     hits = [d for d in fresh() or [] if matches(name, d["label"]) and standing_ok(name, d["box"])]
-    return max(hits, key=lambda d: d["score"]) if hits else None
+    if not hits:
+        return None
+    if name == STANDING_PERSON:  # with two people, the best score flips between them: commit to the nearest (tallest box)
+        return max(hits, key=lambda d: d["box"][3])
+    return max(hits, key=lambda d: d["score"])
 
 
 def eyes_url() -> str:

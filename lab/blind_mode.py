@@ -249,6 +249,10 @@ def update_target(name: str, box: list | None, score: float = 1.0, source: str =
 def target_box(name: str) -> tuple[list, str, bool] | None:
     """The freshest box for ``name``: the eyes service's, else the COCO detector's.
     (box, source, bottom_known) or None. A detector's box always has a real bottom edge."""
+    if name == vision.STANDING_PERSON:  # people: the detector is fast and steady; Gemma's box may be the other person
+        hit = vision.visible(name)
+        if hit:
+            return hit["box"], "detector", True
     if (TARGET["box"] is not None and TARGET["name"] == name and time.time() - TARGET["time"] <= TARGET_FRESH_S
             and vision.standing_ok(name, TARGET["box"])):  # go get help: Gemma's box must be someone standing too
         return TARGET["box"], TARGET["source"] or "eyes", bool(TARGET.get("bottom_known", True))
@@ -742,6 +746,12 @@ async def beacon_tool(robot: Robot, enabled: bool, seconds: float = BEACON_S) ->
                                  " sound to walk to it. Call beacon with enabled=false only after they say they have it"
                                  " ('got it'); if they want it to stop right now, call stop")
         return Result(True, "stopped beeping" if stop_beacon() else "I wasn't beeping")
+    # On the robot Gemini started the beep mid walk-up, as if it had arrived: refuse while a search runs
+    # (judged like find's one-search-at-a-time check). The walk-up beeps by itself when it gets there.
+    busy = next((d["name"] for d in (EXPLORING, WANTED) if d["name"] and d.get("stops") == robot.stops), "")
+    if busy and (robot.current is not None or not robot.commands.empty()):
+        return Result(False, f"not beeping yet: I'm still looking for or walking up to the {busy}, and I beep by myself"
+                             " when I get there. Don't say I have arrived until you are told I arrived")
     res = start_beacon(robot, "", seconds)
     if res.ok:
         announce("beacon", "beeping", "", "BEEPING", "walk toward the sound; say 'got it' to stop", GREEN,

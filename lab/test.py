@@ -31,6 +31,8 @@ if args[:1] == ["blind"]:
     sys.exit(run("test_blind_mode.py", *args[1:]))
 if args == ["collapse"]:
     sys.exit(run("test_collapse.py"))
+if args == ["nav"]:
+    sys.exit(run("test_navigation.py"))
 if args:
     sys.exit(run("test_tools.py", *args))
 lab = run("test_tools.py")
@@ -40,4 +42,6 @@ print("=" * 60)
 blind = run("test_blind_mode.py")
 print("=" * 60)
 collapse = run("test_collapse.py")
-sys.exit(lab or deaf or blind or collapse)
+print("=" * 60)
+navigation = run("test_navigation.py")
+sys.exit(lab or deaf or blind or collapse or navigation)
