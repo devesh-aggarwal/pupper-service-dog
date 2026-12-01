@@ -718,6 +718,9 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 if isinstance(brain, GeminiBrain):
                     brain.pending = None
                     brain.tell(f"(You were unavailable; by the fixed rules I called {name} {json.dumps(args)}.)")
+        if not still_ours():  # stopped or replaced while the brain was deciding (a Gemini call can take a while)
+            robot.send_speed(0, 0, 0)
+            return Result(False, "the navigation was ended")
         log.info("navigator: %s %s", name, json.dumps(args)[:160])
         robot.send_speed(0, 0, 0)
         last, end = await tool_call(name, args)

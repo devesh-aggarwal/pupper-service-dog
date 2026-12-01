@@ -489,6 +489,22 @@ async def agent_tests() -> None:
     finally:
         agent.SIDEWALK_ONLY = True
 
+    # 9b. The route is stopped while Gemini is still deciding: the run ends quietly, nothing runs on a cleared route.
+    def slow_then_walk(body):
+        nav.ROUTE.clear()  # "cancel that navigation" arrives during the call
+        return {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "get_status", "args": {}}}]}}]}
+
+    rig, w = fresh(route(("north", 25, "Head north")), heading=0.0)
+    agent.make_brain = lambda: agent.GeminiBrain("test-key", post=slow_then_walk)
+    start = len(rig.records)
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    crashed = [r for r in rig.outcomes(start) if "raised" in r or "failed" in r.lower()]
+    check("stopped while the navigator was still deciding: it ends quietly, no crash, no walking",
+          not crashed and all(m.linear.x == 0 for _, m in rig.robot.twists()) and not nav.ROUTE,
+          str(rig.outcomes(start)[-3:]))
+    rig.close()
+
     # 10. stop and navigation stop.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)
     await tools.call(rig.ts, "navigate", {"destination": "the bookstore"})
