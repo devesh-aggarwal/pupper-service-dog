@@ -27,6 +27,9 @@ free_port() {  # stop whatever is serving port 8000 (an older robot server)
   return 0
 }
 ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/install/local_setup.bash; export ROS_LOCALHOST_ONLY=1"
+# Walks stop only for things the detector names (a person, a chair): the depth sense saw obstacles on
+# clear floor (lab/vision.py, USE_DEPTH). PUPPER_DEPTH_OBSTACLES=on robot/start.sh brings it back.
+export PUPPER_DEPTH_OBSTACLES=${PUPPER_DEPTH_OBSTACLES:-off}
 
 [ -f "$REPO/web/dist/index.html" ] || { echo "Missing $REPO/web/dist: run robot/setup.sh first (it builds the web app)"; exit 1; }
 if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then

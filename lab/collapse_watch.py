@@ -41,7 +41,7 @@ from tool_registry import Param, tool
 
 log = logging.getLogger("collapse")
 
-CHECK_EVERY_S = 3.0  # how often the camera is checked (each check is one Gemini call)
+CHECK_EVERY_S = 1.0  # pause between camera checks (each is one Gemini call of ~1 s): a check about every 2 s
 CONFIRM = 2  # sightings in a row before Pupper acts: one odd frame isn't enough
 CAMERA_HFOV_DEG = 220.0  # the undistorted view's width (robot/server.py); rough is fine: each turn looks again
 TURN_IF_OFF_DEG = 12.0  # someone less than this off-centre is straight ahead: no turn
@@ -52,7 +52,7 @@ CLOSE_ENOUGH_M = 0.15  # ... give or take this
 MAX_STEP_M = 0.4  # walk at most this far before looking again
 APPROACH_STEPS = 10  # turns and steps in all
 SETTLE_S = 0.5  # after a step, before the next frame (no motion blur)
-EYES_WAIT_S = 3.0  # how long a step waits for the obstacle sense to see (it idles until woken)
+EYES_WAIT_S = 8.0  # how long a step waits for the obstacle sense to see (it idles until woken; 3 s gave up on the Pi)
 ASK_S = 3.0  # "Are you okay?" is asked before the siren starts
 ALARM_S = 5.0  # the siren, while the screen flashes; always before the call
 CALLING_SHOW_S = 60.0  # CALLING 911 stays on the screen this long
@@ -151,7 +151,7 @@ async def watch_for_collapse(robot: Robot) -> None:
         await robot.sleep(CHECK_EVERY_S)
         try:
             what = await look_once(robot)
-            if what.startswith(("someone", "busy")):
+            if what.startswith("someone"):  # not "busy": with a check every ~2 s it filled the live view
                 log.info("collapse watch: %s", what)
         except Exception:
             log.exception("collapse watch failed; still watching")
@@ -186,6 +186,8 @@ async def _eyes_seeing(robot: Robot) -> str | None:
     if not vision.eyes_alive():
         return "my obstacle sense (the eyes service) isn't running"
     vision.wake()
+    if not vision.USE_DEPTH:  # depth obstacles off (robot/start.sh): the detector's named things still stop a step
+        return None
     end = robot.now() + EYES_WAIT_S
     while vision.fresh_freespace() is None:
         if robot.now() >= end:
@@ -217,7 +219,7 @@ async def _step(robot: Robot, metres: float) -> Result:
         end = robot.now() + seconds
         while robot.now() < end - 1e-6:
             why = (FELL_MESSAGE if robot.fallen else vision.path_blocked(APPROACH_SPEED, 0.0)
-                   or ("my obstacle sense went blind" if vision.fresh_freespace() is None else None))
+                   or ("my obstacle sense went blind" if vision.USE_DEPTH and vision.fresh_freespace() is None else None))
             if why:
                 robot.send_speed(0, 0, 0)
                 LAST_STEP["result"] = Result(False, why)
@@ -297,7 +299,7 @@ async def say_calling(robot: Robot) -> None:
 async def _cancel(robot: Robot) -> None:
     """Stop the emergency where it is (and Pupper, if it was walking up)."""
     global _task
-    walking = _stage == "approach"
+    walking = _stage in ("approach", "lead")  # walking up to them, or leading a helper back to them
     if _task is not None and not _task.done():
         _task.cancel()
         try:
@@ -331,7 +333,11 @@ async def emergency_response(robot: Robot, okay: bool) -> Result:
 # ============================================================ what the robot does: asked for help
 GO_HELP_S = 120.0  # go get help: how long to search for someone standing
 HELP_SAY = ("[go get help, from your body] You reached someone standing up. Say out loud to them, in one short"
-            " sentence: \"Someone has fallen and needs help, please come with me.\" Don't mention beeping.")
+            " sentence: \"Someone has fallen and needs help, please come with me.\" Don't mention beeping. When they"
+            " ask you to take them there ('lead me to them', 'show me', 'where are they'), call lead_to_fallen.")
+LEAD_TURNS = 4  # leading back: turn about (they are behind me), then up to 3 more 60-degree turns, looking each time
+LEAD_SAY = ("[go get help, from your body] You led the helper back: the person who fell is right in front of you."
+            " Say out loud, in one short sentence: \"Here they are.\"")
 
 
 async def call_for_help(robot: Robot, reason: str = "") -> Result:
@@ -389,6 +395,60 @@ async def _fetch_help(robot: Robot, max_s: float) -> None:
     show_emergency("SOMEONE NEEDS HELP", "Someone fell. Please come with me.", 30.0, siren=True, for_gemini=HELP_SAY)
 
 
+async def lead_to_fallen(robot: Robot) -> Result:
+    """After go_get_help: walk back to the person on the floor so the helper can follow (collapse watch's approach)."""
+    global _task, _stage
+    if robot.fallen:
+        return Result(False, FELL_MESSAGE)
+    if getattr(robot, "vision", None) is None:
+        return Result(False, "I can't find them: my camera checks need the Gemini key on the robot")
+    if _stage == "lead":
+        return Result(True, "already leading the way to them; you will be told when I get there")
+    if _stage:
+        return Result(False, f"I can't lead anyone now: an emergency is going on ({_stage})")
+    await _cancel(robot)  # the finished go-get-help task
+    _stage = "lead"  # the watch doesn't start a second emergency meanwhile; "stop" or "I'm okay" ends it
+    _task = asyncio.ensure_future(_lead_back(robot))
+    await asyncio.sleep(0)
+    return Result(True, "leading the way back: I look for the person on the floor (turning around first if I can't"
+                        " see them), then walk up to them carefully and stop about a meter away; you are told when I"
+                        " get there. Tell the helper in one short sentence to follow you")
+
+
+def _lead_failed(robot: Robot, why: str) -> None:
+    end_emergency(f"couldn't lead back: {why}", QUIET_AFTER_CALL_S, robot)
+    EVENTS.emit("help", f"lead back: {why}", for_gemini=(
+        f"[go get help, from your body] {why}, so I couldn't lead them back. Tell the helper in one short sentence"
+        " that the person who fell is back the way you came."))
+
+
+async def _lead_back(robot: Robot) -> None:
+    global _stage
+    stops = robot.stops
+    try:
+        seen = await look(robot)
+        turns = 0
+        while not (seen and seen.get("down")) and turns < LEAD_TURNS:  # they are behind me: I walked away to get help
+            res = await _turn(robot, 180.0 if turns == 0 else 60.0)
+            if not res.ok:
+                return _lead_failed(robot, f"I couldn't turn ({res.message})")
+            await robot.sleep(SETTLE_S)
+            seen = await look(robot)
+            turns += 1
+        if not (seen and seen.get("down")):
+            return _lead_failed(robot, "I couldn't see the person who fell")
+        how = await approach(robot, seen)  # the same careful walk-up as when they fell
+        log.info("lead back: %s", how)
+        # Anywhere it still sees them, facing them, counts: the helper can see the person from there.
+        if robot.stops != stops or how.startswith(("lost sight", "couldn't turn")):
+            return _lead_failed(robot, how.split(";")[0])
+        end_emergency("led the helper to them", QUIET_AFTER_OK_S, robot)  # the helper is with them now
+        show_emergency("HERE THEY ARE", "the person who fell", 10.0, siren=False, for_gemini=LEAD_SAY)
+    finally:
+        if _stage == "lead":
+            _stage = ""
+
+
 # ============================================================ what Gemini reads
 @tool(
     "emergency_response",
@@ -444,3 +504,14 @@ async def call_for_help_tool(robot: Robot, reason: str = "") -> Result:
 )
 async def go_get_help_tool(robot: Robot, max_seconds: float = GO_HELP_S) -> Result:
     return await go_get_help(robot, max_seconds)
+
+
+@tool(
+    "lead_to_fallen",
+    "After go_get_help, when the person you fetched asks you to take them to the one who fell ('lead me"
+    " to them', 'show me', 'where are they', 'take me there'): you turn around, find the person on the"
+    " floor and walk back to them carefully, so the helper can follow. You are told when you get there."
+    " Only when asked.",
+)
+async def lead_to_fallen_tool(robot: Robot) -> Result:
+    return await lead_to_fallen(robot)

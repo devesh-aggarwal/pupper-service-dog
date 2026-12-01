@@ -30,7 +30,6 @@ export const ANIMATION_NAMES = [
   { id: 'lie_downward_dog', label: 'Downward Dog (lying)', description: 'Lies down, does the yoga downward dog (hips up), then lies back down.' },
   { id: 'stand_downward_dog', label: 'Downward Dog', description: 'From standing, does the yoga downward dog (chest low, hips up) and comes back up to standing.' },
   { id: 'superman', label: 'Superman', description: 'Lies down and stretches its legs out front and back like a flying superhero, then lies still.' },
-  { id: 'pee', label: 'Pee', description: 'From standing, lifts a back leg like a dog peeing, then puts it down.' },
   { id: 'push_up', label: 'Push-up', description: 'From standing, lowers and raises its body like push-ups.' },
   { id: 'sneeze', label: 'Sneeze', description: 'From standing, a quick sneezing jerk of the head and body.' },
   { id: 'swim', label: 'Swim', description: 'Lies down and paddles its legs like swimming, ending lying down.' },

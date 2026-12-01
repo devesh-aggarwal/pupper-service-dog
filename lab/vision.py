@@ -346,7 +346,13 @@ def detection_blocked(vx: float, vy: float) -> str | None:
 def path_blocked(vx: float, vy: float) -> str | None:
     """None if nothing close is in the way of a move at (vx, vy), else why not. The detector names
     what it knows (a chair, a person); the depth sense catches anything else without naming it."""
-    return detection_blocked(vx, vy) or freespace_blocked(vx, vy)
+    return detection_blocked(vx, vy) or (freespace_blocked(vx, vy) if USE_DEPTH else None)
+
+
+# The depth sense can see "something low" on clear floor (it did in a new room, and every walk stopped
+# short). PUPPER_DEPTH_OBSTACLES=off (robot/start.sh sets it) leaves only the detector's named things
+# (a person, a chair) to stop a walk; the depth sense still picks roam directions and ranges.
+USE_DEPTH = os.environ.get("PUPPER_DEPTH_OBSTACLES", "on") != "off"
 
 
 # ============================================================ is a thing in view?
@@ -382,7 +388,11 @@ def visible(name: str, since: float = 0.0) -> dict | None:
     if VISION["time"] < since:
         return None
     hits = [d for d in fresh() or [] if matches(name, d["label"]) and standing_ok(name, d["box"])]
-    return max(hits, key=lambda d: d["score"]) if hits else None
+    if not hits:
+        return None
+    if name == STANDING_PERSON:  # with two people, the best score flips between them: commit to the nearest (tallest box)
+        return max(hits, key=lambda d: d["box"][3])
+    return max(hits, key=lambda d: d["score"])
 
 
 def eyes_url() -> str:

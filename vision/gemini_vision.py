@@ -41,10 +41,10 @@ except ImportError:  # the frame goes as it came
 log = logging.getLogger("vision")
 
 KEY_FILE = Path.home() / ".config" / "gemini-pupper" / "api_key"
-MODEL = os.environ.get("PUPPER_VISION_MODEL", "gemini-flash-latest")
+MODEL = os.environ.get("PUPPER_VISION_MODEL", "gemini-3.5-flash-lite")  # ~1 s; flash-latest thinks, 7-10 s a check
 URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-TIMEOUT_S = 10.0
-MAX_PX = 768  # the long side of the frame sent to Gemini
+TIMEOUT_S = 6.0  # a stuck call must not stall the watch for long
+MAX_PX = 512  # the long side of the frame sent to Gemini (smaller: faster; as Gemini Live gets it)
 JPEG_QUALITY = 80
 
 

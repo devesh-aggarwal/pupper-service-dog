@@ -57,6 +57,9 @@ By voice (or text, with `lab/chat.py`):
   taller than wide count, `vision.standing_ok`, so the person on the floor is never the one it fetches),
   walks up to them and sounds its alarm with SOMEONE NEEDS HELP on the screen. Collapse watch stays
   quiet meanwhile so it doesn't walk back. It moves on its own: clear floor, hand near the e-stop.
+  Then "lead me to them" (`lead_to_fallen`): it looks for the person on the floor (turning about first,
+  then 60 degrees at a time), and walks back to them with collapse watch's own careful approach (a fresh
+  camera check each step, stopping about 1 m away) so the helper can follow; "stop" or "I'm okay" ends it.
 - **Reminders** (`remind`, `lab/reminders.py`): "remind me to take my pills in 2 minutes". When due,
   the screen turns red with it, Pupper beeps for 10 s and says it out loud. Nothing moves; a restart
   forgets them.
@@ -146,6 +149,7 @@ alerts) and outcome live. Ctrl+C stops everything (`robot/stop.sh`).
 | `robot/stop.sh` | the same stop, from another terminal (also if Pupper overheats) |
 | `PUPPER_EYES_GEMMA=off ./run_pupper.sh` | blind mode's eyes send nothing to Google (detector and depth only) |
 | `PUPPER_EYES=off ./run_pupper.sh` | no eyes service at all (`find` then only turns) |
+| `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` | walks stop for the depth sense's unnamed obstacles too (`start.sh` turns them off: on clear floor in a new room it saw "something low" and stopped every walk short; named things like a person or a chair always stop a walk) |
 
 Under it, `robot/start.sh` starts the robot stack, the robot server, the eyes service and the app
 full-screen on Pupper's own screen (its mic and speaker): that kiosk is the default.
@@ -205,7 +209,7 @@ the Pi) stay quick, the Wi-Fi uplink is the bottleneck. At a venue Pupper's upli
   off stops the frames altogether. The session also ends a turn after about 0.6 s without speech
   (`realtimeInputConfig` there, end sensitivity high) rather than waiting for a quiet a noisy room
   never gives.
-- **Collapse watch**: one frame every 3 s to `gemini-flash-latest`, shrunk to 768 px (`MAX_PX` in
+- **Collapse watch**: one frame about every 2 s to `gemini-3.5-flash-lite`, shrunk to 512 px (`MAX_PX` in
   `vision/gemini_vision.py`). "Stop watching for falls" turns it off for the session.
 - **The eyes service**: a frame every 5 s while idle, about one a second while a search or follow
   runs, to the eyes' model through Google's API. `PUPPER_EYES_GEMMA=off ./run_pupper.sh` keeps the
@@ -448,12 +452,12 @@ the ground and a hand near the e-stop.
 
 **Watching.** It is on from the moment the robot server starts (`collapse_watch(enabled=false)`
 turns it off; the prompt has Gemini do that when someone asks it to stop watching for falls).
-Every 3 s the server's watcher sends Pupper's latest camera frame to Gemini
-(`gemini-flash-latest`, or `$PUPPER_VISION_MODEL`) and asks whether a person is lying or slumped
+About every 2 s (`CHECK_EVERY_S` 1 s apart, each call about 1 s) the server's watcher sends Pupper's latest camera frame to Gemini
+(`gemini-3.5-flash-lite`, or `$PUPPER_VISION_MODEL`; `gemini-flash-latest` thinks first and took 7-10 s a check) and asks whether a person is lying or slumped
 on the floor and may have collapsed: not sitting, not on a bed or sofa, not exercising. It needs
 internet and the Gemini key (`~/.config/gemini-pupper/api_key` or `$GEMINI_API_KEY`); without a
-key it stays off and the server log says so. Each check is one Gemini API call, about 1,200 an
-hour, and the frames go to Google (the undistorted view, at most 768 px on the long side, `MAX_PX`
+key it stays off and the server log says so. Each check is one Gemini API call, about 1,800 an
+hour, and the frames go to Google (the undistorted view, at most 512 px on the long side, `MAX_PX`
 in `vision/gemini_vision.py`; see [Slow Wi-Fi](#slow-wi-fi)).
 
 **What happens.** Seen twice in a row (one odd frame isn't enough):
