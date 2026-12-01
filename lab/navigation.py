@@ -3,7 +3,7 @@
 The navigator itself (the agent that plans and drives, its local planner and its safety rules, and the
 navigate / navigation tools) is lab/nav_agent.py; this file is what it builds on:
 
-  GPS       fixes from an NMEA source the robot server reads (start_gps: a USB receiver such as a
+  GPS       fixes (GGA, or RMC when GGA is off) from an NMEA source the robot server reads (start_gps: a USB receiver such as a
             VK-162 at /dev/ttyACM0, or an iPhone running GPS2IP at tcp://<phone>:11123; set PUPPER_GPS),
             or from POST /gps. GPS2IP repeats its last fix between new ones; repeats don't count.
   compass   the IMU's magnetometer-fused yaw (robot.yaw_deg), turned into a compass heading by
@@ -314,6 +314,28 @@ def parse_gga(line: str) -> tuple[float, float, float] | None:
     return lat, lon, acc
 
 
+def parse_rmc(line: str) -> tuple[float, float, None] | None:
+    """A $..RMC sentence -> (lat, lon, None) when its status is A (a valid fix), else None. RMC has no
+    accuracy figure, so it is unknown (None). GPS2IP can be set to send only RMC."""
+    line = line.strip()
+    if not nmea_checksum_ok(line) or line[3:6] != "RMC":
+        return None
+    f = line.split("*")[0].split(",")
+    try:
+        if len(f) < 7 or f[2] != "A":
+            return None
+        lat = int(f[3][:2]) + float(f[3][2:]) / 60.0
+        lon = int(f[5][:3]) + float(f[5][3:]) / 60.0
+        lat = -lat if f[4] == "S" else lat
+        lon = -lon if f[6] == "W" else lon
+    except (ValueError, IndexError):
+        return None
+    return lat, lon, None
+
+
+GGA_PREFERRED_S = 5.0  # a GGA in the last this long: RMC lines are ignored (GGA carries the accuracy)
+
+
 def _read_lines(source: str):
     """Lines from a serial device path, or from tcp://host:port."""
     if source.startswith("tcp://"):
@@ -336,20 +358,26 @@ def _read_lines(source: str):
                     yield raw.decode("ascii", errors="ignore")
 
 
-_last_stamp = {"utc": ""}
+_last_stamp = {"utc": "", "gga_at": -1e9}
 
 
-def take_nmea(line: str) -> bool:
-    """One NMEA line from the source: store its fix if it is a GGA with a fix whose time is new. GPS2IP
-    repeats the last fix between new ones; counting a repeat as fresh would hide a stale position."""
+def take_nmea(line: str, now: float | None = None) -> bool:
+    """One NMEA line from the source: store its fix if it is a GGA (position and accuracy) or, when no GGA
+    has come lately, an RMC (position only: GPS2IP can be set to send only RMC), and its time is new.
+    GPS2IP repeats the last fix between new ones; counting a repeat as fresh would hide a stale position."""
+    now = time.monotonic() if now is None else now
     fix = parse_gga(line)
-    if not fix:
-        return False
+    if fix:
+        _last_stamp["gga_at"] = now
+    else:
+        fix = parse_rmc(line)
+        if not fix or now - _last_stamp["gga_at"] < GGA_PREFERRED_S:
+            return False
     stamp = line.split(",")[1]
     if stamp == _last_stamp["utc"]:
         return False
     _last_stamp["utc"] = stamp
-    return update_gps(*fix, source="nmea")
+    return update_gps(*fix, source="nmea", now=now)
 
 
 def _gps_thread(source: str) -> None:

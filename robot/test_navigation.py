@@ -200,6 +200,23 @@ async def unit_tests() -> None:
     again = nav.take_nmea(a)
     check("a GPS2IP fix is stored, and its repeats (same NMEA time) don't count as new",
           first and not again and nav.GPS["time"] == t_first and abs(nav.GPS["lat"] - 37.430828) < 1e-5)
+    nav.GPS.update(lat=None, time=0.0)
+    nav._last_stamp.update(utc="", gga_at=-1e9)
+    rmc = "$GPRMC,231016,A,3725.79571,N,12210.37933,W,0.00,66.7,011226,003.1,W*71"  # GPS2IP, RMC only
+    check("reads an RMC sentence (status A): position, accuracy unknown", nav.parse_rmc(rmc) is not None
+          and abs(nav.parse_rmc(rmc)[0] - 37.429929) < 1e-5 and abs(nav.parse_rmc(rmc)[1] + 122.172989) < 1e-5
+          and nav.parse_rmc(rmc)[2] is None, str(nav.parse_rmc(rmc)))
+    check("... and refuses one with status V (no fix) or a bad checksum",
+          nav.parse_rmc("$GPRMC,231016,V,3725.79571,N,12210.37933,W,0.00,66.7,011226,003.1,W*67") is None
+          and nav.parse_rmc(rmc[:-1] + "0") is None)
+    stored = nav.take_nmea(rmc, now=100.0)
+    check("with only RMC coming (GGA off in GPS2IP), its fix is stored", stored and abs(nav.GPS["lat"] - 37.429929) < 1e-5
+          and nav.GPS["acc_m"] is None, str(nav.GPS))
+    nav._last_stamp.update(utc="", gga_at=-1e9)
+    nav.take_nmea(a, now=200.0)  # a GGA: position and accuracy
+    t_gga = nav.GPS["time"]
+    check("while GGA comes too, RMC lines are ignored (GGA has the accuracy)", not nav.take_nmea(rmc, now=201.0)
+          and nav.GPS["time"] == t_gga and nav.GPS["acc_m"] is not None, str(nav.GPS))
     line = nav.Line([(0, 0), (0, 10), (10, 10)])
     s, off = line.project(2, 5)
     check("projects onto a polyline (distance along, distance off)", abs(s - 5) < 1e-6 and abs(off - 2) < 1e-6, f"{s} {off}")
