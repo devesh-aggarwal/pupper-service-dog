@@ -1,6 +1,6 @@
 /**
  * Pupper says a line out loud with the browser's own speech, no Gemini needed: collapse watch's
- * "Are you okay?" (App.tsx, when an event's display carries `say`), and the navigator's turn-by-turn
+ * "Fall detected! Is everything alright?" (App.tsx, when an event's display carries `say`), and the navigator's turn-by-turn
  * cues (an event's `data.say`, through speakWhenQuiet below).
  */
 export function speak(text: string, rate = 0.9) {  // 0.9: a little slow, someone on the floor may be dazed

@@ -63,7 +63,7 @@ LAB_MODULES = [
     "deaf_mode",  # urgent sounds on the screen for people who can't hear
     "vision", "blind_mode",  # find a thing and beep beside it, for people who can't see
     "debug_view",  # GET /debug: what blind mode's senses see (no tools)
-    "collapse_watch",  # someone collapses in view -> walk up, ask, alarm, "calling 911" (only said)
+    "collapse_watch",  # someone falls in view -> walk up, "Fall detected! ... call your emergency contact?", wait for the answer
     "reminders",  # "remind me to take my pills in 2 minutes": red screen, beep, said out loud
     "navigation",  # navigation's senses and maps: GPS, the IMU's compass, Google's walking routes (no tools)
     "nav_agent",  # "take me to Green Library": an agent plans and replans; a local planner walks; safety rules below
