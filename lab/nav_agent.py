@@ -84,14 +84,28 @@ SIDEWALK_ONLY = os.environ.get("PUPPER_SIDEWALK_ONLY", "on") != "off"
 NOT_SIDEWALK_M = 0.6  # a strip that isn't sidewalk reads this open: under CLEAR_M (never walked into), over
 #                       SIDE_M (a lawn beside a narrow sidewalk still leaves room for the body)
 NO_SIDEWALK_S = 5.0  # no sidewalk in any strip ahead this long: stop and report no_sidewalk
-ROAD_WORDS = re.compile(r"\b(cross|crosswalk|crossing|st|street|ave|avenue|rd|road|blvd|boulevard|hwy|highway|"
-                        r"dr|drive|way|ln|lane|pkwy|parkway|expy|expressway)\b", re.I)
+# The road check: a step needs the person's OK when it crosses something, or turns onto a named road.
+# Google names the street every step is on ("Head south on North-South Axis toward Jane Stanford Way"),
+# so matching road words anywhere asked at every step of a campus route (seen on the robot); only
+# "cross ..." and "... onto <a road>" count. Paths, malls and axes are not roads.
+CROSS_WORDS = re.compile(r"\b(cross|crosses|crossing|crosswalk)\b", re.I)
+ROAD_SUFFIX = (r"(st|street|ave|avenue|rd|road|blvd|boulevard|hwy|highway|dr|drive|way|ln|lane|pkwy|parkway|"
+               r"expy|expressway|ct|court|pl|place)")
+ONTO_ROAD = re.compile(r"\bonto\s+(?:[A-Z0-9][\w.'-]*\s+){0,4}?" + ROAD_SUFFIX + r"\b\.?(?=$|[\s/.,])", re.I)
 
 # ---- the agent's model
 AGENT_MODEL = os.environ.get("PUPPER_NAV_MODEL", "gemini-3.5-flash-lite")
 VISION_MODEL = os.environ.get("PUPPER_VISION_MODEL", "gemini-3.5-flash-lite")
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 LLM_TIMEOUT_S = 15.0
+
+# ---- the battery (the same script the robot server's /system/status runs)
+BATTERY_SCRIPT = "/home/pi/pupperv3-monorepo/robot/utils/check_batt_voltage.py"
+START_MIN_PCT = 30.0  # navigate refuses below this
+STOP_PCT = 20.0  # a walk stops (and asks the person) below this
+DRAIN_PCT_PER_MIN = 2.0  # walking, roughly (it fell 76% -> 24% in about 40 min of mostly standing on the robot)
+RESERVE_PCT = 15.0  # what should be left at the end, for the walk's estimate
+BATTERY_EVERY_S = 10.0  # the walk reads the battery this often
 
 AGENT: dict = {"brain": None, "history": [], "task": None}  # what isn't JSON: kept out of nav.ROUTE
 _route_ids = 0
@@ -214,6 +228,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     walked = 0.0
     vx = 0.0
     side = 0.0  # going around something: +1 on the right, -1 on the left
+    battery_at = -1e9  # when the battery was last read
     best_dist, progress_at = float("inf"), robot.now()  # the watchdog: closer by PROGRESS_M every PROGRESS_S
     no_sidewalk_since = None
     held_at = -1e9  # when the sidewalk rule last changed what the planner or the supervisor did
@@ -227,6 +242,13 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         pose.update(vx, head)
         if head is None:
             return {"outcome": "no_compass", "detail": "the compass (IMU) stopped reporting"}
+        if robot.now() - battery_at >= BATTERY_EVERY_S:  # the supervisor: never walk on a nearly flat battery
+            battery_at = robot.now()
+            pct = await asyncio.to_thread(BATTERY)
+            if pct is not None and pct < STOP_PCT:
+                robot.send_speed(0, 0, 0)
+                return {"outcome": "battery_low", "detail": f"my battery is at {pct:.0f}% (I stop below"
+                        f" {STOP_PCT:.0f}%): I need charging before I walk any further"}
         spd = max(limits.vx_min, min(speed() if callable(speed) else speed, limits.vx_max))
         if on_tick is not None:
             on_tick()
@@ -308,8 +330,9 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
 
 # ============================================================ the supervisor's route rules
 def needs_ok(step: dict) -> bool:
-    """A step onto or across a road: the person must say it is safe (Pupper can't see traffic)."""
-    return bool(ROAD_WORDS.search(step["instruction"]))
+    """A step across something or onto a road: the person must say it is safe (Pupper can't see traffic)."""
+    words = step["instruction"]
+    return bool(CROSS_WORDS.search(words) or ONTO_ROAD.search(words))
 
 
 def plan_summary() -> dict:
@@ -373,6 +396,7 @@ to a place outdoors. You decide; a local planner walks; a safety layer can refus
 - You walk only on sidewalk you can see; follow_route and detour enforce it (except on an approved road step).
   "no_sidewalk" means none is visible ahead: call surroundings (sidewalk_by_strip) or look, then detour toward the
   side with sidewalk, reroute, or ask_person to guide you back onto it. Never try to walk on grass or a road.
+- If follow_route says battery_low, don't try to walk again: ask_person whether to stop here.
 - If GPS is lost or weak, wait a little, then ask_person. Keep messages to the person short. When follow_route says
   the destination is reached, call finish with arrived true.
 - Make one tool call at a time and use the results; don't invent positions."""
@@ -433,6 +457,9 @@ class RuleBrain:
                 return "reroute", {}
             return "ask_person", {"question": "I can't find a way past what is in front of me. Can you guide me"
                                               " around it, or should we go another way?"}
+        if out == "battery_low":
+            return "ask_person", {"question": f"I have to stop: {last.get('detail', 'my battery is low')}. Can you"
+                                              " carry me the rest of the way, or should we stop here?"}
         if out in ("gps_lost", "no_compass", "geofence", "reroute_failed"):
             return "ask_person", {"question": f"I stopped: {last.get('detail', out)}. Should I try again?"}
         return "ask_person", {"question": f"Something went wrong ({out}: {last.get('detail', '')}). What should I do?"}
@@ -534,6 +561,24 @@ async def ask_camera(robot: Robot, question: str) -> str:
 
 
 ASK_CAMERA = ask_camera  # the desk tests put a fake here
+
+
+def battery_pct() -> float | None:
+    """The battery's charge, percent, from the robot's own script; None where there is none (a laptop)."""
+    import subprocess
+    from pathlib import Path
+
+    if not Path(BATTERY_SCRIPT).exists():
+        return None
+    try:
+        out = subprocess.run(["python3", BATTERY_SCRIPT, "--percentage_only"], capture_output=True, text=True,
+                             timeout=3).stdout
+        return float(out.strip())
+    except (subprocess.SubprocessError, ValueError, OSError):
+        return None
+
+
+BATTERY = battery_pct  # the desk tests put a fake here
 
 
 # ============================================================ one run of the agent
@@ -718,6 +763,9 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 if isinstance(brain, GeminiBrain):
                     brain.pending = None
                     brain.tell(f"(You were unavailable; by the fixed rules I called {name} {json.dumps(args)}.)")
+        if not still_ours():  # stopped or replaced while the brain was deciding (a Gemini call can take a while)
+            robot.send_speed(0, 0, 0)
+            return Result(False, "the navigation was ended")
         log.info("navigator: %s %s", name, json.dumps(args)[:160])
         robot.send_speed(0, 0, 0)
         last, end = await tool_call(name, args)
@@ -798,6 +846,10 @@ async def navigate(robot: Robot, destination: str) -> Result:
     if not key:
         return Result(False, "I have no Google Maps key (~/.config/gemini-pupper/maps_api_key, with the Routes API"
                              " enabled), so I can't get directions")
+    battery = await asyncio.to_thread(BATTERY)
+    if battery is not None and battery < START_MIN_PCT:
+        return Result(False, f"my battery is at {battery:.0f}%, and I need at least {START_MIN_PCT:.0f}% to start a"
+                             " walk. Please charge me first")
     if nav.ROUTE.get("running"):
         return Result(False, f"I'm navigating to {nav.ROUTE['destination']}; call navigation with action stop first")
     nav.ROUTE.clear()
@@ -825,12 +877,17 @@ async def navigate(robot: Robot, destination: str) -> Result:
         brain.tell(f"Take the person to {dest}. Google's route: {json.dumps(plan_summary())}")
     log.info("route to %s: %.0f m, %d steps; navigator: %s", dest, route["distance_m"], len(route["steps"]),
              type(brain).__name__)
+    walk_min = route["distance_m"] / NAV_SPEED / 60.0
+    short = (battery is not None and battery < walk_min * DRAIN_PCT_PER_MIN + RESERVE_PCT)
     stairs = [str(k + 1) for k, st in enumerate(route["steps"]) if nav.has_stairs(st)]
     roads = [str(k + 1) for k, st in enumerate(route["steps"]) if needs_ok(st)]
     intro = (f"Route to {dest}: {nav.say_distance(route['distance_m'])} in {len(route['steps'])} steps. First: "
              f"{route['steps'][0]['instruction']}. I walk it myself, steering around things in the way, and tell you"
              " how it goes; I ask the person before any road" + (f" (steps {', '.join(roads)})" if roads else "")
-             + (f", and step {', '.join(stairs)} takes stairs, which I can't climb" if stairs else "") + ".")
+             + (f", and step {', '.join(stairs)} takes stairs, which I can't climb" if stairs else "") + "."
+             + (f" Warning: my battery is at {battery:.0f}% and this is about {walk_min:.0f} minutes of walking for me;"
+                f" it probably won't last the whole way. I'll stop and tell you if it gets below {STOP_PCT:.0f}%."
+                if short else ""))
     return await start_run(robot, intro, lambda n: n.on_start(nav.ROUTE["steps"], 0))
 
 

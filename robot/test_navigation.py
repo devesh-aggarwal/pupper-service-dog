@@ -144,6 +144,7 @@ def fresh(fake_route: dict | None = None, *, key: str | None = "test-key", **wor
     nav.GPS.update(lat=None, lon=None, acc_m=None, time=0.0, source="")
     nav.FETCH_ROUTE = fake_route if callable(fake_route) else (lambda k, lat, lon, dest: fake_route)
     os.environ["PUPPER_NAV_BRAIN"] = "rules"
+    agent.BATTERY = lambda: 80.0  # a charged battery (the real script would read the Pi's own)
     agent.make_brain = _make_brain
     nav.maps_key = lambda: key
     deaf_mode.clear_display()
@@ -200,6 +201,23 @@ async def unit_tests() -> None:
     again = nav.take_nmea(a)
     check("a GPS2IP fix is stored, and its repeats (same NMEA time) don't count as new",
           first and not again and nav.GPS["time"] == t_first and abs(nav.GPS["lat"] - 37.430828) < 1e-5)
+    nav.GPS.update(lat=None, time=0.0)
+    nav._last_stamp.update(utc="", gga_at=-1e9)
+    rmc = "$GPRMC,231016,A,3725.79571,N,12210.37933,W,0.00,66.7,011226,003.1,W*71"  # GPS2IP, RMC only
+    check("reads an RMC sentence (status A): position, accuracy unknown", nav.parse_rmc(rmc) is not None
+          and abs(nav.parse_rmc(rmc)[0] - 37.429929) < 1e-5 and abs(nav.parse_rmc(rmc)[1] + 122.172989) < 1e-5
+          and nav.parse_rmc(rmc)[2] is None, str(nav.parse_rmc(rmc)))
+    check("... and refuses one with status V (no fix) or a bad checksum",
+          nav.parse_rmc("$GPRMC,231016,V,3725.79571,N,12210.37933,W,0.00,66.7,011226,003.1,W*67") is None
+          and nav.parse_rmc(rmc[:-1] + "0") is None)
+    stored = nav.take_nmea(rmc, now=100.0)
+    check("with only RMC coming (GGA off in GPS2IP), its fix is stored", stored and abs(nav.GPS["lat"] - 37.429929) < 1e-5
+          and nav.GPS["acc_m"] is None, str(nav.GPS))
+    nav._last_stamp.update(utc="", gga_at=-1e9)
+    nav.take_nmea(a, now=200.0)  # a GGA: position and accuracy
+    t_gga = nav.GPS["time"]
+    check("while GGA comes too, RMC lines are ignored (GGA has the accuracy)", not nav.take_nmea(rmc, now=201.0)
+          and nav.GPS["time"] == t_gga and nav.GPS["acc_m"] is not None, str(nav.GPS))
     line = nav.Line([(0, 0), (0, 10), (10, 10)])
     s, off = line.project(2, 5)
     check("projects onto a polyline (distance along, distance off)", abs(s - 5) < 1e-6 and abs(off - 2) < 1e-6, f"{s} {off}")
@@ -471,6 +489,57 @@ async def agent_tests() -> None:
         rig.close()
     finally:
         agent.SIDEWALK_ONLY = True
+
+    # 9b. The route is stopped while Gemini is still deciding: the run ends quietly, nothing runs on a cleared route.
+    def slow_then_walk(body):
+        nav.ROUTE.clear()  # "cancel that navigation" arrives during the call
+        return {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "get_status", "args": {}}}]}}]}
+
+    rig, w = fresh(route(("north", 25, "Head north")), heading=0.0)
+    agent.make_brain = lambda: agent.GeminiBrain("test-key", post=slow_then_walk)
+    start = len(rig.records)
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    crashed = [r for r in rig.outcomes(start) if "raised" in r or "failed" in r.lower()]
+    check("stopped while the navigator was still deciding: it ends quietly, no crash, no walking",
+          not crashed and all(m.linear.x == 0 for _, m in rig.robot.twists()) and not nav.ROUTE,
+          str(rig.outcomes(start)[-3:]))
+    rig.close()
+
+    # 9c. The road check: crossings and turns onto roads ask; "toward ..." and paths, malls and axes don't.
+    cases = [("Head south on North-South Axis toward Jane Stanford Way", False), ("Turn left toward Samuel Morris Way", False),
+             ("Continue onto Samuel Morris Way", True), ("Turn right onto Panama Mall", False),
+             ("Turn left onto Serra St", True), ("Turn left onto Via Ortega Dr / Destination will be on the right", True),
+             ("Turn left onto the path", False), ("Cross the street", True), ("Head north on Lomita Mall", False),
+             ("Turn left onto Wayland Path", False)]
+    wrong = [(t, e) for t, e in cases if agent.needs_ok({"instruction": t}) != e]
+    check("the road check asks at crossings and turns onto roads, not at every step that names a street", not wrong,
+          str(wrong))
+
+    # 9d. The battery: too low to start; a warning when the route is long for it; a stop when it runs low.
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+    agent.BATTERY = lambda: 25.0
+    res = await rig.call("navigate", destination="the bookstore")
+    check("battery at 25%: navigate refuses and asks to be charged", not res.ok and "25%" in res.message
+          and "charge" in res.message and not rig.robot.twists(), res.message)
+    rig.close()
+    rig, w = fresh(route(("north", 1100, "Head north")), heading=0.0)
+    agent.BATTERY = lambda: 40.0
+    res = await rig.call("navigate", destination="Arrillaga")
+    check("battery at 40% for 1.1 km (about 46 min of walking): it warns it probably won't last",
+          "probably won't last" in res.message and "40%" in res.message, res.message)
+    nav.ROUTE.clear()
+    rig.close()
+    rig, w = fresh(route(("north", 60, "Head north")), heading=0.0)
+    agent.BATTERY = lambda: 80.0 if w.y < 10 else 15.0
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    q = asked(before)
+    check("the battery drops below 20% mid-walk: it stops within a few metres and asks the person",
+          q and "battery" in q[-1] and w.y < 10 + agent.NAV_SPEED * agent.BATTERY_EVERY_S + 1, f"{q} at {w.y:.1f}")
+    agent.BATTERY = lambda: 80.0
+    rig.close()
 
     # 10. stop and navigation stop.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)
