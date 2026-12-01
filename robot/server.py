@@ -45,6 +45,27 @@ WEB_DIST = REPO / "web" / "dist"
 PROMPT_FILE = REPO / "lab" / "prompt.md"
 BATTERY_SCRIPT = Path("/home/pi/pupperv3-monorepo/robot/utils/check_batt_voltage.py")
 
+def prefer_ipv4() -> None:
+    """Try IPv4 addresses before IPv6 for every outgoing connection from this process. On a phone's
+    hotspot the Pi gets IPv6 addresses that go nowhere: each call to Google hung in SYN-SENT on IPv6
+    before trying IPv4, and the navigator's first Gemini call took a minute (seen on the robot). IPv6
+    still works where IPv4 has no address."""
+    import socket as _socket
+
+    if getattr(_socket.getaddrinfo, "ipv4_first", False):
+        return
+    original = _socket.getaddrinfo
+
+    def getaddrinfo(*args, **kwargs):
+        return sorted(original(*args, **kwargs), key=lambda r: r[0] != _socket.AF_INET)
+
+    getaddrinfo.ipv4_first = True
+    _socket.getaddrinfo = getaddrinfo
+
+
+prefer_ipv4()  # Gemini, Google's routes, collapse watch's camera check: all from this process
+
+
 tools: Robot | None = None
 
 
