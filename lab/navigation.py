@@ -1,39 +1,20 @@
-"""Navigation: Pupper walks a person to a place, by Google Maps walking directions.
+"""Navigation's senses and maps: where Pupper is, which way it faces, and Google's walking routes.
 
-Two tools:
+The navigator itself (the agent that plans and drives, its local planner and its safety rules, and the
+navigate / navigation tools) is lab/nav_agent.py; this file is what it builds on:
 
-  navigate(destination)   "take me to Green Library". Pupper asks Google's Routes API for a walking
-                          route from where it is (GPS) to there, says how far it is, and walks the
-                          first step of it.
-  navigation(action)      "continue" walks the next step; "status" says where Pupper is on the
-                          route; "stop" ends the route.
-
-How it walks. A route is Google's list of steps ("Head north on Lomita Mall, 120 m", "Turn left
-onto Serra St"). Pupper walks one step at a time and stops at the end of each, says the next
-instruction and waits for the person to say "continue": the person, not Pupper, decides when to
-turn and when it is safe to cross a street. A long step also stops every CHECKPOINT_M. Within a
-step Pupper steers by pure pursuit: from its GPS position it aims at the point LOOKAHEAD_M further
-along the step's line, and turns toward it by its compass (the IMU's heading, NORTH_YAW_DEG). It
-walks at NAV_SPEED, turns in place when it faces more than TURN_IN_PLACE_DEG off, and checks blind
-mode's obstacle rule (vision.path_blocked) on every tick: anything close ahead and it stands still,
-and gives up after OBSTACLE_WAIT_S. It stops (and says why) when GPS is lost or too rough, when it
-is more than OFF_ROUTE_M off the route, at the step's time limit, and on stop or the e-stop.
-
-Where it is. GPS fixes come from an NMEA source the robot server reads (start_gps: a USB receiver
-such as a VK-162 at /dev/ttyACM0, or an iPhone running GPS2IP at tcp://<phone>:<port>; set
-PUPPER_GPS), or from POST /gps (a phone page, or by hand). Consumer GPS is good to a few metres in
-the open, so Pupper keeps to the route's line, not to the sidewalk's edge: the person and the
-obstacle rule do that. Collapse watch is held off while a step is walked (people sit and lie on
-lawns).
-
-Keys and settings, all outside the repo: the Google Maps Platform key (Routes API enabled, billing
-on) in ~/.config/gemini-pupper/maps_api_key or $GOOGLE_MAPS_API_KEY; the compass's north in
-~/.config/gemini-pupper/heading.json ({"north_yaw_deg": -44}).
+  GPS       fixes from an NMEA source the robot server reads (start_gps: a USB receiver such as a
+            VK-162 at /dev/ttyACM0, or an iPhone running GPS2IP at tcp://<phone>:11123; set PUPPER_GPS),
+            or from POST /gps. GPS2IP repeats its last fix between new ones; repeats don't count.
+  compass   the IMU's magnetometer-fused yaw (robot.yaw_deg), turned into a compass heading by
+            NORTH_YAW_DEG (measured on the robot) or ~/.config/gemini-pupper/heading.json.
+  routes    Google's Routes API (travel mode WALK): a list of steps, each an instruction and a line.
+            The key: ~/.config/gemini-pupper/maps_api_key or $GOOGLE_MAPS_API_KEY.
+  geometry  a flat map in metres around the route's start, and polylines with distance along them.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
@@ -45,12 +26,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import collapse_watch
-import vision
-from blind_mode import GREEN, ORANGE, announce
-from part3_follow import prepare_to_move
-from robot_api import FELL_MESSAGE, LLM_CMD_RATE, LOCOMOTION, LOCOMOTION_CONTROLLER, Result, Robot, with_note
-from tool_registry import Param, tool
+from robot_api import Robot
 
 log = logging.getLogger("navigation")
 
@@ -73,24 +49,13 @@ ROUGH_WAIT_S = 15.0  # ... this long with only rough fixes: stop the step
 START_ACC_M = 20.0  # navigate needs a fix at least this good to ask for a route
 
 # The walk
-NAV_SPEED = 0.4  # m/s, the default walking speed
-LOOKAHEAD_M = 6.0  # pure pursuit aims this far along the line (more than GPS's few metres of noise)
-ARRIVE_M = 5.0  # within this of a step's end (about GPS's accuracy): the step is done
-OFF_ROUTE_M = 20.0  # farther than this from the step's line: stop
-TURN_IN_PLACE_DEG = 35.0  # facing farther off than this: turn in place first
-STEER_GAIN = 1.5  # deg/s of turn per degree off, while walking
-MAX_STEER_DEG_S = 30.0  # the sharpest curve while walking
-OBSTACLE_WAIT_S = 10.0  # something close ahead this long (not someone walking past): stop
-CHECKPOINT_M = 150.0  # a long step stops this often so the person can check in
-STEP_MAX_S = 600.0  # no step job runs longer than this
 MAX_ROUTE_M = 2000.0  # a route longer than this is refused (probably the wrong place)
 
 R_EARTH = 6371000.0
 
 GPS: dict = {"lat": None, "lon": None, "acc_m": None, "time": 0.0, "source": ""}
 GPS_SOURCE: dict = {"source": "", "state": "off", "error": ""}
-ROUTE: dict = {}  # the route being walked: destination, steps, index, origin, id ({} when none)
-_route_ids = 0
+ROUTE: dict = {}  # the navigator's plan (lab/nav_agent.py): destination, steps, waypoint, origin, ... ({} when none)
 
 
 # ============================================================ what the robot does: where it is
@@ -303,249 +268,6 @@ def where_now(robot: Robot) -> tuple[tuple[float, float] | None, float | None, s
     return to_xy(fix["lat"], fix["lon"], origin), head, ""
 
 
-# ============================================================ what the robot does: walking one step
-async def walk_step(robot: Robot) -> Result:
-    """Queue a walk along the route's current step (ROUTE["index"]), to its end or the next checkpoint."""
-    if not ROUTE:
-        return Result(False, "there is no route; ask where to go and call navigate")
-    i, route_id = ROUTE["index"], ROUTE["id"]
-    if robot.fallen:
-        return Result(False, FELL_MESSAGE)
-    if has_stairs(ROUTE["steps"][i]):
-        return Result(False, f"{step_words(i)}: that takes stairs, and I can't climb stairs. The person can carry me"
-                             " to the end of it and then say skip, or ask for another route")
-    if not vision.eyes_alive():
-        return Result(False, "my eyes service is not running (vision/eyes.py), so I can't see obstacles; I won't walk a"
-                             " route blind. Start it and ask again")
-    pos, head, why = where_now(robot)
-    if pos is None:
-        return Result(False, f"can't walk the route: {why}")
-    speeds = robot.speeds()
-    limits = speeds.limits
-    speed = max(limits.vx_min, min(NAV_SPEED, limits.vx_max))
-    note = await prepare_to_move(robot)
-    vision.wake()
-    state = robot.state_after_queue
-    walker = robot.walking_controller(state)
-    then = state if walker != LOCOMOTION_CONTROLLER else LOCOMOTION
-    line = step_line(i)
-    start_s, _ = line.project(*pos)
-    to_go = max(0.0, line.length - start_s)
-    max_s = min(STEP_MAX_S, min(to_go, CHECKPOINT_M) / speed * 2.5 + 60.0)
-    last_step = i == len(ROUTE["steps"]) - 1
-
-    def still_ours() -> bool:
-        return bool(ROUTE) and ROUTE.get("id") == route_id and ROUTE.get("index") == i
-
-    def done(ok: bool, text: str, for_gemini: str, big: str = "", color: str = GREEN) -> Result:
-        robot.send_speed(0, 0, 0)
-        if ROUTE:  # (arriving clears the route: don't put a key back in it)
-            ROUTE["walking"] = False
-        announce("nav", text, f"[navigation, not the person speaking] {for_gemini}", big, text[:120], color)
-        return Result(ok, text)
-
-    async def job() -> Result:
-        try:
-            return await walk()
-        finally:  # stop (which cancels the job) or a fall: the route stays, standing, for continue
-            if still_ours():
-                ROUTE["walking"] = False
-
-    async def walk() -> Result:
-        if robot.fallen:
-            return Result(False, FELL_MESSAGE)
-        res = await robot.switch_to(walker)
-        if not res.ok:
-            return res
-        ROUTE["walking"] = True
-        start = robot.now()
-        walked = 0.0
-        rough_since = blocked_since = None
-        while robot.now() - start < max_s:
-            if robot.fallen:
-                robot.send_speed(0, 0, 0)
-                return Result(False, FELL_MESSAGE)
-            if not still_ours():
-                robot.send_speed(0, 0, 0)
-                return Result(False, "the route was ended")
-            collapse_watch.hold_off(robot, 3.0)  # someone lying on a lawn is not an emergency here
-            vx = wz = 0.0
-            fix = GPS if GPS["lat"] is not None else None
-            age = robot.now() - GPS["time"] if fix else float("inf")
-            head = heading_deg(robot)
-            if age > GPS_LOST_S:
-                return done(False, f"stopped: lost GPS for {GPS_LOST_S:.0f} s", "You stopped walking because your GPS"
-                            " position was lost. Tell the person in one short sentence; when it is back they can say continue.",
-                            "GPS LOST", ORANGE)
-            if head is None:
-                return done(False, "stopped: my compass stopped reporting", "You stopped walking: your compass (IMU)"
-                            " stopped reporting. Tell the person in one short sentence.", "NO COMPASS", ORANGE)
-            rough = fix["acc_m"] is not None and fix["acc_m"] > MAX_ACC_M
-            if age > GPS_STALE_S:  # waiting for a new fix (GPS_LOST_S above ends it)
-                pass
-            elif rough:
-                rough_since = robot.now() if rough_since is None else rough_since
-                if robot.now() - rough_since > ROUGH_WAIT_S:
-                    acc = f"about {fix['acc_m']:.0f} m" if fix["acc_m"] is not None else "unknown"
-                    return done(False, f"stopped: my GPS has been too rough for {ROUGH_WAIT_S:.0f} s ({acc})",
-                                "You stopped walking because your GPS is too rough here (buildings or trees block the"
-                                " sky). Tell the person in one short sentence; they can say continue to try again.",
-                                "GPS WEAK", ORANGE)
-            else:
-                rough_since = None
-                x, y = to_xy(fix["lat"], fix["lon"], ROUTE["origin"])
-                s, off = line.project(x, y)
-                if off > OFF_ROUTE_M:
-                    return done(False, f"stopped: I am about {off:.0f} m off the route", "You stopped walking: you"
-                                f" are about {off:.0f} m off the route. Tell the person in one short sentence, and that"
-                                " they can ask you to navigate there again for a new route.", "OFF ROUTE", ORANGE)
-                if line.length - s <= ARRIVE_M or math.hypot(x - line.pts[-1][0], y - line.pts[-1][1]) <= ARRIVE_M:
-                    return step_done(robot, i, done)
-                if walked >= CHECKPOINT_M:
-                    left = line.length - s
-                    return done(True, f"checkpoint: {say_distance(left)} more on {ROUTE['steps'][i]['instruction']}",
-                                f"You walked {walked:.0f} m and stopped to check in: {say_distance(left)} more on this"
-                                f" step ({ROUTE['steps'][i]['instruction']}). Tell the person in one short sentence and"
-                                " that you will go on when they say continue.", "CHECK IN")
-                tx, ty = line.point_at(s + LOOKAHEAD_M)
-                err = wrap(bearing_to(tx - x, ty - y) - head)  # + : the line is to the right
-                if abs(err) > TURN_IN_PLACE_DEG:
-                    wz = -math.copysign(speeds.turn, err)  # a right turn is a negative wz
-                else:
-                    vx = speed
-                    wz = max(-MAX_STEER_DEG_S, min(MAX_STEER_DEG_S, -STEER_GAIN * err))
-            if vx:
-                blocked = vision.path_blocked(vx, 0.0)
-                if blocked:
-                    vx = wz = 0.0
-                    blocked_since = robot.now() if blocked_since is None else blocked_since
-                    if robot.now() - blocked_since > OBSTACLE_WAIT_S:
-                        return done(False, f"stopped: {blocked}", "You stopped walking because something has been in"
-                                    f" your way for {OBSTACLE_WAIT_S:.0f} s ({blocked}). Tell the person in one short"
-                                    " sentence; they can move it or guide you around and say continue.", "BLOCKED", ORANGE)
-                else:
-                    blocked_since = None
-            robot.send_speed(vx, 0.0, wz)
-            walked += vx / LLM_CMD_RATE
-            await robot.sleep(1.0 / LLM_CMD_RATE)
-        return done(False, f"stopped: this step took longer than {max_s:.0f} s", "You stopped walking: the step took"
-                    " too long. Tell the person in one short sentence; they can say continue.", "STOPPED", ORANGE)
-
-    left = f"{say_distance(to_go)} to the end of this step" + ("" if to_go <= CHECKPOINT_M else
-                                                                f", stopping to check in every {CHECKPOINT_M:.0f} m")
-    intro = (f"Walking {step_words(i)}; {left}, at {speed:g} m/s. I stop at the end of it"
-             + (" (that is the destination)" if last_step else " and wait for the person to say continue")
-             + ", and for anything in my way. You will be told how it went.")
-    return with_note(f"{note} {intro}", await robot.queue(f"navigate step {i + 1}", job, max_s, then=then))
-
-
-def step_done(robot: Robot, i: int, done) -> Result:
-    """The end of step i: on to the next one (it waits for "continue"), or arrived."""
-    ROUTE["index"] = i + 1
-    if ROUTE["index"] >= len(ROUTE["steps"]):
-        dest = ROUTE["destination"]
-        ROUTE.clear()
-        return done(True, f"arrived at {dest}", f"You arrived at {dest}. Tell the person in one short sentence.",
-                    "ARRIVED")
-    nxt = ROUTE["steps"][ROUTE["index"]]
-    return done(True, f"step {i + 1} done; next: {nxt['instruction']}",
-                f"You finished step {i + 1} and stopped. Next, {step_words(ROUTE['index'])}. Tell the person the next"
-                " instruction in one short sentence, and that you will go when they say continue. If it crosses a"
-                " street, tell them to check that it is safe first: you can't see traffic."
-                + (" It takes stairs, which you can't climb: ask them to carry you to the end of it and say skip."
-                   if has_stairs(nxt) else ""),
-                nxt["maneuver"].replace("_", " ") or "NEXT")
-
-
-# ============================================================ what the robot does: the tools
-async def navigate(robot: Robot, destination: str) -> Result:
-    global _route_ids
-    dest = " ".join(str(destination or "").split()).strip(".!? ")
-    if not dest:
-        return Result(False, "where to? e.g. navigate(destination='Green Library, Stanford')")
-    key = maps_key()
-    if not key:
-        return Result(False, "I have no Google Maps key (~/.config/gemini-pupper/maps_api_key, with the Routes API"
-                             " enabled), so I can't get directions")
-    if ROUTE.get("walking"):
-        return Result(False, f"I'm walking the route to {ROUTE['destination']}; call stop first, then navigate again")
-    ROUTE.clear()  # a new destination replaces the old route
-    pos, head, why = where_now(robot)
-    if pos is None:
-        return Result(False, f"can't navigate: {why}")
-    fix = dict(GPS)
-    try:
-        route = await asyncio.to_thread(FETCH_ROUTE, key, fix["lat"], fix["lon"], dest)
-    except ValueError as e:
-        return Result(False, f"couldn't get a route to {dest}: {e}")
-    if route["distance_m"] > MAX_ROUTE_M:
-        return Result(False, f"the route Google found to '{dest}' is {say_distance(route['distance_m'])}, more than I"
-                             f" walk ({say_distance(MAX_ROUTE_M)}). Is that the right place? Ask for a nearer or more"
-                             " exact name")
-    _route_ids += 1
-    ROUTE.update(destination=dest, steps=route["steps"], index=0, id=_route_ids, walking=False,
-                 origin=(fix["lat"], fix["lon"]), distance_m=route["distance_m"], duration_s=route["duration_s"])
-    log.info("route to %s: %.0f m, %d steps", dest, route["distance_m"], len(route["steps"]))
-    mins = route["duration_s"] / 60.0
-    stairs = [str(k + 1) for k, st in enumerate(route["steps"]) if has_stairs(st)]
-    head_line = (f"Route to {dest}: {say_distance(route['distance_m'])}, about {mins:.0f} minutes at a person's walking"
-                 f" pace (I walk slower), in {len(route['steps'])} steps. I face {compass_word(head)}."
-                 + (f" Step {', '.join(stairs)} takes stairs, which I can't climb: someone will have to carry me there."
-                    if stairs else ""))
-    res = await walk_step(robot)
-    if not res.ok:
-        return Result(False, f"{head_line} But {res.message}")
-    return with_note(head_line, res)
-
-
-async def navigation(robot: Robot, action: str) -> Result:
-    if action == "stop":
-        if not ROUTE:
-            return Result(True, "there was no route to stop")
-        dest = ROUTE["destination"]
-        walking = ROUTE.get("walking")
-        ROUTE.clear()
-        if walking:
-            robot.send_speed(0, 0, 0)
-        return Result(True, f"route to {dest} ended" + ("; I stopped walking" if walking else ""))
-    if not ROUTE:
-        return Result(False, "there is no route; ask where to go and call navigate")
-    if action == "status":
-        fix, why = gps_fix(robot)
-        head = heading_deg(robot)
-        i = ROUTE["index"]
-        parts = [f"going to {ROUTE['destination']}, {step_words(i)}"]
-        if fix is not None:
-            x, y = to_xy(fix["lat"], fix["lon"], ROUTE["origin"])
-            s, off = step_line(i).project(x, y)
-            rest = sum(st["distance_m"] for st in ROUTE["steps"][i + 1:])
-            parts.append(f"{say_distance(max(0.0, step_line(i).length - s))} left on this step, about"
-                         f" {say_distance(max(0.0, step_line(i).length - s) + rest)} to go; {off:.0f} m from the route line"
-                         + (f"; GPS good to about {fix['acc_m']:.0f} m" if fix["acc_m"] is not None else ""))
-        else:
-            parts.append(why)
-        if head is not None:
-            parts.append(f"facing {compass_word(head)} ({head:.0f} deg)")
-        parts.append("walking now" if ROUTE.get("walking") else "standing, waiting for continue")
-        return Result(True, "; ".join(parts))
-    if action == "continue":
-        if ROUTE.get("walking"):
-            return Result(True, f"already walking {step_words(ROUTE['index'])}; you will be told when it ends")
-        return await walk_step(robot)
-    if action == "skip":
-        if ROUTE.get("walking"):
-            return Result(False, f"I'm walking {step_words(ROUTE['index'])}; call stop first")
-        i = ROUTE["index"]
-        ROUTE["index"] = i + 1
-        if ROUTE["index"] >= len(ROUTE["steps"]):
-            dest = ROUTE["destination"]
-            ROUTE.clear()
-            return Result(True, f"skipped the last step: that was the end of the route to {dest}")
-        return Result(True, f"skipped step {i + 1}. Next, {step_words(ROUTE['index'])}. Tell the person, and walk it"
-                            " when they say continue")
-    return Result(False, f"unknown action '{action}'; it is one of continue, skip, status, stop")
-
-
 def gps_state(robot: Robot) -> dict:
     """GET /gps: the fix, the compass and the route, for debugging."""
     fix = dict(GPS)
@@ -658,28 +380,3 @@ def start_gps() -> str:
     GPS_SOURCE.update(source=source, state="starting")
     threading.Thread(target=_gps_thread, args=(source,), daemon=True, name="gps").start()
     return f"reading GPS from {source}"
-
-
-# ============================================================ what Gemini reads
-@tool(
-    "navigate",
-    "Walk the person to a place outdoors, by Google Maps walking directions: 'take me to Green Library',"
-    " 'walk me to the bookstore'. Pupper gets a route from where it is (GPS) and walks its first step, then"
-    " stops at the end of each step and waits for the person to say continue. You are told how each step went."
-    " It needs GPS (outdoors), so not for finding things in a room (that is find).",
-    destination=Param("string", "Where to, as you would type it into Google Maps: 'Green Library, Stanford'."),
-)
-async def navigate_tool(robot: Robot, destination: str) -> Result:
-    return await navigate(robot, destination)
-
-
-@tool(
-    "navigation",
-    "The route being walked. 'continue': walk the next step, when the person says continue, go on, or next"
-    " (only once they say so: they decide when it is safe to turn or cross). 'status': where you are on the"
-    " route, how far is left, which way you face. 'skip': go on to the next step without walking this one,"
-    " when the person says they carried you past it (stairs) or asks to skip it. 'stop': end the route.",
-    action=Param("string", "continue, skip, status or stop.", enum=["continue", "skip", "status", "stop"]),
-)
-async def navigation_tool(robot: Robot, action: str) -> Result:
-    return await navigation(robot, action)

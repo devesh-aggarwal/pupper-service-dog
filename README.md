@@ -63,11 +63,11 @@ By voice (or text, with `lab/chat.py`):
 - **Reminders** (`remind`, `lab/reminders.py`): "remind me to take my pills in 2 minutes". When due,
   the screen turns red with it, Pupper beeps for 10 s and says it out loud. Nothing moves; a restart
   forgets them.
-- **Navigation** (`navigate`, `navigation`, `lab/navigation.py`): outdoors, "take me to Green Library".
-  Pupper gets Google Maps walking directions from its GPS position and walks them one step at a time,
-  steering by GPS and the IMU's compass, stopping at the end of each step until the person says
-  "continue" (they decide when to turn and cross). Needs a GPS source and a Google Maps key. See
-  [Navigation](#navigation).
+- **Navigation** (`navigate`, `navigation`, `lab/nav_agent.py`, `lab/navigation.py`): outdoors, "take me to
+  Green Library". A navigator agent (Gemini, function calling) takes Google Maps' walking route as its plan
+  and walks it, by GPS and the IMU's compass: a local planner steers around things in the way, and when
+  it is stuck the agent looks, detours, reroutes or asks. It asks the person before any road (they see
+  traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
 
 ## What's where
 
@@ -243,7 +243,7 @@ python3 lab/test.py todo9      # one TODO
 python3 lab/test.py deaf       # deaf mode (robot/test_deaf_mode.py)
 python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one group: blind find
 python3 lab/test.py collapse   # collapse watch (robot/test_collapse.py)
-python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world, GPS and routes)
+python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world with obstacles, GPS, routes, a scripted Gemini)
 python3 hearing/test_signal.py # the sound detector's signal chain (needs numpy and scipy)
 python3 lab/chat.py            # your prompt and tools, on a fake robot: nothing moves
 python3 lab/chat.py --show     # print every tool description as Gemini reads it, then chat
@@ -512,36 +512,39 @@ Notes:
 
 ## Navigation
 
-`lab/navigation.py` (the `navigate` and `navigation` tools), with `GET`/`POST /gps` on the robot
-server. Outdoors only: GPS needs open sky. **It moves the robot a long way**, so walk beside it with
-the gamepad (right stick = e-stop), and try it first on a short path with no street to cross.
+`lab/nav_agent.py` (the navigator and the `navigate` / `navigation` tools) on `lab/navigation.py` (GPS, the
+compass, Google's routes), with `GET`/`POST /gps` on the robot server. Outdoors only: GPS needs open sky.
+**It moves the robot a long way on its own**, so walk beside it with the gamepad (right stick = e-stop),
+and try it first on a short path with no street to cross.
 
-**How it walks.** `navigate(destination)` asks Google's Routes API (travel mode WALK) for a route from
-Pupper's GPS position, refuses one longer than 2 km (`MAX_ROUTE_M`: probably the wrong place), and
-walks its first step. Each step is a line Pupper follows by pure pursuit: it aims at the point 6 m
-further along (`LOOKAHEAD_M`), steers toward it by its compass, walks at 0.4 m/s (`NAV_SPEED`),
-and turns in place when it faces more than 35 degrees off. At the end of each step (within 5 m,
-`ARRIVE_M`) it stops, says the next instruction, and waits: `navigation(action="continue")` only
-when the person says to go on, so the person decides when to turn and when a street is safe to
-cross (Pupper can't see traffic). A long step also stops every 150 m (`CHECKPOINT_M`). It stops and
-says why when something has been in its way for 10 s (blind mode's obstacle rule, checked every
-tick: it never walks into it), when GPS is lost for 20 s or rougher than 15 m for 15 s, when it is
-more than 20 m off the route, and on `stop` or the e-stop; `navigation(action="status")` says where it is.
-**Obstacles outdoors.** The obstacle rule follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
-(its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...);
-poles, bollards, low walls and curbs do not. Walk beside it, or start with
-`PUPPER_DEPTH_OBSTACLES=on robot/start.sh` to have the depth sense stop it too (more false stops).
+**Three layers.** Google's route is the plan, not the commands:
 
-**Stairs.** Google's walking routes can't avoid stairs ("Turn right / Take the stairs" came up on the
-first real route on campus), and Pupper can't climb them. `navigate` says up front which steps take
-stairs, Pupper never walks one, and after someone carries it past, `navigation(action="skip")` moves on
-to the next step.
-Collapse watch is held off while it walks (people sit and lie on lawns). It refuses to walk without
-the eyes service, a GPS fix good to 20 m, a fresh compass reading, or a Maps key.
+| Layer | What it does |
+| --- | --- |
+| Navigator agent | Gemini with function calling (`PUPPER_NAV_MODEL`, default `gemini-3.5-flash-lite`, the Gemini key), deciding between moves and whenever the layer below reports: `follow_route` (walk the current step), `detour` (a few metres to one side), `reroute` (a new Google route from here), `look` (a question about the camera's view), `surroundings`, `wait`, `say`, `ask_person`, `finish`. It never sends a speed. Without Gemini, or when a call fails, `RuleBrain` decides by fixed rules (detour each side, then reroute, then ask); `PUPPER_NAV_BRAIN=rules` uses only the rules |
+| Local planner | 20 Hz, no LLM: steers toward the subgoal (6 m ahead on the route's line, or a detour point) through what is open, by the depth strips and the detector's boxes (`choose_heading`): straight when the way is open, else the open direction nearest the goal with room for its body, keeping to one side while going around something. Reports `stuck` when nothing is open for 8 s or it gets no closer for 15 s |
+| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; and a crossing gate: a step whose instruction names a road or a crossing needs the person's OK first |
 
-These walks are longer than one `move` may be (`MoveLimits.distance_max`, 7 m): like `find`'s roam,
-a step is many short ticks with the obstacle rule on each, capped by the checkpoint distance and a
-time limit (`STEP_MAX_S`, 600 s). The speed and turn limits are unchanged.
+Between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s) the position is dead reckoned from the speeds
+sent and the compass, and pulled toward each new fix. One navigation is one queued job: `stop` and the
+e-stop end it. When the agent asks the person something, the job ends and the plan waits; `navigation(action=
+"continue", reply="...")` carries their answer back (and approves a road step), `skip` moves past a step they
+carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collapse watch is held off while it
+walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
+compass reading or a Maps key, and refuses a route over 2 km (probably the wrong place).
+
+**Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
+(its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
+local planner still steers by the depth sense either way, but nothing unnamed (a pole, a bollard, a curb)
+makes it stop. Walk beside it, or start with `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` (more false stops).
+
+**Stairs.** Google's walking routes can't avoid stairs ("Turn right / Take the stairs" came up on the first
+real route on campus). `navigate` says up front which steps take them; Pupper never walks one: the agent
+reroutes once, then asks to be carried and the person says skip.
+
+These walks are longer than one `move` may be (`MoveLimits.distance_max`, 7 m): like `find`'s roam, they are
+many short ticks with the obstacle rule on each, capped per run (`JOB_MAX_S`, 900 s; 40 decisions). The
+speed and turn limits are unchanged.
 
 **Where it is: GPS.** The robot server reads NMEA from `$PUPPER_GPS` when it starts:
 
@@ -565,8 +568,10 @@ enabled (Google's monthly free usage covers testing). Put the key in
 Read Google Maps Platform's Service Specific Terms before relying on it: older versions of the terms
 forbade using directions for autonomous vehicle control.
 
-**Checks:** `python3 lab/test.py nav` walks routes in a simulated world (the fake robot moves by the speeds
-it sends; the IMU and GPS report back), with a fake in place of Google.
+**Checks:** `python3 lab/test.py nav` walks routes in a simulated world: the fake robot moves by the speeds it
+sends, and the IMU, the GPS and the depth strips (from obstacles placed in the world) report back. It covers
+walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS,
+a scripted Gemini (each result goes back as a functionResponse), Gemini being unreachable, and stop.
 
 ## Safety
 
