@@ -48,7 +48,8 @@ def route(*legs: tuple[str, float, str], start=(0.0, 0.0)) -> dict:
         dx, dy = dirs[d]
         pts = [latlon(x + dx * m * k / 4, y + dy * m * k / 4) for k in range(5)]
         x, y = x + dx * m, y + dy * m
-        steps.append({"instruction": words, "maneuver": "TURN_LEFT" if steps else "DEPART", "distance_m": m, "points": pts})
+        turn = "TURN_LEFT" if "left" in words.lower() else "TURN_RIGHT" if "right" in words.lower() else "STRAIGHT"
+        steps.append({"instruction": words, "maneuver": turn if steps else "DEPART", "distance_m": m, "points": pts})
     return {"distance_m": sum(s["distance_m"] for s in steps), "duration_s": sum(s["distance_m"] for s in steps) / 1.3,
             "steps": steps}
 
@@ -197,7 +198,7 @@ async def tool_tests() -> None:
     decls = {d["name"]: d for d in tools.declarations(rig.ts)}
     rig.close()
     check("Gemini gets navigate and navigation", "navigate" in decls and "navigation" in decls
-          and decls["navigation"]["parameters"]["properties"]["action"]["enum"] == ["continue", "skip", "status", "stop"])
+          and decls["navigation"]["parameters"]["properties"]["action"]["enum"] == ["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "stop"])
 
     rig, w = fresh(route(("north", 30, "Head north on Lomita Mall")), key=None)
     res = await rig.call("navigate", destination="Green Library")
@@ -309,7 +310,7 @@ async def agent_tests() -> None:
     check("a step onto a road: it walks to it, then asks the person", w.at(0, 20) <= agent.ARRIVE_M + 1.0 and q
           and "road" in q[-1] and not nav.ROUTE.get("running"), f"{q} at ({w.x:.1f}, {w.y:.1f})")
     st = await rig.call("navigation", action="status")
-    check("... status says it is waiting for the person", "waiting for the person" in st.message, st.message)
+    check("... status says it is waiting for the person", "waiting for you" in st.message, st.message)
     res = await rig.call("navigation", action="continue", reply="it's clear, go")
     w.advance()
     check("... and once they say go, it crosses and arrives", w.at(-20, 20) <= agent.ARRIVE_M + 1.0 and not nav.ROUTE,
@@ -411,10 +412,177 @@ async def agent_tests() -> None:
     rig.close()
 
 
+def said(before: int) -> list[str]:
+    """What the body said out loud (nav_say events) since ``before``."""
+    return [e["data"]["say"] for e in deaf_mode.EVENTS.since(before) if e["kind"] == "nav_say"]
+
+
+async def narration_tests() -> None:
+    print("Navigation: turn-by-turn narration")
+    from nav_narration import steps_phrase, speakable, street_of
+    check("distances in steps: 2 m now, 6 m a few steps, 30 m about 40 steps",
+          (steps_phrase(2), steps_phrase(6), steps_phrase(30)) == ("now", "in a few steps", "in about 40 steps"),
+          str((steps_phrase(2), steps_phrase(6), steps_phrase(30))))
+    check("street names said in full ('Serra St' -> 'Serra Street')", street_of({"instruction": "Turn left onto Serra St"})
+          == "Serra Street" and speakable("Head south on Lomita Dr") == "Head south on Lomita Drive")
+
+    # North 60 m, then left 20 m to the path: every cue, in order, each once, at the right place.
+    rig, w = fresh(route(("north", 60, "Head north on Lomita Mall"), ("west", 20, "Turn left onto the path")), heading=0.0)
+    spoke_at: list[tuple[str, float, float]] = []
+    orig = agent.nav_narration.Narrator.say
+
+    def recording(self, text, priority="info"):
+        ok = orig(self, text, priority)
+        if ok:
+            spoke_at.append((self.last_text, w.x, w.y))
+        return ok
+
+    agent.nav_narration.Narrator.say = recording
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="Green Library")
+    w.advance()
+    agent.nav_narration.Narrator.say = orig
+    words = [t for t, _, _ in spoke_at]
+    check("it starts by saying the first step and the first turn", words and words[0].startswith("Let's go. Head north on"
+          " Lomita Mall.") and "turn left onto the path" in words[0], str(words[:1]))
+    far = [(t, y) for t, _, y in spoke_at if t.startswith("In about 40 steps, turn left")]
+    near = [(t, y) for t, _, y in spoke_at if t.startswith("In about 15 steps, turn left")]
+    check("'in about 40 steps, turn left' once, about 30 m before the turn", len(far) == 1 and abs(far[0][1] - 30) <= 3,
+          str(far))
+    check("'in about 15 steps, turn left' once, about 11 m before it", len(near) == 1 and abs(near[0][1] - 49) <= 3,
+          str(near))
+    check("'turn left now' at the corner", any(t == "Turn left onto the path now." for t in words), str(words))
+    check("then 'we've arrived'", words[-1] == "We've arrived at Green Library.", str(words[-2:]))
+    evs = [e for e in deaf_mode.EVENTS.since(before) if e["kind"] == "nav_say"]
+    check("narration never paints the screen or goes to Gemini (no display, no for_gemini)",
+          evs and all(e["display"] is None and not e["for_gemini"] for e in evs))
+    arrive = [e for e in deaf_mode.EVENTS.since(before) if e["kind"] == "nav" and e["text"].startswith("arrived")]
+    check("... and Gemini, told of the arrival, is told not to repeat it", arrive and "don't repeat" in arrive[-1]["for_gemini"])
+    rig.close()
+
+    # Detailed (the default): a reminder of where it is on a long stretch; normal: none.
+    for level, expect in (("detailed", True), ("normal", False)):
+        rig, w = fresh(route(("north", 120, "Head north on Lomita Mall")), heading=0.0)
+        agent.AGENT["level"] = level
+        before = deaf_mode.EVENTS.last_id
+        await rig.call("navigate", destination="the bookstore")
+        w.advance()
+        still = [t for t in said(before) if t.startswith("Still on Lomita Mall")]
+        check(f"{level}: {'a reminder on a long stretch' if expect else 'no reminders'} ('Still on Lomita Mall, about ... steps to go')",
+              bool(still) == expect and (not expect or "steps to go" in still[0]), str(still))
+        rig.close()
+    agent.AGENT["level"] = "detailed"
+
+    # A bench close on the right: said once, not again while it stays (the cooldown); quiet says nothing.
+    for level, expect in (("detailed", 1), ("quiet", 0)):
+        rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)
+        agent.AGENT["level"] = level
+        vision.update_detections([{"label": "bench", "score": 0.8, "box": [0.6, 0.5, 0.15, 0.25]}])
+        before = deaf_mode.EVENTS.last_id
+        await rig.call("navigate", destination="the bookstore")
+        w.advance()
+        benches = [t for t in said(before) if "bench" in t]
+        check(f"a bench on the right: {'said once' if expect else 'not said when quiet'}", len(benches) == expect
+              and (not expect or benches[0] == "A bench on your right."), str(benches))
+        rig.close()
+    agent.AGENT["level"] = "detailed"
+
+    rig = Rig()
+    n = agent.nav_narration.Narrator(rig.ts)
+    bench = [{"label": "bench", "score": 0.8, "box": [0.6, 0.5, 0.15, 0.25]}]
+    before = deaf_mode.EVENTS.last_id
+    for t, dets in ((0, bench), (30, bench), (31, []), (40, bench)):
+        rig.clock.now = 1000.0 + t
+        vision.update_detections(dets)
+        n.objects_cue(rig.ts.now())
+    check("a bench that stays in view is said once; gone and back later, it is said again",
+          [x for x in said(before)] == ["A bench on your right.", "A bench on your right."], str(said(before)))
+    rig.close()
+
+    # Slower takes effect mid-walk; faster stops at 0.5 m/s.
+    rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)
+    await tools.call(rig.ts, "navigate", {"destination": "the bookstore"})
+    for _ in range(600):
+        await _real_sleep(0)
+    res = await tools.call(rig.ts, "navigation", {"action": "slower"})
+    mark = len(rig.robot.twists())
+    for _ in range(600):
+        await _real_sleep(0)
+    later = [m.linear.x for _, m in rig.robot.twists()[mark:] if m.linear.x]
+    check("'slower' works while walking, at once", res.ok and "0.32" in res.message and later and max(later) <= 0.32 + 1e-6,
+          f"{res.message} / {later[:3]}")
+    for _ in range(4):
+        res = await tools.call(rig.ts, "navigation", {"action": "faster"})
+    check("'faster' tops out at 0.5 m/s (above that the policy runs)", "0.5 m/s" in res.message and "fastest" in res.message,
+          res.message)
+    await rig.settle()
+    rig.close()
+    agent.AGENT["speed"] = agent.NAV_SPEED
+
+    # 'where are we?': one sentence with the street, the next turn in steps, and how far to go.
+    rig, w = fresh(route(("north", 30, "Head north on Lomita Mall"), ("east", 20, "Turn right onto Panama Mall")), heading=0.0)
+    nav.ROUTE.update(destination="Huang", steps=route(("north", 30, "Head north on Lomita Mall"),
+                                                      ("east", 20, "Turn right onto Panama Mall"))["steps"],
+                     waypoint=0, id=999, running=False, question="", origin=(LAT0, LON0), approved=[], reroutes=0,
+                     pending_ok=None, distance_m=50)
+    agent.AGENT["narrator"] = agent.nav_narration.Narrator(rig.ts, agent.needs_ok)
+    res = await rig.call("navigation", action="status")
+    check("'where are we?': the street, the way it faces, the next turn and steps to go", res.ok
+          and "We're on Lomita Mall, heading north." in res.message and "In about 40 steps we turn right onto Panama Mall."
+          in res.message and "About 70 steps to go." in res.message, res.message)
+    res = await rig.call("navigation", action="quieter")
+    check("'talk less' lowers the narration one level", res.ok and "normal" in res.message and agent.AGENT["level"] == "normal",
+          res.message)
+    await rig.call("navigation", action="more_detail")
+    nav.ROUTE.clear()
+    rig.close()
+
+    # A road: the body says to check for traffic at the stop; Gemini is told not to ask again.
+    rig, w = fresh(route(("north", 20, "Head north"), ("west", 20, "Turn left onto Serra St")), heading=0.0)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    words = said(before)
+    check("before a road it says it will stop so they can check for traffic", any("check for traffic" in t and "Serra Street"
+          in t for t in words[:-1]), str(words))
+    check("at the road: 'We're at Serra Street. Check for traffic...'", words and words[-1].startswith("We're at Serra Street."
+          " Check for traffic"), str(words[-1:]))
+    asks = [e for e in deaf_mode.EVENTS.since(before) if e["text"].startswith("asking:")]
+    check("... and Gemini is told not to repeat the question", asks and "Don't repeat" in asks[-1]["for_gemini"])
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigation", action="continue", reply="it's safe")
+    w.advance()
+    check("once they say it's safe: 'Turn left onto Serra Street now.'", said(before)[:1] == ["Turn left onto Serra Street now."],
+          str(said(before)[:2]))
+    rig.close()
+
+    # A wall: it says it is going around, then that it is finding another way.
+    calls = []
+
+    def fetch(k, lat, lon, dest):
+        calls.append(1)
+        if len(calls) == 1:
+            return route(("north", 30, "Head north"))
+        x = (lon - LON0) * M_PER_DEG_LON
+        y = (lat - LAT0) * M_PER_DEG_LAT
+        return route(("west", 12 + x, "Head west"), ("north", 30 - y, "Turn right"), start=(x, y))
+
+    rig, w = fresh(fetch, heading=0.0, obstacles=wall(10.0, -9.0, 9.0))
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    words = said(before)
+    check("a detour is said ('Something's in the way. Going around it on the ...')",
+          any(t.startswith("Something's in the way. Going around it on the") for t in words), str(words))
+    check("... and a reroute ('This way is blocked. Finding another way.')", "This way is blocked. Finding another way." in words)
+    rig.close()
+
+
 async def main() -> int:
     await unit_tests()
     await tool_tests()
     await agent_tests()
+    await narration_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 

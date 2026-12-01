@@ -354,6 +354,11 @@ export class GeminiLiveService {
     }
   }
 
+  /** Is Gemini's voice playing (or queued to play) right now? The navigator's own spoken cues wait for it. */
+  public isSpeaking(): boolean {
+    return this.queuedSources.length > 0;
+  }
+
   private async playAudioBase64(audioData: string): Promise<void> {
     if (!this.audioContext || !this.analyser) return;
     if (this.audioContext.state === 'suspended') {

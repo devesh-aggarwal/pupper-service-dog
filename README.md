@@ -533,6 +533,24 @@ carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collaps
 walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
 compass reading or a Maps key, and refuses a route over 2 km (probably the wrong place).
 
+**Turn-by-turn narration** (`lab/nav_narration.py`). While it walks, Pupper tells the person what is coming,
+in their steps (about 0.75 m each, rounded): "Let's go. Head north on Lomita Mall. Then in about 80 steps, turn
+left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there so you can check for
+traffic."; "In about 15 steps..."; "Turn left onto the path now."; "A bench on your right."; "Something's in the
+way. Going around it on the left."; "This way is blocked. Finding another way."; "Arriving in about 40 steps";
+"We've arrived at ...". Street names are said in full ("Serra St" -> "Serra Street"). A thing close by is said
+once while it stays in view. These cues are `nav_say` events (no display, no `for_gemini`): the web app says
+them in the browser's own voice (`speakWhenQuiet` in `web/services/speak.ts`), once Gemini Live stops talking
+(a turn cue waits at most 6 s, any other is dropped after 4 s), and captions them. So they are instant, word
+for word, and work without Gemini; Gemini is told not to repeat them. Verbosity: `detailed` (the default:
+turns, arrival, detours, things close by, and "Still on Lomita Mall, about 100 steps to go" every 50 m or a
+minute on a long stretch), `normal` (no reminders), `quiet` (turns, roads and arrival only).
+
+**Voice controls** (`navigation`'s actions, also while walking): "slower" / "faster" (0.25, 0.32, 0.4, 0.5 m/s;
+the planner reads it every tick), "talk less" / "more detail" (`quieter` / `more_detail`), and "where are we?"
+(`status`: "We're on Lomita Mall, heading north. In about 40 steps we turn right onto Panama Mall. About 70
+steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robot/start.sh` doesn't).
+
 **Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
 (its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
 local planner still steers by the depth sense either way, but nothing unnamed (a pole, a bollard, a curb)
@@ -570,7 +588,7 @@ forbade using directions for autonomous vehicle control.
 
 **Checks:** `python3 lab/test.py nav` walks routes in a simulated world: the fake robot moves by the speeds it
 sends, and the IMU, the GPS and the depth strips (from obstacles placed in the world) report back. It covers
-walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS,
+walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS, every narration cue in order and at the right distance, the voice controls,
 a scripted Gemini (each result goes back as a functionResponse), Gemini being unreachable, and stop.
 
 ## Safety

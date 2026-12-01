@@ -8,7 +8,7 @@ import { GeminiLiveService } from './services/geminiLive';
 import RobotBridge from './services/robotBridge';
 import { RobotEvents } from './services/robotEvents';
 import { startSiren, stopSiren } from './services/siren';
-import { speak } from './services/speak';
+import { speak, speakWhenQuiet } from './services/speak';
 
 // Icons
 const CogIcon = () => (
@@ -157,6 +157,14 @@ const App: React.FC = () => {
       if (e.display) showDisplay(e.display);
       else if (e.kind === 'sound_end' || e.kind === 'emergency_end') showDisplay(null);
       if (e.display?.say) speak(e.display.say);  // collapse watch: "Are you okay?" out loud
+      // The navigator's turn-by-turn cues ("In about 40 steps, turn left"): said in the browser's own voice
+      // once Gemini stops talking, and captioned for a few seconds (for someone who can't hear them).
+      const say = typeof e.data?.say === 'string' ? (e.data.say as string) : '';
+      if (say) {
+        speakWhenQuiet(say, String(e.data?.priority ?? 'info'), () => geminiRef.current?.isSpeaking() ?? false);
+        setCaption(say);
+        setTimeout(() => setCaption(c => (c === say ? null : c)), 6000);
+      }
     });
     events.start(250);  // 4 times a second, so the alert comes and goes with the sound
     return () => events.stop();

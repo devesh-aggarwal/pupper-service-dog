@@ -41,6 +41,7 @@ import urllib.error
 import urllib.request
 
 import collapse_watch
+import nav_narration
 import navigation as nav
 import vision
 from blind_mode import GREEN, ORANGE, SECTORS, announce, bearing_deg, sector_ranges
@@ -53,6 +54,7 @@ log = logging.getLogger("navigation")
 # ---- the local planner
 NAV_SPEED = 0.4  # m/s, the default walking speed
 SLOW_SPEED = 0.25  # m/s, for detours and when something is close
+SPEED_LEVELS = [0.25, 0.32, 0.4, 0.5]  # "slower" / "faster" step through these (above ~0.5 the policy runs)
 LOOKAHEAD_M = 6.0  # following the route: aim this far along its line (more than GPS's few metres of noise)
 ARRIVE_M = 5.0  # within this of a waypoint (about GPS's accuracy): reached
 DETOUR_ARRIVE_M = 1.0  # a detour's subgoal is reached by dead reckoning, so closer
@@ -158,14 +160,14 @@ def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.
     return None if best is None or best[0] < 0.15 else best[1]
 
 
-async def drive(robot: Robot, pose: Pose, goal, *, speed: float, max_s: float, tol: float,
-                line: nav.Line | None, still_ours, to_go=None) -> dict:
+async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: float,
+                line: nav.Line | None, still_ours, to_go=None, on_tick=None) -> dict:
     """Walk toward goal() -> (x, y) until within tol, through the local planner, under the supervisor.
-    line: the route's line, for the geofence (None: no geofence). to_go() -> metres left, for the progress
-    watchdog (default: the distance to goal()). An outcome dict for the agent."""
+    speed: m/s, or a function giving it (read every tick, so "slower" takes effect at once). line: the
+    route's line, for the geofence (None: no geofence). to_go() -> metres left, for the progress watchdog
+    (default: the distance to goal()). on_tick(): called every tick (the narrator). An outcome dict."""
     speeds = robot.speeds()
     limits = speeds.limits
-    speed = max(limits.vx_min, min(speed, limits.vx_max))
     start = robot.now()
     stuck_since = None
     walked = 0.0
@@ -182,6 +184,9 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed: float, max_s: float, t
         pose.update(vx, head)
         if head is None:
             return {"outcome": "no_compass", "detail": "the compass (IMU) stopped reporting"}
+        spd = max(limits.vx_min, min(speed() if callable(speed) else speed, limits.vx_max))
+        if on_tick is not None:
+            on_tick()
         if pose.fix_age() > nav.GPS_LOST_S:
             return {"outcome": "gps_lost", "detail": f"no GPS fix for {pose.fix_age():.0f} s"}
         if line is not None:
@@ -215,7 +220,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed: float, max_s: float, t
             wz = -math.copysign(speeds.turn, choice)  # a right turn is a negative wz
         else:
             close = min(ranges.values()) < 1.5
-            vx = SLOW_SPEED if close and speed > SLOW_SPEED else speed
+            vx = max(limits.vx_min, min(SLOW_SPEED, spd)) if close else spd
             wz = max(-MAX_STEER_DEG_S, min(MAX_STEER_DEG_S, -STEER_GAIN * choice))
         if vx:
             blocked = vision.path_blocked(vx, 0.0)  # the supervisor: whatever the planner chose
@@ -503,14 +508,28 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 s, _ = line.project(pose.x, pose.y)
                 return end if line.length - s <= LOOKAHEAD_M else line.point_at(s + LOOKAHEAD_M)
 
-            out = await drive(robot, pose, goal, speed=SLOW_SPEED if args.get("slow") else NAV_SPEED,
-                              max_s=SEGMENT_S, tol=0.5, line=line, still_ours=still_ours,
-                              to_go=lambda: math.hypot(end[0] - pose.x, end[1] - pose.y))
+            narrator = AGENT.get("narrator")
+            after = sum(st["distance_m"] for st in R["steps"][i + 1:])
+
+            def tick() -> None:
+                if narrator is not None:
+                    s, _ = line.project(pose.x, pose.y)
+                    left = max(0.0, line.length - s)
+                    narrator.tick(R["steps"], i, left, left + after)
+
+            out = await drive(robot, pose, goal, max_s=SEGMENT_S, tol=0.5, line=line, still_ours=still_ours,
+                              speed=lambda: min(SLOW_SPEED, R.get("speed", NAV_SPEED)) if args.get("slow")
+                              else R.get("speed", NAV_SPEED),
+                              to_go=lambda: math.hypot(end[0] - pose.x, end[1] - pose.y), on_tick=tick)
             if out["outcome"] in ("segment_done", "reached") and math.hypot(end[0] - pose.x, end[1] - pose.y) <= ARRIVE_M:
                 R["waypoint"] = i + 1
                 if R["waypoint"] >= len(R["steps"]):
+                    if narrator is not None:
+                        narrator.on_arrived(R["destination"])
                     return {"outcome": "arrived", "detail": f"at {R['destination']}"}, None
                 nxt = R["steps"][R["waypoint"]]
+                if narrator is not None and not needs_ok(nxt):  # a road: on_gate says it, at the stop
+                    narrator.on_waypoint(nxt)
                 return {"outcome": "reached", "detail": f"end of step {i + 1}", "next_instruction": nxt["instruction"],
                         "next_needs_person_ok": needs_ok(nxt), "next_has_stairs": nav.has_stairs(nxt)}, None
             if out["outcome"] == "stuck":
@@ -529,7 +548,10 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             h = math.radians(head + b)
             target = (pose.x + m * math.sin(h), pose.y + m * math.cos(h))
             line = step_line(min(i, len(R["steps"]) - 1))
-            out = await drive(robot, pose, lambda: target, speed=SLOW_SPEED, max_s=m / SLOW_SPEED * 3 + 10,
+            if AGENT.get("narrator") is not None:
+                AGENT["narrator"].on_detour(b)
+            out = await drive(robot, pose, lambda: target, speed=lambda: min(SLOW_SPEED, R.get("speed", NAV_SPEED)),
+                              max_s=m / SLOW_SPEED * 3 + 10,
                               tol=DETOUR_ARRIVE_M, line=line, still_ours=still_ours)
             if out["outcome"] == "reached":
                 return {"outcome": "detoured", "detail": f"walked {m:g} m at {b:+.0f} deg"}, None
@@ -541,12 +563,16 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 return {"outcome": "reroute_failed", "detail": f"already rerouted {REROUTES_MAX} times"}, None
             key = nav.maps_key()
             lat, lon = nav.GPS["lat"], nav.GPS["lon"]
+            if AGENT.get("narrator") is not None:
+                AGENT["narrator"].on_reroute()
             try:
                 new = await asyncio.to_thread(nav.FETCH_ROUTE, key, lat, lon, R["destination"])
             except ValueError as e:
                 return {"outcome": "reroute_failed", "detail": str(e)}, None
             R["reroutes"] += 1
             R.update(steps=new["steps"], waypoint=0, approved=[], distance_m=new["distance_m"])
+            if AGENT.get("narrator") is not None:
+                AGENT["narrator"].reset_steps()
             log.info("rerouted to %s: %.0f m, %d steps", R["destination"], new["distance_m"], len(new["steps"]))
             return {"outcome": "rerouted", "metres": round(new["distance_m"]), **plan_summary()}, None
         if name == "wait":
@@ -554,6 +580,8 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 s = max(0.0, min(WAIT_MAX_S, float(args.get("seconds", 3.0))))
             except (TypeError, ValueError):
                 s = 3.0
+            if AGENT.get("narrator") is not None:
+                AGENT["narrator"].on_wait(s)
             end = robot.now() + s
             while robot.now() < end:
                 if not still_ours() or robot.fallen:
@@ -564,15 +592,26 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             return {"outcome": "waited", "seconds": s}, None
         if name == "say":
             text = str(args.get("text", ""))[:200]
-            announce("nav", text, f"[navigation, not the person speaking] Say this to the person, briefly: {text}")
+            if AGENT.get("narrator") is not None:  # the body's own voice, as the turn-by-turn cues
+                AGENT["narrator"].say(text, "turn")
+            else:
+                announce("nav", text, f"[navigation, not the person speaking] Say this to the person, briefly: {text}")
             return {"outcome": "said"}, None
         if name == "ask_person":
             q = str(args.get("question", "What should I do?"))[:300]
             R["question"] = q
             R["pending_ok"] = i if (i < len(R["steps"]) and needs_ok(R["steps"][i])) else None
-            announce("nav", f"asking: {q}", f"[navigation, not the person speaking] Ask the person: {q} When they"
-                     " answer, call navigation with action continue and their answer as reply (or skip, if they"
-                     " carried you past stairs; or stop).", "QUESTION", q[:120], ORANGE, 30)
+            then = (" When they answer, call navigation with action continue and their answer as reply (or skip, if"
+                    " they carried you past stairs; or stop).")
+            if R["pending_ok"] is not None and AGENT.get("narrator") is not None:  # a road: the body asks it aloud
+                AGENT["narrator"].on_gate(R["steps"][i])
+                announce("nav", f"asking: {q}", "[navigation, not the person speaking] You reached a road and your body"
+                         " already asked the person aloud to check for traffic and say when it is safe. Don't repeat"
+                         f" the question; wait for their answer.{then} Only continue once they say it is safe.",
+                         "QUESTION", q[:120], ORANGE, 30)
+            else:
+                announce("nav", f"asking: {q}", f"[navigation, not the person speaking] Ask the person: {q}{then}",
+                         "QUESTION", q[:120], ORANGE, 30)
             return {"outcome": "asked"}, "asked"
         if name == "finish":
             arrived = bool(args.get("arrived"))
@@ -610,9 +649,13 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             dest = R["destination"]
             nav.ROUTE.clear()
             arrived = last["arrived"]
+            narrator = AGENT.get("narrator")
+            if arrived and narrator is not None and not narrator.last_text.startswith("We've arrived"):
+                narrator.on_arrived(dest)
             text = f"arrived at {dest}" if arrived else f"stopped navigating to {dest}: {last['summary']}"
+            told = " Your body already said so aloud: don't repeat it." if arrived else " Tell the person in one short sentence."
             announce("nav", text, f"[navigation, not the person speaking] {'You arrived' if arrived else 'You stopped'}"
-                     f" ({last['summary'] or dest}). Tell the person in one short sentence.",
+                     f" ({last['summary'] or dest}).{told}",
                      "ARRIVED" if arrived else "STOPPED", text[:120], GREEN if arrived else ORANGE)
             return Result(arrived, text)
         if end == "ended":
@@ -622,8 +665,9 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
     return Result(False, "too many decisions in one run")
 
 
-async def start_run(robot: Robot, intro: str) -> Result:
-    """Queue one run of the agent (until it finishes or asks the person)."""
+async def start_run(robot: Robot, intro: str, opening=None) -> Result:
+    """Queue one run of the agent (until it finishes or asks the person). opening(narrator): what the body
+    says out loud as the run starts (the route's first cue, the turn the person just approved, ...)."""
     R = nav.ROUTE
     if robot.fallen:
         return Result(False, FELL_MESSAGE)
@@ -648,6 +692,8 @@ async def start_run(robot: Robot, intro: str) -> Result:
         if not res.ok:
             return res
         R["running"] = True
+        if opening is not None and AGENT.get("narrator") is not None:
+            opening(AGENT["narrator"])
         try:
             return await run_agent(robot, route_id)
         finally:
@@ -689,8 +735,9 @@ async def navigate(robot: Robot, destination: str) -> Result:
     _route_ids += 1
     nav.ROUTE.update(destination=dest, steps=route["steps"], waypoint=0, id=_route_ids, running=False, question="",
                      origin=(fix["lat"], fix["lon"]), distance_m=route["distance_m"], approved=[], reroutes=0,
-                     pending_ok=None)
-    AGENT.update(brain=make_brain(), history=[])
+                     pending_ok=None, speed=AGENT.get("speed", NAV_SPEED))
+    AGENT.update(brain=make_brain(), history=[],
+                 narrator=nav_narration.Narrator(robot, needs_ok, AGENT.get("level", nav_narration.DEFAULT_LEVEL)))
     AGENT.pop("fallback", None)
     brain = AGENT["brain"]
     if isinstance(brain, GeminiBrain):
@@ -703,11 +750,66 @@ async def navigate(robot: Robot, destination: str) -> Result:
              f"{route['steps'][0]['instruction']}. I walk it myself, steering around things in the way, and tell you"
              " how it goes; I ask the person before any road" + (f" (steps {', '.join(roads)})" if roads else "")
              + (f", and step {', '.join(stairs)} takes stairs, which I can't climb" if stairs else "") + ".")
-    return await start_run(robot, intro)
+    return await start_run(robot, intro, lambda n: n.on_start(nav.ROUTE["steps"], 0))
+
+
+def where_sentence(robot: Robot) -> str:
+    """Where we are, as one or two sentences for someone who can't see: the street, the way we face, the next
+    turn and how far to go, in steps."""
+    R = nav.ROUTE
+    say = nav_narration
+    i = min(R["waypoint"], len(R["steps"]) - 1)
+    st = R["steps"][i]
+    head = nav.heading_deg(robot)
+    street = say.street_of(st)
+    out = ("We're on " + street if street else "We're") + (f", heading {nav.compass_word(head)}" if head is not None else "") + "."
+    fix, why = nav.gps_fix(robot)
+    left = st["distance_m"]
+    if fix is not None:
+        line = nav.Line([nav.to_xy(la, lo, R["origin"]) for la, lo in st["points"]])
+        s, _ = line.project(*nav.to_xy(fix["lat"], fix["lon"], R["origin"]))
+        left = max(0.0, line.length - s)
+    if i + 1 < len(R["steps"]):
+        when = say.steps_phrase(left)
+        turn = say.turn_phrase(R["steps"][i + 1])
+        out += f" We {turn} now." if when == "now" else f" {say.sentence(when)[:-1]} we {turn}."
+    else:
+        out += " " + say.sentence(f"{R['destination']} is {say.steps_phrase(left).replace('now', 'right here')}")
+    total = left + sum(x["distance_m"] for x in R["steps"][i + 1:])
+    out += f" About {int(round(total / say.STEP_M / 10.0) * 10)} steps to go."
+    if fix is None:
+        out += f" ({why}.)"
+    elif fix["acc_m"] is not None and fix["acc_m"] > 10:
+        out += f" My GPS is rough here, about {fix['acc_m']:.0f} metres."
+    if not R.get("running") and R.get("question"):
+        out += f" I'm waiting for you: {R['question']}"
+    return out
 
 
 async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
     R = nav.ROUTE
+    narrator = AGENT.get("narrator") if R else None
+    if action in ("slower", "faster"):  # settings: fine mid-walk (the planner reads them every tick)
+        now = R.get("speed", AGENT.get("speed", NAV_SPEED)) if R else AGENT.get("speed", NAV_SPEED)
+        k = min(range(len(SPEED_LEVELS)), key=lambda j: abs(SPEED_LEVELS[j] - now))
+        k = max(0, k - 1) if action == "slower" else min(len(SPEED_LEVELS) - 1, k + 1)
+        AGENT["speed"] = SPEED_LEVELS[k]
+        if R:
+            R["speed"] = SPEED_LEVELS[k]
+        edge = (" (that's my slowest)" if k == 0 and action == "slower" else
+                " (that's my fastest for guiding)" if k == len(SPEED_LEVELS) - 1 and action == "faster" else "")
+        return Result(True, f"walking {'slower' if action == 'slower' else 'faster'} now, at {SPEED_LEVELS[k]:g} m/s{edge}."
+                            " Confirm in a few words")
+    if action in ("quieter", "more_detail"):
+        level = AGENT.get("level", nav_narration.DEFAULT_LEVEL)
+        k = nav_narration.LEVELS.index(level) + (-1 if action == "quieter" else 1)
+        level = nav_narration.LEVELS[max(0, min(len(nav_narration.LEVELS) - 1, k))]
+        AGENT["level"] = level
+        if narrator is not None:
+            narrator.level = level
+        what = {"quiet": "only turns, roads and arriving", "normal": "turns, arriving, detours and things close by",
+                "detailed": "everything, with a reminder of where we are every 50 metres or so"}[level]
+        return Result(True, f"narration is now {level}: I'll say {what}. Confirm in a few words")
     if action == "stop":
         if not R:
             return Result(True, "there was no route to stop")
@@ -720,21 +822,7 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
     if not R:
         return Result(False, "there is no route; ask where to go and call navigate")
     if action == "status":
-        fix, why = nav.gps_fix(robot)
-        head = nav.heading_deg(robot)
-        i = R["waypoint"]
-        parts = [f"going to {R['destination']}, step {min(i + 1, len(R['steps']))} of {len(R['steps'])}"
-                 + (f" ({R['steps'][i]['instruction']})" if i < len(R["steps"]) else "")]
-        parts.append(f"about {nav.say_distance(sum(st['distance_m'] for st in R['steps'][i:]))} to go")
-        if fix is None:
-            parts.append(why)
-        elif fix["acc_m"] is not None:
-            parts.append(f"GPS good to about {fix['acc_m']:.0f} m")
-        if head is not None:
-            parts.append(f"facing {nav.compass_word(head)}")
-        parts.append("walking now" if R.get("running") else
-                     (f"waiting for the person: {R['question']}" if R.get("question") else "standing"))
-        return Result(True, "; ".join(parts))
+        return Result(True, f"Say this to the person: {where_sentence(robot)}")
     if R.get("running"):
         return Result(True, "I'm already navigating; you will be told how it goes")
     brain = AGENT["brain"]
@@ -747,16 +835,22 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
             return Result(True, f"skipped the last step: that was the end of the route to {dest}")
         if isinstance(brain, GeminiBrain):
             brain.tell(f"The person carried you past step {i + 1} (or asked to skip it); you are now at step {i + 2}.")
-        return await start_run(robot, f"Skipped step {i + 1}. Going on: {R['steps'][R['waypoint']]['instruction']}.")
+        k = R["waypoint"]
+        return await start_run(robot, f"Skipped step {i + 1}. Going on: {R['steps'][k]['instruction']}.",
+                               lambda n: n.on_start(nav.ROUTE["steps"], k))
     if action == "continue":
         words = " ".join(str(reply or "").split())[:300]
+        opening = None
         if R.get("pending_ok") is not None:  # the person said go: the road step is approved
-            R["approved"].append(R["pending_ok"])
+            k = R["pending_ok"]
+            R["approved"].append(k)
             R["pending_ok"] = None
+            opening = lambda n: n.on_waypoint(nav.ROUTE["steps"][k])  # noqa: E731  "turn left now onto Serra Street"
         if isinstance(brain, GeminiBrain):
             brain.tell(f"The person answered: {words or 'continue'}")
-        return await start_run(robot, "Going on" + (f" (the person said: {words})" if words else "") + ".")
-    return Result(False, f"unknown action '{action}'; it is one of continue, skip, status, stop")
+        return await start_run(robot, "Going on" + (f" (the person said: {words})" if words else "") + ".", opening)
+    return Result(False, f"unknown action '{action}'; it is one of continue, skip, status, slower, faster, quieter,"
+                         " more_detail, stop")
 
 
 @tool(
@@ -775,8 +869,10 @@ async def navigate_tool(robot: Robot, destination: str) -> Result:
     "navigation",
     "The navigation in progress. 'continue': go on after you asked the person something; pass their answer as"
     " reply (for a road: only once they say it is safe). 'skip': they carried you past a step (stairs). 'status':"
-    " where you are and how far is left. 'stop': end it.",
-    action=Param("string", "continue, skip, status or stop.", enum=["continue", "skip", "status", "stop"]),
+    " 'where are we?', 'how far is it?': gives a sentence to say. 'slower' / 'faster': walking speed (works while"
+    " walking). 'quieter' / 'more_detail': how much you say along the way ('talk less', 'more detail'). 'stop': end it.",
+    action=Param("string", "continue, skip, status, slower, faster, quieter, more_detail or stop.",
+                 enum=["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "stop"]),
     reply=Param("string", "What the person said, for continue: 'it's safe, go', 'go left around the bench'.", required=False),
 )
 async def navigation_tool(robot: Robot, action: str, reply: str = "") -> Result:
