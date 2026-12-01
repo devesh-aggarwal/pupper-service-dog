@@ -113,7 +113,7 @@ async def collapse_tests() -> None:
     check("an empty room: nothing happens", res.startswith("nobody down") and not cw._stage, res)
     rig.close()
 
-    # The whole thing, with no answer: walk up, ask, alarm, "calling 911".
+    # The whole thing: walk up, say "Fall detected! ...", and wait for the answer: nobody is called on its own.
     rig = fresh(DOWN_LEFT, DOWN_LEFT, ahead(2.0), ahead(1.6), ahead(1.2), ahead(1.0))
     before = deaf_mode.EVENTS.last_id
     first, second = await spot(rig)
@@ -132,18 +132,32 @@ async def collapse_tests() -> None:
           abs(sum(a for k, a in did if k == "walk") - (2.0 - cw.STOP_AT_M)) < 0.05, str(did))
     evs = deaf_mode.EVENTS.since(before)
     shown = [(e["kind"], (e["display"] or {}).get("text"), (e["display"] or {}).get("siren")) for e in evs]
-    check("then: ARE YOU OKAY? flashing, then with the siren, then CALLING 911, then cleared",
-          shown == [("collapse", None, None), ("emergency", "ARE YOU OKAY?", False),
-                    ("emergency", "ARE YOU OKAY?", True), ("emergency", "CALLING 911", False),
-                    ("emergency_end", None, None)], str(shown))
-    ask, calling = evs[1], evs[3]
-    check("the app asks \"Are you okay?\" out loud itself", ask["display"].get("say") == "Are you okay?",
-          str(ask["display"]))
-    check("Gemini is told it asked \"Are you okay?\" and how to answer", "Are you okay?" in ask["for_gemini"]
-          and "emergency_response" in ask["for_gemini"], ask["for_gemini"])
+    check("then: FALL DETECTED flashing, with no siren", shown == [("collapse", None, None),
+          ("emergency", "FALL DETECTED", False)], str(shown))
+    ask = evs[1]
+    check("the app asks out loud itself: 'Fall detected! Is everything alright? Do you want me to call your"
+          " emergency contact?'", ask["display"].get("say") == "Fall detected! Is everything alright? Do you want me"
+          " to call your emergency contact?", str(ask["display"]))
+    check("Gemini is told it asked, to wait for the answer, and how to answer", cw.SAY_ASK in ask["for_gemini"]
+          and "emergency_response" in ask["for_gemini"] and "wait" in ask["for_gemini"], ask["for_gemini"])
     check("the screen flashes red", ask["display"]["flash"] and ask["display"]["color"] == deaf_mode.URGENT_COLOR)
-    check("with no answer, Gemini is told to say it is calling 911 and the emergency contacts",
-          "911" in calling["for_gemini"] and "emergency contacts" in calling["for_gemini"], calling["for_gemini"])
+    rig.clock.now += 600  # ten minutes with no answer
+    for _ in range(200):
+        await _real_sleep(0)
+    later = deaf_mode.EVENTS.since(evs[-1]["id"])
+    check("with no answer it just waits: no siren, no call, still asking ten minutes later", not later
+          and cw._stage == "ask" and not deaf_mode.display_state()["siren"], f"{cw._stage} {later}")
+    res = await cw.look_once(rig.ts)
+    check("... and it doesn't start another emergency meanwhile", res.startswith("busy"), res)
+    res = await tools.call(rig.ts, "emergency_response", {"okay": False})
+    check("'yes, call my emergency contact': the alarm sounds (so people nearby come)",
+          res.ok and "emergency contact" in res.message and deaf_mode.display_state()["siren"] is True, res.message)
+    before = deaf_mode.EVENTS.last_id
+    await asyncio.wait_for(cw._task, timeout=10)
+    evs = deaf_mode.EVENTS.since(before)
+    calling = next((e for e in evs if (e["display"] or {}).get("text") == "CALLING CONTACT"), None)
+    check("... then the screen says CALLING CONTACT and Gemini says it is calling their emergency contact",
+          calling is not None and "emergency contact" in calling["for_gemini"], str(calling and calling["for_gemini"]))
     res = await cw.look_once(rig.ts)
     check("afterwards it is quiet for a while (no alarm again at once)", res == "quiet for now", res)
     rig.close()
@@ -183,55 +197,56 @@ async def collapse_tests() -> None:
     await tools.call(rig.ts, "emergency_response", {"okay": True})
     rig.close()
 
-    # "I'm okay" during the alarm.
+    # Someone right in front: it asks without walking. "I'm okay": cleared, nobody called.
     rig = fresh(CLOSE)
     await spot(rig)
-    check("someone right in front: the alarm comes without walking", await until(lambda: cw._stage == "alarm"),
-          cw._stage)
-    check("the siren sounds while it asks", deaf_mode.display_state()["siren"] is True, str(deaf_mode.display_state()))
-    deaf_mode.DEAF_MODE = True
-    res = deaf_mode.hearing_detected(rig.ts, {"cls": "siren", "score": 70.0, "info": {}})
-    deaf_mode.DEAF_MODE = False
-    check("deaf mode doesn't show Pupper's own siren", "own emergency alarm" in res.message, res.message)
+    check("someone right in front: it asks without walking", await until(lambda: cw._stage == "ask"), cw._stage)
+    check("... and no siren while it waits for the answer", deaf_mode.display_state()["siren"] is False,
+          str(deaf_mode.display_state()))
     before = deaf_mode.EVENTS.last_id
     res = await tools.call(rig.ts, "emergency_response", {"okay": True})
     await _real_sleep(0)
     evs = deaf_mode.EVENTS.since(before)
-    check("\"I'm okay\": the alarm stops, the screen clears, and nobody is called",
+    check("'I'm okay' / 'don't call': the screen clears, and nobody is called",
           res.ok and "nobody is called" in res.message and deaf_mode.display_state() is None and not cw._stage
           and [e["kind"] for e in evs] == ["emergency_end"], f"{res.message} {evs}")
     res = await cw.look_once(rig.ts)
     check("... and it doesn't check on them again for a while", res == "quiet for now", res)
     rig.close()
 
-    # "Help me" during the alarm: the alarm keeps sounding, then CALLING 911.
+    # "Help" during the alarm: the alarm keeps sounding, then CALLING CONTACT; deaf mode ignores the siren.
     rig = fresh(CLOSE)
-    await spot(rig)
-    await until(lambda: cw._stage == "alarm")
-    before = deaf_mode.EVENTS.last_id
-    res = await tools.call(rig.ts, "emergency_response", {"okay": False})
-    check("\"help me\" during the alarm: the siren keeps sounding first, and Gemini is told CALLING 911 follows",
-          res.ok and "911" in res.message and deaf_mode.display_state()["siren"] is True,
-          f"{res.message} {deaf_mode.display_state()}")
-    await asyncio.wait_for(cw._task, timeout=10)
-    check("... then the screen said CALLING 911", any((e["display"] or {}).get("text") == "CALLING 911"
-          for e in deaf_mode.EVENTS.since(before)), "no CALLING 911 event")
-    rig.close()
-
-    # "Help me" (or no sensible answer) right after "Are you okay?": still the alarm before CALLING 911.
-    rig = fresh(CLOSE)
-    before = deaf_mode.EVENTS.last_id
     await spot(rig)
     await until(lambda: cw._stage == "ask")
+    await tools.call(rig.ts, "emergency_response", {"okay": False})
+    check("'help': the alarm starts at once", cw._stage == "alarm" and deaf_mode.display_state()["siren"] is True,
+          f"{cw._stage} {deaf_mode.display_state()}")
+    deaf_mode.DEAF_MODE = True
+    res = deaf_mode.hearing_detected(rig.ts, {"cls": "siren", "score": 70.0, "info": {}})
+    deaf_mode.DEAF_MODE = False
+    check("deaf mode doesn't show Pupper's own siren", "own emergency alarm" in res.message, res.message)
+    before = deaf_mode.EVENTS.last_id
     res = await tools.call(rig.ts, "emergency_response", {"okay": False})
-    check("\"help me\" while asking: the siren starts at once, before CALLING 911",
-          res.ok and cw._stage == "alarm" and deaf_mode.display_state()["siren"] is True,
-          f"{res.message} {cw._stage} {deaf_mode.display_state()}")
+    check("'help' again during the alarm: the siren keeps sounding first, and CALLING CONTACT follows",
+          res.ok and "CALLING CONTACT" in res.message and deaf_mode.display_state()["siren"] is True,
+          f"{res.message} {deaf_mode.display_state()}")
     await asyncio.wait_for(cw._task, timeout=10)
     shown = [((e["display"] or {}).get("text"), (e["display"] or {}).get("siren"))
              for e in deaf_mode.EVENTS.since(before) if e["kind"] == "emergency"]
-    check("... the siren comes before CALLING 911",
-          shown[-2:] == [("ARE YOU OKAY?", True), ("CALLING 911", False)], str(shown))
+    check("... then the screen said CALLING CONTACT", ("CALLING CONTACT", False) in shown, str(shown))
+    rig.close()
+
+    # The person asks for help themselves: the alarm, then CALLING CONTACT, no camera check.
+    rig = fresh(NOBODY)
+    before = deaf_mode.EVENTS.last_id
+    res = await tools.call(rig.ts, "call_for_help", {"reason": "fell and can't get up"})
+    check("call_for_help: the alarm at once, and Gemini says it is calling their emergency contact",
+          res.ok and "emergency contact" in res.message and deaf_mode.display_state()["siren"] is True, res.message)
+    await asyncio.wait_for(cw._task, timeout=10)
+    shown = [((e["display"] or {}).get("text"), (e["display"] or {}).get("siren"))
+             for e in deaf_mode.EVENTS.since(before) if e["kind"] == "emergency"]
+    check("... HELP NEEDED with the siren, then CALLING CONTACT", shown[:1] == [("HELP NEEDED", True)]
+          and ("CALLING CONTACT", False) in shown, str(shown))
     rig.close()
 
     # What Gemini is shown: the robot server's undistorted view (the raw frame if that fails).
@@ -260,7 +275,7 @@ async def collapse_tests() -> None:
     await until(lambda: cw._stage in ("ask", "alarm", "calling"))
     moved = [m for _, m in rig.robot.twists() if m.linear.x or m.angular.z]
     texts = [(e["display"] or {}).get("text") for e in deaf_mode.EVENTS.since(before)]
-    check("fallen over: it doesn't walk, and still asks", not moved and "ARE YOU OKAY?" in texts, f"{moved} {texts}")
+    check("fallen over: it doesn't walk, and still asks", not moved and "FALL DETECTED" in texts, f"{moved} {texts}")
     await tools.call(rig.ts, "emergency_response", {"okay": True})
     rig.ts.fallen = None
     rig.close()
@@ -283,7 +298,14 @@ async def collapse_tests() -> None:
     rig.close()
 
     prompt = tt.system_prompt()
-    check("the prompt tells Gemini about emergency_response", "emergency_response" in prompt and "911" in prompt)
+    check("the prompt tells Gemini about emergency_response and the emergency contact",
+          "emergency_response" in prompt and "emergency contact" in prompt)
+    said = " ".join(str(e.get("for_gemini", "")) + str(e.get("display") or "") for e in deaf_mode.EVENTS.events)
+    rig = Rig()
+    tool_text = " ".join(d["description"] for d in tools.declarations(rig.ts))
+    rig.close()
+    check("no emergency number is ever mentioned: not in the prompt, the tools, or anything shown or said",
+          "911" not in prompt and "911" not in tool_text and "911" not in said)
 
 
 if __name__ == "__main__":

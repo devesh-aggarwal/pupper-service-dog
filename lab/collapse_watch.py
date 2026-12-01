@@ -12,17 +12,17 @@ Pupper:
      eyes service's depth and object detector) seeing right now; that sense is checked on every
      tick of the step, which stops the moment anything is close ahead. Without it Pupper only
      turns to face them. move's limits, fall checks and stop all apply.
-  2. asks "Are you okay?": the screen turns red and flashes, and the app says it out loud (browser
+  2. asks, out loud: "Fall detected! Is everything alright? Do you want me to call your emergency
+     contact?" The screen turns red and flashes FALL DETECTED, and the app says it itself (browser
      speech, so it is asked even if Gemini stays quiet); Gemini is told it asked and listens,
-  3. sounds its alarm for ALARM_S: the web app plays a siren while the screen keeps flashing. It
-     always sounds before step 4, even when they ask for help,
-  4. if nobody has said they are fine by then, says it is calling 911 and their emergency
-     contacts (the screen says CALLING 911). It only says so: no call is placed.
+  3. waits for their answer, for as long as it takes: no timer, no siren, nobody called on its own.
 
-"I'm okay" (Gemini calls emergency_response with okay=true) stops it at any point and clears the
-screen; "help me" (okay=false) skips the rest of the wait: the alarm sounds now (or
-keeps sounding) and step 4 follows. collapse_watch(enabled=false) turns the
-watch off. The screen gets it all as events, the same way as deaf mode's sounds (deaf_mode.py).
+The answer, through Gemini (emergency_response): "I'm fine" / "no, don't call" (okay=true) clears the
+screen; "yes, call" / "I'm hurt" / "help" (okay=false) sounds the alarm for ALARM_S (the web app's
+siren, so people nearby come) and then says it is calling their emergency contact (the screen says
+CALLING CONTACT). It only says so: no call is placed. call_for_help ("help, I fell") does the same
+alarm and line without a camera check. collapse_watch(enabled=false) turns the watch off. The screen
+gets it all as events, the same way as deaf mode's sounds (deaf_mode.py).
 """
 
 from __future__ import annotations
@@ -53,22 +53,22 @@ MAX_STEP_M = 0.4  # walk at most this far before looking again
 APPROACH_STEPS = 10  # turns and steps in all
 SETTLE_S = 0.5  # after a step, before the next frame (no motion blur)
 EYES_WAIT_S = 8.0  # how long a step waits for the obstacle sense to see (it idles until woken; 3 s gave up on the Pi)
-ASK_S = 3.0  # "Are you okay?" is asked before the siren starts
+ASK_SHOW_S = 3600.0  # FALL DETECTED stays on the screen while it waits for an answer (it waits as long as it takes)
 ALARM_S = 5.0  # the siren, while the screen flashes; always before the call
-CALLING_SHOW_S = 60.0  # CALLING 911 stays on the screen this long
+CALLING_SHOW_S = 60.0  # CALLING CONTACT stays on the screen this long
 QUIET_AFTER_OK_S = 300.0  # after "I'm okay", don't check on anyone for this long
 QUIET_AFTER_CALL_S = 120.0
 
-SAY_ASK = "Are you okay?"  # the app speaks this itself (web/services/speak.ts)
-ASK = ("[Emergency, from your camera] Someone is lying on the floor and may have collapsed; you have walked up"
-       " to them and just asked them out loud: \"Are you okay?\" Don't ask again; listen. If they say they are"
-       " fine, call emergency_response with okay true. If they ask for help or say they are hurt, call it with"
-       f" okay false. Your alarm will sound for {ALARM_S:.0f} seconds; if nobody says they are fine, you call 911.")
-CALLING = ("[Emergency] Nobody said they are okay. Say out loud, in one short sentence: \"I'm calling 911 and"
-           " your emergency contacts now.\"")
+SAY_ASK = ("Fall detected! Is everything alright? Do you want me to call your emergency contact?")  # the app speaks it
+ASK = ("[Emergency, from your camera] Someone is lying on the floor and may have fallen; you have walked up to"
+       f" them and just asked them out loud: \"{SAY_ASK}\" Don't ask again; listen, and wait for their answer."
+       " If they say they are fine or don't want anyone called, call emergency_response with okay true. If they"
+       " want their emergency contact called, say they are hurt, or ask for help, call it with okay false.")
+CALLING = ("[Emergency] They asked for help. Say out loud, in one short sentence: \"I'm calling your emergency"
+           " contact now.\"")
 
 WATCHING = True  # on by default
-_stage = ""  # "" (watching), "approach", "ask", "alarm" or "calling"
+_stage = ""  # "" (watching), "approach", "ask" (waiting for their answer), "alarm" or "calling"
 _task: asyncio.Task | None = None
 _seen_in_row = 0
 _quiet_until = 0.0  # robot.now() time: no checks until then
@@ -268,24 +268,23 @@ async def approach(robot: Robot, seen: dict) -> str:
     return "as close as I could get in a few steps"
 
 
-ALARM_DETAIL = "Say \"I'm okay\" if you are. If not, Pupper calls 911."
+ASK_DETAIL = "Is everything alright? Should I call your emergency contact?"
+ALARM_DETAIL = "Help is needed here. Calling their emergency contact."
 
 
 async def emergency(robot: Robot, seen: dict) -> None:
-    """Walk up, ask, sound the alarm, then (no answer) say it is calling 911. Cancelled by emergency_response."""
+    """Walk up, then ask out loud and wait for their answer (emergency_response); nobody is called on its own."""
     global _stage
     _stage = "approach"
     EVENTS.emit("collapse", f"someone looks collapsed ({seen.get('why', '')}): going to them")
     how = await approach(robot, seen)
     log.info("collapse: %s", how)
     _stage = "ask"
-    show_emergency("ARE YOU OKAY?", ALARM_DETAIL, ASK_S + ALARM_S, siren=False, for_gemini=ASK, say=SAY_ASK)
-    await robot.sleep(ASK_S)
-    await alarm_then_call(robot)
+    show_emergency("FALL DETECTED", ASK_DETAIL, ASK_SHOW_S, siren=False, for_gemini=ASK, say=SAY_ASK)
 
 
-async def alarm_then_call(robot: Robot, text: str = "ARE YOU OKAY?") -> None:
-    """The siren for ALARM_S, then CALLING 911: the alarm always comes first."""
+async def alarm_then_call(robot: Robot, text: str = "HELP NEEDED") -> None:
+    """The siren for ALARM_S (so people nearby come), then CALLING CONTACT: the alarm always comes first."""
     global _stage
     _stage = "alarm"
     show_emergency(text, ALARM_DETAIL, ALARM_S, siren=True)
@@ -294,12 +293,12 @@ async def alarm_then_call(robot: Robot, text: str = "ARE YOU OKAY?") -> None:
 
 
 async def say_calling(robot: Robot) -> None:
-    """Say it is calling 911 and the emergency contacts (on the screen, and Gemini says it). No call is placed."""
+    """Say it is calling their emergency contact (on the screen, and Gemini says it). No call is placed."""
     global _stage
     _stage = "calling"
-    show_emergency("CALLING 911", "and your emergency contacts", CALLING_SHOW_S, siren=False, for_gemini=CALLING)
+    show_emergency("CALLING CONTACT", "your emergency contact", CALLING_SHOW_S, siren=False, for_gemini=CALLING)
     await robot.sleep(CALLING_SHOW_S)
-    end_emergency("911 shown for its time", QUIET_AFTER_CALL_S, robot)
+    end_emergency("emergency contact shown for its time", QUIET_AFTER_CALL_S, robot)
 
 
 async def _cancel(robot: Robot) -> None:
@@ -327,13 +326,14 @@ async def emergency_response(robot: Robot, okay: bool) -> Result:
         return Result(True, "alarm off and screen cleared; nobody is called. I won't check on anyone for"
                             f" {QUIET_AFTER_OK_S / 60:.0f} minutes")
     if _stage == "calling":
-        return Result(True, "already calling 911 and their emergency contacts (it is on the screen)")
-    if _stage != "alarm":  # still walking up or asking: the alarm starts now
+        return Result(True, "already calling their emergency contact (it is on the screen)")
+    if _stage != "alarm":  # still walking up, or waiting for the answer: the alarm starts now
         await _cancel(robot)
         _task = asyncio.ensure_future(alarm_then_call(robot))
         await asyncio.sleep(0)  # let it start the siren
-    return Result(True, f"the alarm is sounding (about {ALARM_S:.0f} s), then the screen says CALLING 911;"
-                        " tell them you are calling 911 and their emergency contacts")
+    return Result(True, f"the alarm is sounding (about {ALARM_S:.0f} s) so people nearby come, then the screen says"
+                        " CALLING CONTACT; tell them you are calling their emergency contact (only said: nothing is"
+                        " really called)")
 
 
 # ============================================================ what the robot does: asked for help
@@ -347,17 +347,18 @@ LEAD_SAY = ("[go get help, from your body] You led the helper back: the person w
 
 
 async def call_for_help(robot: Robot, reason: str = "") -> Result:
-    """The person asks for help themselves ("help, I fell"): the alarm, then CALLING 911. No camera check."""
+    """The person asks for help themselves ("help, I fell"): the alarm, then CALLING CONTACT. No camera check."""
     global _task
     if _stage in ("alarm", "calling"):
-        return Result(True, "the alarm is already on (CALLING 911 comes next, or is on the screen); tell them help is coming")
+        return Result(True, "the alarm is already on (CALLING CONTACT comes next, or is on the screen); tell them help"
+                            " is coming")
     await _cancel(robot)  # walking up to them or asking: straight to the alarm
     log.info("call for help: %s", reason)
     _task = asyncio.ensure_future(alarm_then_call(robot, "HELP NEEDED"))
     await asyncio.sleep(0)  # let it start the siren
-    return Result(True, f"the alarm is sounding (about {ALARM_S:.0f} s), then the screen says CALLING 911 (only said:"
-                        " nothing is really called). Tell them in one sentence that help is coming. If they then say"
-                        " they are okay, call emergency_response with okay true")
+    return Result(True, f"the alarm is sounding (about {ALARM_S:.0f} s), then the screen says CALLING CONTACT (only"
+                        " said: nothing is really called). Tell them in one sentence that you are calling their"
+                        " emergency contact. If they then say they are okay, call emergency_response with okay true")
 
 
 async def go_get_help(robot: Robot, max_seconds: float = GO_HELP_S) -> Result:
@@ -458,10 +459,11 @@ async def _lead_back(robot: Robot) -> None:
 # ============================================================ what Gemini reads
 @tool(
     "emergency_response",
-    "Only after you have asked someone who collapsed \"Are you okay?\" (you are told when): okay=true"
-    " when they say they are fine (stops the alarm, nobody is called); okay=false when they ask for"
-    " help, say they are hurt, or can't answer properly (you say you are calling 911 at once).",
-    okay=Param("boolean", "true: they said they are fine. false: they need help."),
+    "Only after your body asked someone who fell \"Is everything alright? Do you want me to call your emergency"
+    " contact?\" (you are told when): okay=true when they say they are fine or don't want anyone called"
+    " (clears the screen, nobody is called); okay=false when they want their emergency contact called, say"
+    " they are hurt, or ask for help (the alarm sounds, then you say you are calling their emergency contact).",
+    okay=Param("boolean", "true: they are fine, don't call. false: call their emergency contact."),
 )
 async def emergency_response_tool(robot: Robot, okay: bool) -> Result:
     return await emergency_response(robot, okay)
@@ -470,8 +472,8 @@ async def emergency_response_tool(robot: Robot, okay: bool) -> Result:
 @tool(
     "collapse_watch",
     "Collapse watch, on from the start: if your camera sees someone collapsed on the floor, you walk"
-    " up to them, ask if they are okay and sound an alarm; with no answer, you say you are calling 911 and"
-    " their emergency contacts (nothing is really called)."
+    " up to them, say a fall was detected and ask whether they want their emergency contact called, and"
+    " wait for their answer (nothing is ever called on its own)."
     " Turn it off only when someone asks you to stop watching for falls; on again when they ask.",
     enabled=Param("boolean", "true to watch for people who collapse, false to stop."),
 )
@@ -493,8 +495,9 @@ async def collapse_watch_tool(robot: Robot, enabled: bool) -> Result:
 @tool(
     "call_for_help",
     "When the person says they need help themselves: they fell, are hurt, can't get up, or ask you to call"
-    " for help or 911. Sounds your alarm and flashes the screen, then says you are calling 911 (nothing is"
-    " really called). No camera check needed. Not for 'go get help' (that is go_get_help).",
+    " for help or their emergency contact. Sounds your alarm and flashes the screen, then says you are"
+    " calling their emergency contact (nothing is really called). No camera check needed. Not for 'go get"
+    " help' (that is go_get_help).",
     reason=Param("string", "What they said, in a few words: 'fell and can't get up'.", required=False),
 )
 async def call_for_help_tool(robot: Robot, reason: str = "") -> Result:

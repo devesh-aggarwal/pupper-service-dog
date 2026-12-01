@@ -45,13 +45,14 @@ By voice (or text, with `lab/chat.py`):
   the person can walk to the sound. "Got it" stops the beep. "Beep so I can find you" beeps on its
   own. See [Blind mode](#blind-mode).
 - **Collapse watch** (`collapse_watch`, `emergency_response`), on from the start: if the camera
-  sees someone collapsed on the floor, Pupper walks up to them, asks "Are you okay?", and sounds
-  an alarm for 5 seconds while its screen flashes red. With no "I'm okay", it says it is calling
-  911 and their emergency contacts. **Nothing is really called: that part is only said.** See
-  [Collapse watch](#collapse-watch).
-- **Call for help** (`call_for_help`): "Help, I fell", "I can't get up", "call 911". The person asks
-  themselves, so no camera check: the alarm and flashing HELP NEEDED screen, then CALLING 911 (only
-  said). "I'm okay" (`emergency_response`) stops it.
+  sees someone collapsed on the floor, Pupper walks up to them and asks out loud, "Fall detected! Is
+  everything alright? Do you want me to call your emergency contact?", its screen flashing FALL
+  DETECTED, and waits for the answer. "Yes, call" or "I'm hurt": its alarm sounds and it says it is
+  calling their emergency contact. "I'm fine": it clears. Nobody is called on its own, and **nothing
+  is really called: that part is only said.** See [Collapse watch](#collapse-watch).
+- **Call for help** (`call_for_help`): "Help, I fell", "I can't get up", "call my emergency contact".
+  The person asks themselves, so no camera check: the alarm and flashing HELP NEEDED screen, then
+  CALLING CONTACT (only said). "I'm okay" (`emergency_response`) stops it.
 - **Go get help** (`go_get_help`): someone who fell says "go get help". Pupper turns its back on them,
   searches for someone **standing** (blind mode's `find` for `standing person`: only person boxes
   taller than wide count, `vision.standing_ok`, so the person on the floor is never the one it fetches),
@@ -486,24 +487,24 @@ in `vision/gemini_vision.py`; see [Slow Wi-Fi](#slow-wi-fi)).
    face them. Turns use the `move` code; the move limits, fall checks and `stop` apply to both.
    If the way isn't clear, or it can't walk (fallen over, stopped, lost sight of them), it asks
    from where it is.
-2. **Ask.** The screen turns red and flashes "ARE YOU OKAY?", and Pupper says "Are you okay?" out
-   loud with the browser's own speech (`web/services/speak.ts`), so it asks even if Gemini isn't
-   connected or stays quiet. Gemini is told it asked, and listens for the answer.
-3. **Alarm.** After 3 s, a two-tone siren (Web Audio, `web/services/siren.ts`) sounds for 5 s
-   while the screen keeps flashing. It always sounds before step 4, even when they ask for help. It is turned down to about the loudness of blind mode's beep,
-   for demos in a crowded room; `SIREN_GAIN` in that file sets it.
-4. **"Calling 911".** If nobody has said they are fine, the screen says CALLING 911 and Gemini
-   says it is calling 911 and their emergency contacts. **Nothing is called: that is only said.**
-   Don't rely on it for a real emergency.
-
-"I'm okay" at any point (Gemini calls `emergency_response(okay=true)`) stops everything, clears the
-screen, and Pupper doesn't check on anyone for 5 minutes. "Help me" (`okay=false`) skips the rest of
-the wait: the siren starts at once (or keeps sounding) for its 5 s, then step 4. After step 4, it waits 2 minutes before watching again.
+2. **Ask, and wait.** The screen turns red and flashes FALL DETECTED, and Pupper says out loud, with
+   the browser's own speech (`web/services/speak.ts`, so it asks even if Gemini isn't connected or
+   stays quiet): "Fall detected! Is everything alright? Do you want me to call your emergency
+   contact?" Gemini is told it asked, and listens. Pupper then waits for the answer for as long as
+   it takes: no timer, no siren, and nobody is called on its own.
+3. **The answer.** "I'm fine" / "no, don't call" (Gemini calls `emergency_response(okay=true)`)
+   clears the screen, and Pupper doesn't check on anyone for 5 minutes. "Yes, call" / "I'm hurt" /
+   "help" (`okay=false`) sounds the alarm: a two-tone siren (Web Audio, `web/services/siren.ts`)
+   for 5 s while the screen keeps flashing, so people nearby come. It is turned down to about the
+   loudness of blind mode's beep, for demos in a crowded room; `SIREN_GAIN` in that file sets it.
+4. **"Calling your emergency contact".** After the alarm, the screen says CALLING CONTACT and Gemini
+   says it is calling their emergency contact. **Nothing is called: that is only said.** Don't rely
+   on it for a real emergency. Afterwards it waits 2 minutes before watching again.
 
 Notes:
 
-- Gemini only speaks the question if the app is connected (Pupper awake); the flashing screen and
-  the siren come either way.
+- The question is spoken by the app itself, so it is asked even when Gemini isn't connected; the
+  answer still goes through Gemini (`emergency_response`).
 - Deaf mode ignores sounds while the emergency is on the screen, so the siren isn't shown as a
   SIREN alert.
 - Turns aim from where the person is across the picture, taking the undistorted view as 220 degrees wide

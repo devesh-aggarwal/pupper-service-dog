@@ -68,7 +68,7 @@ see, and it says them out loud."*
 *"Finally, the scariest one: falling. Pupper watches for falls on its own."*
 
 Lie down flat on your back about 2 m in front of Pupper, and stay still.
-→ Within about 5 s Pupper notices, walks up in short careful steps, stops about 1 m away and asks **"Are you okay?"** The screen flashes red and the alarm sounds.
+→ Within about 5 s Pupper notices, walks up in short careful steps, stops about 1 m away and asks **"Fall detected! Is everything alright? Do you want me to call your emergency contact?"** The screen flashes FALL DETECTED, and it waits for your answer.
 
 "Pupper, go get help!"
 → It turns its back on you, looks for someone **standing**, walks to **B**, sounds its siren, flashes **SOMEONE NEEDS HELP** and says "Someone has fallen and needs help, please come with me."
@@ -89,8 +89,8 @@ help. That's Pupper."*
 ---
 
 **Plan B for 1:55** (if go get help acts up, or hasn't had a clean dry run): stay standing and say
-"Pupper, help, I fell and I can't get up!" → **HELP NEEDED** alarm, then **CALLING 911** (it only says
-this; it never really calls) → "I'm okay, false alarm." → it clears.
+"Pupper, help, I fell and I can't get up!" → **HELP NEEDED** alarm, then **CALLING CONTACT** (it only says
+it is calling your emergency contact; it never really calls) → "I'm okay, false alarm." → it clears.
 
 **If anything goes wrong:** say "Pupper, stop!" (or the spotter presses the right stick). If it
 doesn't react, keep the transmitter near your mouth, repeat the command short, and let Pupper finish

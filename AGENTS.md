@@ -52,7 +52,7 @@ team's own Lab 6 policy.
 | `hearing/` | the sound detector deaf mode uses: the meter, the detector and YAMNet |
 | `lab/blind_mode.py`, `lab/vision.py`, `lab/fisheye_geom.py`, `lab/debug_view.py` | blind mode: the `find` and `beacon` tools, the senses and the obstacle rule `find` walks by, Lab 5's lens model, and what the debug page (`GET /debug`) shows |
 | `vision/eyes.py` | blind mode's eyes service: the object detector, depth and Gemma, posting to the robot server |
-| `lab/collapse_watch.py`, `vision/` | collapse watch (on by default): someone collapsed in view -> walk up, "Are you okay?", siren and flashing screen, then "calling 911" (only said: nothing is ever called) |
+| `lab/collapse_watch.py`, `vision/` | collapse watch (on by default): someone collapsed in view -> walk up, "Fall detected! Is everything alright? Do you want me to call your emergency contact?", then wait for the answer; "yes, call" -> siren, then "calling your emergency contact" (only said: nothing is ever called) |
 | `lab/nav_agent.py`, `lab/navigation.py` | navigation: `navigate` and `navigation`. A navigator agent (Gemini function calling, or `RuleBrain`) plans on Google's walking route; a local planner steers around obstacles; a safety supervisor (limits, obstacle stop, geofence, stairs, the road gate) sits below. `navigation.py` is GPS (NMEA or `POST /gps`), the IMU's compass and the routes; tests `python3 lab/test.py nav` |
 | `robot/` | the Robot API, the tool registry, the robot server, the tests, the launch files and scripts |
 | `web/` | the web app (TypeScript): the face, the debug view and the Gemini Live client |
