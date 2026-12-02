@@ -646,13 +646,23 @@ async def narration_tests() -> None:
     # Slower takes effect mid-walk; faster stops at 0.5 m/s.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)
     await tools.call(rig.ts, "navigate", {"destination": "the bookstore"})
-    for _ in range(600):
-        await _real_sleep(0)
+
+    def walking(after: int = 0) -> list:
+        return [m.linear.x for _, m in rig.robot.twists()[after:] if m.linear.x]
+
+    async def until_walking(after: int = 0, n: int = 5) -> None:
+        """Wait (real time, bounded) until n forward commands came: a fixed count of loop turns was too few on
+        the Pi, where the walk starts later (the battery read and Gemini-free brain run in threads)."""
+        for _ in range(200_000):
+            if len(walking(after)) >= n:
+                return
+            await _real_sleep(0)
+
+    await until_walking()
     res = await tools.call(rig.ts, "navigation", {"action": "slower"})
     mark = len(rig.robot.twists())
-    for _ in range(600):
-        await _real_sleep(0)
-    later = [m.linear.x for _, m in rig.robot.twists()[mark:] if m.linear.x]
+    await until_walking(mark, 20)
+    later = walking(mark)
     check("'slower' works while walking, at once", res.ok and "0.32" in res.message and later and max(later) <= 0.32 + 1e-6,
           f"{res.message} / {later[:3]}")
     for _ in range(4):
