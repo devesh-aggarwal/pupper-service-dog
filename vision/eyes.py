@@ -41,11 +41,13 @@ Install:  python3 -m pip install -r vision/requirements.txt
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import io
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
@@ -427,6 +429,119 @@ class Detector:
         return label == wanted_label or label in COCO_LOOKALIKES.get(wanted_label, set())
 
 
+# ---- the same 80 classes on the Hailo-8 accelerator (PCIe, on this Pupper): YOLOv8s, ~12 ms a frame
+# against ~210 ms for EfficientDet on the Pi's CPU. The HEF comes with the Raspberry Pi's hailo-all package.
+DEFAULT_HAILO_HEF = Path("/usr/share/hailo-models/yolov8s_h8.hef")
+# YOLOv8's COCO class order (as the robot stack's hailo/config/coco.txt), in the names EfficientDet uses.
+YOLO_COCO = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant",
+    "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
+    "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat",
+    "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl",
+    "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone", "microwave",
+    "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
+]
+
+
+def hailo_nms_to_detections(per_class, score: float = 0.3, max_results: int = 12) -> list[dict]:
+    """The Hailo's NMS-by-class output -> the CPU detector's form. per_class: for each of the 80 classes,
+    an array of [y_min, x_min, y_max, x_max, score] rows, as fractions of the model's input."""
+    out = []
+    for c, dets in enumerate(per_class):
+        for d in dets:
+            y0, x0, y1, x1, sc = (float(v) for v in d[:5])
+            if sc < score or c >= len(YOLO_COCO):
+                continue
+            x0, y0 = max(0.0, min(1.0, x0)), max(0.0, min(1.0, y0))
+            x1, y1 = max(x0, min(1.0, x1)), max(y0, min(1.0, y1))
+            if x1 - x0 <= 0 or y1 - y0 <= 0:
+                continue
+            out.append({"label": YOLO_COCO[c], "score": round(sc, 2), "box": [x0, y0, x1 - x0, y1 - y0]})
+    return sorted(out, key=lambda d: -d["score"])[:max_results]
+
+
+class HailoDetector(Detector):
+    """YOLOv8s on the Hailo-8, through HailoRT's multi-process service (hailort.service), so it can share
+    the chip with the robot stack's own person detector. It never opens the chip directly: that would
+    lock the robot stack's hailo_detection out of it. Same answers as Detector."""
+
+    input_px = 640  # the whole disc crop goes in; the model scales it to its 640 x 640 input
+
+    def __init__(self, hef: Path = DEFAULT_HAILO_HEF, score: float = 0.3):
+        from hailo_platform import HailoSchedulingAlgorithm, VDevice  # here: the rest of the file works without it
+
+        if not Path(hef).exists():
+            raise FileNotFoundError(f"no HEF at {hef}")
+        params = VDevice.create_params()
+        params.scheduling_algorithm = HailoSchedulingAlgorithm.ROUND_ROBIN
+        params.multi_process_service = True
+        params.group_id = "SHARED"
+        self.device = VDevice(params)
+        self.model = self.device.create_infer_model(str(hef))
+        self.side = self.model.input().shape[0]
+        self._ctx = self.model.configure()
+        self.configured = self._ctx.__enter__()
+        self.out_name = self.model.output().name
+        self.out = np.empty(self.model.output().shape, dtype=np.float32)
+        self.score = score
+        self.names = set(YOLO_COCO)
+        self.lock = threading.Lock()
+        self.closed = False
+        # Leaving without letting go of the chip crashed hailort.service (SEGV, seen on the Pupper): close
+        # it on every way out. stop.sh ends the eyes with SIGTERM, which main() turns into a normal exit.
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        """Let go of the chip (the configured model, then the device), once."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            try:
+                self._ctx.__exit__(None, None, None)
+                self.device.release()
+            except Exception as e:
+                log.warning("closing the Hailo detector: %s", e)
+
+    def detect(self, image) -> list[dict]:
+        """[{label, score, box: [x, y, w, h] as fractions of the image}] for one PIL image."""
+        from PIL import Image
+
+        x = np.array(image.convert("RGB").resize((self.side, self.side), Image.BILINEAR), dtype=np.uint8)
+        with self.lock:
+            if self.closed:
+                return []
+            b = self.configured.create_bindings(output_buffers={self.out_name: self.out})
+            b.input().set_buffer(x)
+            self.configured.run([b], 5000)
+            return hailo_nms_to_detections(b.output().get_buffer(), self.score)
+
+
+def make_detector(choice: str, model: Path, hef: Path):
+    """The object detector: the Hailo's when there is one (choice 'auto' or 'hailo'), else MediaPipe on
+    the CPU ('auto' or 'cpu'). None when neither works, with the reason in the log."""
+    if choice in ("auto", "hailo"):
+        try:
+            d = HailoDetector(hef)
+            log.info("COCO detector: YOLOv8s on the Hailo-8 (%s)", Path(hef).name)
+            return d
+        except Exception as e:
+            log.warning("Hailo detector unavailable (%s)%s", e, "; trying the CPU one" if choice == "auto" else "")
+            if choice == "hailo":
+                return None
+    if not model.exists():
+        log.warning("no detector model at %s: run with --fetch-detector-model (about 4 MB); go_to relies on Gemma", model)
+        return None
+    try:
+        d = Detector(model)
+        log.info("COCO detector: %s on the CPU", model.name)
+        return d
+    except Exception as e:
+        log.warning("COCO detector unavailable (%s: pip install mediapipe); go_to relies on Gemma for everything", e)
+        return None
+
+
 COCO_LOOKALIKES = {
     "backpack": {"suitcase", "handbag"}, "handbag": {"backpack", "suitcase"}, "suitcase": {"backpack", "handbag"},
     "chair": {"couch", "bench"}, "couch": {"chair", "bed"}, "cup": {"bowl", "wine glass", "bottle"},
@@ -748,7 +863,8 @@ class Eyes:
                 if self.detector:
                     try:
                         crop, geom, size = self.crop(jpeg)
-                        dets = self.detector.detect(crop.resize((DETECT_PX, DETECT_PX)) if crop.size[0] > DETECT_PX else crop)
+                        px = getattr(self.detector, "input_px", DETECT_PX)  # the Hailo takes the whole crop
+                        dets = self.detector.detect(crop.resize((px, px)) if crop.size[0] > px else crop)
                         for d in dets:
                             d["box"] = box_to_frame(d["box"], geom, size)
                         self.detections = dets
@@ -997,6 +1113,9 @@ def main() -> None:
     ap.add_argument("--detector-model", type=Path, default=DEFAULT_DETECTOR_MODEL)
     ap.add_argument("--fetch-detector-model", action="store_true", help="download the COCO detector model if it is missing (about 4 MB)")
     ap.add_argument("--no-detector", action="store_true")
+    ap.add_argument("--detector", choices=["auto", "hailo", "cpu"], default="auto",
+                    help="auto: the Hailo-8 if it can be shared (hailort.service), else MediaPipe on the CPU")
+    ap.add_argument("--hailo-hef", type=Path, default=DEFAULT_HAILO_HEF, help="the Hailo detector's compiled model")
     ap.add_argument("--no-gemma", action="store_true", help="detector and depth only: nothing is sent to Google's API")
     ap.add_argument("--gemma-api-model", default="gemini-3.5-flash-lite",
                     help="any vision model the API serves: gemini-3.5-flash-lite (1 s), gemini-3.6-flash (2-3 s), gemma-4-26b-a4b-it (15-20 s: it thinks)")
@@ -1011,6 +1130,7 @@ def main() -> None:
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # stop.sh's pkill: exit normally, so the Hailo is let go
 
     depth = None
     if not a.no_depth:
@@ -1039,16 +1159,9 @@ def main() -> None:
         surface = None
     detector = None
     if not a.no_detector:
-        if a.fetch_detector_model:
+        if a.fetch_detector_model and a.detector != "hailo":
             fetch_detector_model(a.detector_model)
-        if a.detector_model.exists():
-            try:
-                detector = Detector(a.detector_model)
-                log.info("COCO detector %s", a.detector_model.name)
-            except Exception as e:
-                log.warning("COCO detector unavailable (%s: pip install mediapipe); go_to relies on Gemma for everything", e)
-        else:
-            log.warning("no detector model at %s: run with --fetch-detector-model (about 4 MB); go_to relies on Gemma", a.detector_model)
+        detector = make_detector(a.detector, a.detector_model, a.hailo_hef)
     gemma = None
     if not a.no_gemma:
         key = os.environ.get("GEMINI_API_KEY", "") or (a.gemma_api_key_file.read_text().strip() if a.gemma_api_key_file.exists() else "")
@@ -1076,7 +1189,8 @@ def main() -> None:
         jpeg = buf.getvalue()
         if detector:
             t0 = time.time()
-            dets = detector.detect(crop.resize((DETECT_PX, DETECT_PX)) if crop.size[0] > DETECT_PX else crop)
+            px = getattr(detector, "input_px", DETECT_PX)
+            dets = detector.detect(crop.resize((px, px)) if crop.size[0] > px else crop)
             print(f"  detector ({(time.time() - t0) * 1000:.0f} ms): " + ("; ".join(
                 f"{d['label']} {d['score']:.2f} at {fisheye_geom.box_bearing_deg(box_to_frame(d['box'], geom, im.size)):+.0f} deg,"
                 f" row {fisheye_geom.box_nearness(box_to_frame(d['box'], geom, im.size)) or 0:.2f}" for d in dets) or "nothing"))

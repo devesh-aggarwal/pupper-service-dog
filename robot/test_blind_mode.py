@@ -305,6 +305,22 @@ class Room:
 # ----------------------------------------------------------------------------- the senses
 async def vision_tests() -> None:
     print("Blind mode A: the senses and the obstacle rule (lab/vision.py)")
+    try:  # the eyes service's Hailo detector: its output read the way the CPU detector's is (no Hailo needed)
+        import numpy as np
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vision"))
+        import eyes
+    except ImportError:
+        print("  (numpy missing: the Hailo detector's output is not checked)")
+    else:
+        per_class = [np.zeros((0, 5), np.float32) for _ in range(80)]
+        per_class[0] = np.array([[0.42, 0.21, 0.56, 0.34, 0.88], [0.1, 0.1, 0.2, 0.2, 0.1]], np.float32)  # a person; a weak one
+        per_class[56] = np.array([[0.5, 0.6, 1.2, 0.9, 0.7]], np.float32)  # a chair running off the bottom
+        dets = eyes.hailo_nms_to_detections(per_class)
+        check("Hailo detector: classes by YOLO's COCO order, boxes as [x, y, w, h], weak ones dropped",
+              [d["label"] for d in dets] == ["person", "chair"] and np.allclose(dets[0]["box"], [0.21, 0.42, 0.13, 0.14], atol=1e-3)
+              and np.allclose(dets[1]["box"], [0.6, 0.5, 0.3, 0.5], atol=1e-3), str(dets))
+        check("... with every YOLO class name one the detector rules know", set(eyes.YOLO_COCO) == eyes.COCO_CLASSES
+              and len(eyes.YOLO_COCO) == 80)
     reset()
     rig = make_rig()
     n = vision.update_detections([{"label": "chair", "score": 0.8, "box": [0.3, 0.4, 0.4, 0.6]}, {"bad": 1}, {"label": "x", "box": [0, 0, 0, 0]}])

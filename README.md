@@ -419,15 +419,24 @@ read its instructions as "stop it now", and the beep ended before anyone heard i
 "Beep so I can find you" starts it by hand (5-120 s). While it beeps, deaf mode ignores what it hears.
 
 **The eyes service** (`vision/eyes.py`). It fetches the raw camera frame the robot server serves
-(`GET /camera/raw`) and posts to it: the COCO object detector's boxes (EfficientDet-Lite0 through
-MediaPipe, 80 everyday classes: cup, bottle, cell phone, chair, backpack ...) to
-`POST /vision/detections`, and a depth summary (Depth Anything V2 Small, ONNX) to
+(`GET /camera/raw`) and posts to it: the COCO object detector's boxes (80 everyday classes: cup,
+bottle, cell phone, chair, backpack ...) to `POST /vision/detections`, and a depth summary (Depth Anything V2 Small, ONNX) to
 `POST /vision/freespace`: for five strips of the view cut by bearing, where the nearest thing
 standing on the floor meets the floor, and the fisheye's image disc. For a thing the detector has
 no class for (keys, a wallet, glasses) it asks Gemma. `robot/start.sh` starts it on the Pi (about
 1 Hz; Gemma through Google's API with the Gemini key; `PUPPER_EYES_GEMMA=off` for detector and
 depth only, `PUPPER_EYES=off` to skip it; log `/tmp/gemini-pupper/eyes.log`). `run_pupper.sh`
 installs its packages the first time.
+
+**The detector runs on the Hailo-8** (the AI accelerator on the Pi's PCIe slot) when it can:
+YOLOv8s (`/usr/share/hailo-models/yolov8s_h8.hef`, from the Pi's `hailo-all` package) takes about
+12 ms a frame there, against about 210 ms for EfficientDet-Lite0 through MediaPipe on the CPU, which
+is the fallback (`--detector auto`, the default; `hailo` or `cpu` to choose). It shares the chip
+through HailoRT's multi-process service (`hailort.service`) and never opens it directly. A program
+that holds the chip directly locks out everyone else, and the robot stack's own person detector
+(`hailo_detection`, for the face's eyes) does that. While it runs, the eyes service falls back to
+the CPU detector (and to none if `mediapipe` is missing). The eyes service closes the chip on every
+way out, SIGTERM included: leaving without that crashed `hailort.service` on the Pupper.
 
 **The camera.** The robot server serves two views of the same frame. `GET /camera/image` is the
 fisheye undistorted to a normal-looking 700-pixel, 220-degree view (`robot/fisheye_converter.py`,
