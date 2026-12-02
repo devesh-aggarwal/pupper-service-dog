@@ -77,7 +77,7 @@ STEER_GAIN = 1.5  # deg/s of turn per degree off, while walking
 MAX_STEER_DEG_S = 30.0  # the sharpest curve while walking
 STUCK_S = 8.0  # nothing open (or the supervisor's stop) this long: report stuck
 PROGRESS_M, PROGRESS_S = 0.5, 15.0  # not this much closer to the subgoal in this long: report stuck
-SEGMENT_S = 60.0  # one follow_route call drives at most this long, then the agent looks again
+SEGMENT_S = 120.0  # one follow_path / follow_route call walks at most this long, then the agent looks again
 GPS_BLEND = 0.35  # how far a new fix pulls the dead-reckoned position toward itself
 
 # ---- the supervisor
@@ -241,6 +241,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     vx = 0.0
     side = 0.0  # going around something: +1 on the right, -1 on the left
     battery_at = -1e9  # when the battery was last read
+    battery_read = None  # the read in progress (a background thread), or None
     best_dist, progress_at = float("inf"), robot.now()  # the watchdog: closer by PROGRESS_M every PROGRESS_S
     no_sidewalk_since = None
     held_at = -1e9  # when the sidewalk rule last changed what the planner or the supervisor did
@@ -254,9 +255,18 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         pose.update(vx, head)
         if head is None:
             return {"outcome": "no_compass", "detail": "the compass (IMU) stopped reporting"}
-        if robot.now() - battery_at >= BATTERY_EVERY_S:  # the supervisor: never walk on a nearly flat battery
+        # The supervisor: never walk on a nearly flat battery. The read (a script, 0.5-2 s on the Pi) runs in
+        # the background: waiting for it here sent no speed for that long, and cmd_vel_mux stops the legs after
+        # 0.5 s without one, so Pupper halted every BATTERY_EVERY_S (walk, stop, walk).
+        if battery_read is None and robot.now() - battery_at >= BATTERY_EVERY_S:
             battery_at = robot.now()
-            pct = await asyncio.to_thread(BATTERY)
+            battery_read = asyncio.ensure_future(asyncio.to_thread(BATTERY))
+        if battery_read is not None and battery_read.done():
+            try:
+                pct = battery_read.result()
+            except Exception:
+                pct = None
+            battery_read = None
             if pct is not None and pct < STOP_PCT:
                 robot.send_speed(0, 0, 0)
                 return {"outcome": "battery_low", "detail": f"my battery is at {pct:.0f}% (I stop below"
@@ -420,6 +430,8 @@ AGENT_TOOLS = [
 AGENT_PROMPT = """You are the navigator inside Pupper, a small robot dog guiding a person (often blind or low vision)
 to a place outdoors. You decide; a local planner walks; a safety layer can refuse.
 
+- Keep Pupper walking: don't spend calls on say or get_status before walking (your body says the route and the
+  turns itself); call them only when something needs it.
 - Google's route is your plan, not a line to trace. Call follow_path to walk the current step: it follows the
   sidewalk you see in the step's direction. When it says approaching_turn, call follow_route to walk the last
   metres to the corner (it ends the step there). path_diverges or off_course: look, then reroute or ask_person.
@@ -884,6 +896,19 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
     for turn in range(TURNS_MAX):
         if not still_ours():
             return Result(False, "the navigation was ended")
+        # No decision needed (it would stand still for a Gemini call, 1-3 s or more): walk the step at the start
+        # of a run (the route's first cue is already said), and keep walking after a segment that just ran out of
+        # time with nothing new. The brain hears the result with its next decision.
+        # (Not after the person said something: their words go to the brain first.)
+        auto = (last is None and R.pop("auto_start", False) and R["waypoint"] < len(R["steps"])) or \
+               (last is not None and last.get("outcome") == "segment_done" and last.get("tool") == "follow_path")
+        if auto and robot.now() - start <= JOB_MAX_S:
+            log.info("navigator: follow_path {} (no decision needed)")
+            last, end = await tool_call("follow_path", {})
+            last["tool"] = "follow_path"
+            if end == "ended":
+                return Result(False, last.get("detail", "ended"))
+            continue
         if robot.now() - start > JOB_MAX_S:
             last = {"outcome": "time", "detail": f"this run took over {JOB_MAX_S:.0f} s"}
             name, args = "ask_person", {"question": "We've been going a long time. Should I keep going?"}
@@ -903,6 +928,7 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
         log.info("navigator: %s %s", name, json.dumps(args)[:160])
         robot.send_speed(0, 0, 0)
         last, end = await tool_call(name, args)
+        last["tool"] = name
         if end == "asked":
             if isinstance(brain, GeminiBrain):
                 brain.contents.append({"role": "user", "parts": [{"functionResponse": {"name": name, "response": last}}]})
@@ -1002,7 +1028,7 @@ async def navigate(robot: Robot, destination: str) -> Result:
     _route_ids += 1
     nav.ROUTE.update(destination=dest, steps=route["steps"], waypoint=0, id=_route_ids, running=False, question="",
                      origin=(fix["lat"], fix["lon"]), distance_m=route["distance_m"], approved=[], reroutes=0,
-                     pending_ok=None, speed=AGENT.get("speed", NAV_SPEED))
+                     pending_ok=None, speed=AGENT.get("speed", NAV_SPEED), auto_start=True)
     AGENT.update(brain=make_brain(), history=[],
                  narrator=nav_narration.Narrator(robot, needs_ok, AGENT.get("level", nav_narration.DEFAULT_LEVEL)))
     AGENT.pop("fallback", None)
@@ -1125,6 +1151,9 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
             opening = lambda n: n.on_waypoint(nav.ROUTE["steps"][k])  # noqa: E731  "turn left now onto Serra Street"
         if isinstance(brain, GeminiBrain):
             brain.tell(f"The person answered: {words or 'continue'}")
+        plain = not words or re.fullmatch(r"(?i)\W*(yes|yeah|ok(ay)?|go( on| ahead)?|continue|it'?s (safe|clear)( to cross)?|"
+                                          r"safe|clear|all clear|you can go|let'?s go)\W*(,?\s*(go|now|please))?\W*", words)
+        R["auto_start"] = bool(plain)  # a plain go-ahead: walk at once; anything else: the brain reads it first
         return await start_run(robot, "Going on" + (f" (the person said: {words})" if words else "") + ".", opening)
     return Result(False, f"unknown action '{action}'; it is one of continue, skip, status, slower, faster, quieter,"
                          " more_detail, stop")

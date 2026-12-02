@@ -495,7 +495,10 @@ async def agent_tests() -> None:
         agent.SIDEWALK_ONLY = True
 
     # 9b. The route is stopped while Gemini is still deciding: the run ends quietly, nothing runs on a cleared route.
+    cleared_at = {}
+
     def slow_then_walk(body):
+        cleared_at["n"] = len(rig.robot.twists())
         nav.ROUTE.clear()  # "cancel that navigation" arrives during the call
         return {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "get_status", "args": {}}}]}}]}
 
@@ -505,8 +508,9 @@ async def agent_tests() -> None:
     await rig.call("navigate", destination="the bookstore")
     w.advance()
     crashed = [r for r in rig.outcomes(start) if "raised" in r or "failed" in r.lower()]
-    check("stopped while the navigator was still deciding: it ends quietly, no crash, no walking",
-          not crashed and all(m.linear.x == 0 for _, m in rig.robot.twists()) and not nav.ROUTE,
+    after = rig.robot.twists()[cleared_at.get("n", 0):]
+    check("stopped while the navigator was still deciding: it ends quietly, no crash, no walking after the stop",
+          not crashed and "n" in cleared_at and all(m.linear.x == 0 for _, m in after) and not nav.ROUTE,
           str(rig.outcomes(start)[-3:]))
     rig.close()
 
@@ -856,6 +860,80 @@ async def compass_tests() -> None:
     rig.close()
 
 
+async def no_pause_tests() -> None:
+    print("Navigation: no stop-and-go (the battery read, waiting on the navigator)")
+    import threading
+    import time as _time
+
+    # 1. The battery read takes a while (a script on the Pi): the walk keeps going meanwhile.
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+    reading = threading.Event()
+    sent_while = []
+    send = rig.ts.send_speed
+
+    def spy(vx, vy, wz):
+        send(vx, vy, wz)
+        if reading.is_set() and vx > 0:
+            sent_while.append(vx)
+
+    rig.ts.send_speed = spy
+
+    def slow_battery():
+        reading.set()
+        _time.sleep(0.3)
+        reading.clear()
+        return 80.0
+
+    agent.BATTERY = slow_battery
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    agent.BATTERY = lambda: 80.0
+    check("a slow battery read (0.3 s): walking commands keep coming while it is read (no halt every 10 s)",
+          len(sent_while) > 3 and w.y > 30 - agent.ARRIVE_M - 1.0, f"{len(sent_while)} commands during reads, at {w.y:.1f}")
+    rig.close()
+
+    # 2. No standing still for a decision when none is needed: at the start, and after a segment that just timed out.
+    posts = []
+    twists_at_first_post = {}
+
+    def post(body):
+        posts.append(1)
+        twists_at_first_post.setdefault("n", len([m for _, m in rig.robot.twists() if m.linear.x > 0]))
+        return {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "finish", "args": {"arrived": True, "summary": "here"}}}]}}]}
+
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+    agent.make_brain = lambda: agent.GeminiBrain("test-key", post=post)
+    old_segment = agent.SEGMENT_S
+    agent.SEGMENT_S = 20.0  # shorter than the walk: one segment times out on the way
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    agent.SEGMENT_S = old_segment
+    check("it walks straight away (no Gemini call first), through a segment timeout (no call), and asks Gemini only"
+          " at the end", len(posts) == 1 and twists_at_first_post.get("n", 0) > 100 and w.y > 30 - agent.ARRIVE_M - 1.0,
+          f"{len(posts)} Gemini calls, {twists_at_first_post.get('n')} steps walked before the first, at {w.y:.1f}")
+    rig.close()
+
+    # 3. After the person says more than a plain go-ahead, the navigator reads it before walking.
+    rig, w = fresh(route(("north", 20, "Head north"), ("west", 20, "Turn left onto Serra St")), heading=0.0)
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    decided = []
+    orig = agent.RuleBrain.decide
+
+    async def spying(self, last):
+        decided.append(len([m for _, m in rig.robot.twists() if m.linear.x > 0]))
+        return await orig(self, last)
+
+    agent.RuleBrain.decide = spying
+    before = len([m for _, m in rig.robot.twists() if m.linear.x > 0])
+    await rig.call("navigation", action="continue", reply="the crossing is closed, find another way")
+    agent.RuleBrain.decide = orig
+    check("a reply with more in it than 'go': the navigator decides before any step", decided and decided[0] == before,
+          f"steps before the first decision: {decided[:1]} (had {before})")
+    rig.close()
+
+
 async def main() -> int:
     await unit_tests()
     await tool_tests()
@@ -863,6 +941,7 @@ async def main() -> int:
     await narration_tests()
     await human_nav_tests()
     await compass_tests()
+    await no_pause_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 
