@@ -33,6 +33,8 @@ if args == ["collapse"]:
     sys.exit(run("test_collapse.py"))
 if args == ["nav"]:
     sys.exit(run("test_navigation.py"))
+if args == ["attention"]:
+    sys.exit(run("test_attention.py"))
 if args:
     sys.exit(run("test_tools.py", *args))
 lab = run("test_tools.py")
@@ -44,4 +46,6 @@ print("=" * 60)
 collapse = run("test_collapse.py")
 print("=" * 60)
 navigation = run("test_navigation.py")
-sys.exit(lab or deaf or blind or collapse or navigation)
+print("=" * 60)
+attention = run("test_attention.py")
+sys.exit(lab or deaf or blind or collapse or navigation or attention)

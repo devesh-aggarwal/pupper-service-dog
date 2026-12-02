@@ -70,6 +70,16 @@ By voice (or text, with `lab/chat.py`):
   it is stuck the agent looks, detours, reroutes or asks. It walks only on sidewalk it can see, and asks
   the person before any road (they see traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
 
+**Only when called "Pupper"** (`lab/attention.py`). Gemini Live hears everyone near Pupper, and acted on
+bystanders' talk (an overheard "take two steps forward" walked it; "why is it dead?" stopped a route). Now a
+tool call runs only if someone said "Pupper" in the last 30 s (follow-ups like "yes, go" count), as the
+transcript writes it too: Popper, Puffer, Bopper, Copper, Papa, Pup. The robot server enforces it on every
+tool call (`POST /tools/<name>`, from the transcripts at `POST /heard`; the log says "IGNORED: not addressed
+as Pupper"), and the web app doesn't play Gemini's voice or captions for a turn nobody addressed to Pupper.
+Always allowed, whoever speaks: `stop`, `call_for_help`, `emergency_response`, `robot_status`, and answering a
+question Pupper itself asked (a road on a route). Messages from Pupper's own body are always spoken.
+`PUPPER_WAKE_WORD=off` turns the server's rule off. Tests: `python3 lab/test.py attention`.
+
 ## What's where
 
 ```

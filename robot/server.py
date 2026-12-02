@@ -36,6 +36,7 @@ from fisheye_converter import equirect_height, fisheye_to_equirectangular, load_
 from robot_api import LIMITS, Robot
 
 behaviors = gemini_tools.load_lab()  # lab/: every tool, and the behaviors they call
+import attention  # noqa: E402  lab/attention.py: act only when addressed as "Pupper" (lab/ is on the path now)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("server")
@@ -203,6 +204,16 @@ def tool_list():
 
 @app.post("/tools/{name}")
 async def tool_call(name: str, args: dict = Body(default={})):
+    waiting = bool(behaviors.nav.ROUTE.get("question")) and not behaviors.nav.ROUTE.get("running")
+    if not attention.allowed(name, args, waiting_on_person=waiting):
+        # The transcript can arrive just after the call it led to: give it a moment.
+        end = asyncio.get_event_loop().time() + attention.WAIT_FOR_WORDS_S
+        while asyncio.get_event_loop().time() < end and not attention.allowed(name, args, waiting_on_person=waiting):
+            await asyncio.sleep(0.1)
+    if not attention.allowed(name, args, waiting_on_person=waiting):
+        log.info("tool %s(%s) -> IGNORED: not addressed as Pupper (last heard: %r)", name, args,
+                 attention.STATE["last_words"][:80])
+        return {"success": False, "message": attention.REFUSED}
     res = await gemini_tools.call(T(), name, args)
     log.info("tool %s(%s) -> %s: %s", name, args, "ok" if res.ok else "FAILED", res.message)
     return res.as_dict()
@@ -556,7 +567,8 @@ def gps_post(req: GpsIn):
 @app.post("/heard")
 def heard(text: str = Body(..., embed=True)):
     """What Gemini heard the person say (the app's input transcript), for the live log. Moves nothing."""
-    log.info("heard %r", text[:300])
+    named = attention.heard(text)
+    log.info("heard %r%s", text[:300], " (addressed)" if named else "")
     return {"success": True}
 
 
