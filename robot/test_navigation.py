@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
 import os
 import sys
 from pathlib import Path
@@ -59,7 +60,8 @@ class World:
     """Where the fake robot is and which way it faces, moved by every speed it sends."""
 
     def __init__(self, rig: Rig, x=0.0, y=0.0, heading=90.0, gps_offset=(0.0, 0.0), acc=4.0, obstacles=(),
-                 strips=True, sidewalk=None, compass_bias=0.0, imu_north=None, grass=None, depth_age=0.0) -> None:
+                 strips=True, sidewalk=None, compass_bias=0.0, imu_north=None, grass=None, depth_age=0.0,
+                 depth_every=0.0) -> None:
         self.rig, self.x, self.y, self.heading = rig, x, y, heading
         self.compass_bias = compass_bias  # degrees the IMU's compass reads off (+: it reads clockwise of the truth)
         self.imu_north = nav.north_yaw() if imu_north is None else imu_north  # the IMU's yaw facing true north, this boot
@@ -68,6 +70,9 @@ class World:
         self.sidewalk = sidewalk  # (x, y) -> bool: where the segmenter sees sidewalk (None: no surface sense)
         self.grass = grass  # (x, y) -> bool: where it sees grass (None: no grass numbers)
         self.depth_age = depth_age  # how old each depth post's frame is, s (the Pi's CPU model: about 1-2 s)
+        self.depth_every = depth_every  # a depth post only this often (sim seconds; 0: every tick)
+        self.depth_at = -1e9  # (sim) when the last one was posted
+        self.sent: list[tuple[float, float]] = []  # (the depth summary's age when sent, vx) for every speed sent
         self.clearance = float("inf")  # the closest the robot's middle came to an obstacle's edge
         self.cmd = (0.0, 0.0)  # (vx m/s, wz deg/s) being walked
         self.last = rig.clock.now
@@ -78,6 +83,7 @@ class World:
 
         def send_speed(vx, vy, wz_deg):
             self.advance()
+            self.sent.append((vision.freespace_age(), float(vx)))
             self.cmd = (float(vx), float(wz_deg))
             send(vx, vy, wz_deg)
 
@@ -125,7 +131,12 @@ class World:
         """The IMU (every call), the depth strips (every call) and the GPS (once a second)."""
         for ox, oy, r in self.obstacles:
             self.clearance = min(self.clearance, math.hypot(self.x - ox, self.y - oy) - r)
-        if self.strips:
+        now = self.rig.clock.now
+        if self.strips and self.depth_every and now - self.depth_at < self.depth_every:
+            # No new depth post yet: the last one ages by the simulated time (vision ages it by the real clock)
+            vision.FREESPACE["time"] = time.time() - (now - self.depth_at) - self.depth_age
+        elif self.strips:
+            self.depth_at = now
             vision.update_freespace([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12)),
                                       **({"sidewalk_frac": self.ground(self.heading + b)} if self.sidewalk else {}),
                                       **({"grass_near_frac": self.grassy(self.heading + b, 0.3, 1.0),
@@ -721,8 +732,8 @@ async def narration_tests() -> None:
     mark = len(rig.robot.twists())
     await until_walking(mark, 20)
     later = walking(mark)
-    check("'slower' works while walking, at once (1.0 -> 0.9 m/s)", res.ok and "0.9 m/s" in res.message and later
-          and max(later) <= 0.9 + 1e-6, f"{res.message} / {later[:3]}")
+    check("'slower' works while walking, at once (0.5 -> 0.4 m/s)", res.ok and "0.4 m/s" in res.message and later
+          and max(later) <= 0.4 + 1e-6, f"{res.message} / {later[:3]}")
     for _ in range(4):
         res = await tools.call(rig.ts, "navigation", {"action": "faster"})
     check("'faster' tops out at 1 m/s (a little under a person's walking pace)", "1 m/s" in res.message
@@ -1180,7 +1191,10 @@ async def seamless_tests() -> None:
     def moving(rig) -> list:
         return [(m.linear.x, m.angular.z) for _, m in rig.robot.twists()]
 
-    # 1. An open, straight 60 m route: about walking pace, and it never stops on the way.
+    check("the default walking speed is 0.5 m/s (1.0 hit a wall with stale depth; 'faster' goes up to 1.0)",
+          agent.NAV_SPEED == 0.5 and agent.SPEED_LEVELS[-1] == 1.0)
+    # 1. An open, straight 60 m route at 'faster' x3 (1.0 m/s): about walking pace, and it never stops on the way.
+    agent.AGENT["speed"] = 1.0
     rig, w = fresh(route(("north", 60, "Head north on Lomita Mall")), heading=0.0)
     t0 = rig.clock.now
     await rig.call("navigate", destination="Green Library")
@@ -1198,43 +1212,60 @@ async def seamless_tests() -> None:
     rig.close()
 
     # 2. The Pi's CPU depth model: each depth frame 1.5 s old. It walks slower, as far as it could stop in.
+    agent.AGENT["speed"] = 1.0
     rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, depth_age=1.5)
     await rig.call("navigate", destination="Green Library")
     w.advance()
     top = max(vx for vx, _ in moving(rig))
     cap = (agent.OPEN_M - agent.STOP_MARGIN_M) / (1.5 + agent.REACT_S)
     check(f"depth frames 1.5 s old: it walks no faster than what it can see clear ({cap:.2f} m/s), and still walks",
-          0.6 <= top <= cap + 1e-6 and w.at(0, 30) <= agent.ARRIVE_END_M + 1.0, f"top {top:.2f} m/s")
+          0.5 <= top <= cap + 1e-6 and w.at(0, 30) <= agent.ARRIVE_END_M + 1.0, f"top {top:.2f} m/s")
     rig.close()
+    agent.AGENT["speed"] = agent.NAV_SPEED
 
-    # 3. One noisy depth frame saying "something low ahead" doesn't stop it; the same thing frame after frame does.
+    # 3. The depth sense sees something very close ahead: the step stops at once, with PUPPER_DEPTH_OBSTACLES off too
+    # (that is find's indoor setting; outdoors a wall isn't anything the detector can name).
     real_fb, real_use = vision.freespace_blocked, vision.USE_DEPTH
-    vision.USE_DEPTH = True
-    calls = {"n": 0}
-
-    def one_noisy_frame(vx, vy):
-        calls["n"] += 1
-        return "blocked: something low is right in front of me, very close; ..." if calls["n"] == 200 else None
-
+    vision.USE_DEPTH = False
     try:
-        vision.freespace_blocked = one_noisy_frame
-        rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
-        await rig.call("navigate", destination="Green Library")
-        w.advance()
-        tw = moving(rig)
-        first = next(k for k, (vx, _) in enumerate(tw) if vx > 0)
-        last = max(k for k, (vx, _) in enumerate(tw) if vx > 0)
-        check("one noisy depth frame ('something low ahead') doesn't stop the walk",
-              calls["n"] >= 200 and all(vx > 0 for vx, _ in tw[first:last]), f"{calls['n']} checks")
-        rig.close()
         vision.freespace_blocked = lambda vx, vy: "blocked: something low is right in front of me, very close; ..."
         rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
         await rig.call("navigate", destination="Green Library")
         w.advance()
-        check("... but the same thing on every frame does (it never walks into it)", w.y < 1.0, f"walked to y={w.y:.1f}")
+        check("depth sees something very close ahead: no step, even with PUPPER_DEPTH_OBSTACLES=off", w.y < 0.5,
+              f"walked to y={w.y:.1f}")
         rig.close()
     finally:
         vision.freespace_blocked, vision.USE_DEPTH = real_fb, real_use
+
+    # 3b. The crash of 2026-12-01: a wall ahead, and depth that arrives only every 3 s (each frame 1.2 s old, so the
+    # last look is up to 4.2 s old). It must never step on blind, nor touch the wall.
+    agent.AGENT["speed"] = 1.0  # even asked to walk at 1 m/s
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, obstacles=wall(6.0, -30.0, 30.0),
+                   depth_every=3.0, depth_age=1.2)
+    await rig.call("navigate", destination="Coupa Cafe")
+    w.advance()
+    tick = 1.0 / tt.robot_api.LLM_CMD_RATE + 1e-6  # (the sim records the age one control tick after it was read)
+    blind_steps = [vx for age, vx in w.sent if vx > 0 and age > agent.DEPTH_STALE_S + tick]
+    old_fast = [vx for age, vx in w.sent if vx > agent.CRAWL_SPEED + 1e-6 and age > agent.DEPTH_SLOW_AGE_S + tick]
+    check("depth every 3 s with a wall ahead: never a step forward on a depth summary too old to use",
+          not blind_steps and any(vx > 0 for _, vx in w.sent), f"{len(blind_steps)} blind steps")
+    check("... no faster than a crawl on a 2-2.5 s old one", not old_fast, f"{len(old_fast)} too fast")
+    check("... and it never touches the wall", w.clearance > 0.15, f"clearance {w.clearance:.2f} m")
+    rig.close()
+    agent.AGENT["speed"] = agent.NAV_SPEED
+
+    # 3c. The depth sense stops answering mid-walk: it stops stepping at once, then says it can't see and asks.
+    rig, w = fresh(route(("north", 40, "Head north")), heading=0.0, depth_every=1e9)  # one post, at the start
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="Coupa Cafe")
+    w.advance()
+    q = asked(before)
+    tick = 1.0 / tt.robot_api.LLM_CMD_RATE + 1e-6
+    blind_steps = [vx for age, vx in w.sent if vx > 0 and age > agent.DEPTH_STALE_S + tick]
+    check("no depth after the start: it never walks blind, and asks the person (it can't see)",
+          not blind_steps and w.y < 3.0 and q and "can't see" in q[-1], f"{q}; y={w.y:.1f}; {len(blind_steps)} blind steps")
+    rig.close()
 
     # 4. The grass rule: a 2 m path curving up to 3 m off Google's straight line, lawn on both sides. It keeps to
     # the path (it walked into a ditch beside one in the field), at walking pace.
@@ -1248,7 +1279,7 @@ async def seamless_tests() -> None:
     off = max(abs(x - center(y)) for x, y in w.path if y >= 1.0)
     check("grass both sides of a curving path: it keeps to the path all the way (never a foot on the lawn)",
           off <= 1.0 and w.y > 40 - agent.ARRIVE_END_M - 1.5, f"at most {off:.2f} m from the middle; y={w.y:.1f}")
-    check("... at about walking pace", max(vx for vx, _ in moving(rig)) >= 0.8)
+    check("... at its walking speed", max(vx for vx, _ in moving(rig)) >= agent.NAV_SPEED - 0.05)
     rig.close()
 
     # 5. The path ends at a lawn: it never steps onto it, and asks; "the grass is fine" lets it walk across.

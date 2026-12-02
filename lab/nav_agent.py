@@ -62,7 +62,8 @@ from tool_registry import Param, tool
 log = logging.getLogger("navigation")
 
 # ---- the local planner
-NAV_SPEED = 1.0  # m/s, the default walking speed: a little under a person's ~1.3 m/s
+NAV_SPEED = 0.5  # m/s, the default walking speed (1.0 m/s ran into a wall on 2026-12-01 with stale depth:
+#                   back to 0.5 until fresh depth is proven in the field; "faster" still goes up to 1.0)
 SLOW_SPEED = 0.5  # m/s, for detours, the walk up to a corner, and "walk slowly (crowded)"
 CRAWL_SPEED = 0.3  # m/s, the least it walks at while it walks at all (something close in the way it goes)
 FOLLOW_AHEAD_M = 20.0  # follow_path aims this far along the way it means to go (a direction, not a point)
@@ -97,7 +98,7 @@ VIEW_FRESH_S = 4.0
 GPS_CORNER_WALK_M = 2.0  # take_turn at a corner only GPS found (no gap, no camera): walk this much further first
 RELOCATE_WEIGHT = 0.7  # take_turn: how far a confirmed corner pulls the position (and the GPS-error estimate)
 PATH_KINDS = {"sidewalk", "path", "crosswalk"}  # what the vision model calls a way to walk (not road, driveway, stairs)
-SPEED_LEVELS = [0.5, 0.65, 0.8, 0.9, 1.0]  # "slower" / "faster" step through these (1.0: the fastest for guiding)
+SPEED_LEVELS = [0.3, 0.4, 0.5, 0.65, 0.8, 1.0]  # "slower" / "faster" step through these (1.0: the fastest for guiding)
 LOOKAHEAD_M = 6.0  # following the route: aim this far along its line (more than GPS's few metres of noise)
 ARRIVE_M = 5.0  # within this of a waypoint (about GPS's accuracy): reached
 ARRIVE_END_M = 3.0  # ... and of the destination itself (the walk's end: "we've arrived" 5 m short was too early)
@@ -110,12 +111,14 @@ TURN_IN_PLACE_DEG = 70.0  # facing farther off than this: turn in place first (l
 STEER_GAIN = 1.5  # deg/s of turn per degree off, while walking
 MAX_STEER_DEG_S = 45.0  # the sharpest curve while walking
 STEER_SMOOTH = 0.3  # the way it steers follows the planner's choice this much per tick (a noisy choice doesn't jerk it)
-STOP_MARGIN_M = 0.4  # the walking speed scales from 0 at this much clear space ahead to full at OPEN_M
+STOP_MARGIN_M = 0.6  # the walking speed scales from 0 at this much clear space ahead to full at OPEN_M
 REACT_S = 0.5  # ... and never faster than what is clear, less the margin, over (the depth frame's age + this)
-NO_DEPTH_SPEED = 0.6  # m/s at most with no depth sense at all (only the detector sees)
+# Seeing: the walk fails closed. On 2026-12-01 a depth summary too old to use counted as "every way 2 m open", and
+# Pupper walked into a wall at 0.6 m/s with no depth at all (34 of its 60 walking seconds were blind). Now:
+DEPTH_SLOW_AGE_S = 2.0  # a depth frame older than this: crawl at most (CRAWL_SPEED) ...
+DEPTH_STALE_S = 2.5  # ... older than this (vision.FREESPACE_FRESH_S), or none: no step forward, only turning in place
+BLIND_S = 5.0  # no usable depth this long: stop and report no_depth (the navigator waits, then asks the person)
 ACCEL = 1.0  # m/s per second, speeding up (slowing down is at once)
-DEPTH_BLOCK_FRAMES = 2  # a depth "something low is in the way" stops a step only on this many depth frames in a
-#                         row (one noisy frame stopped walks dead); "right at my feet" stops at once
 STUCK_S = 15.0  # nothing open (or the supervisor's stop) this long: report stuck
 PROGRESS_M, PROGRESS_S = 0.5, 15.0  # not this much closer to the subgoal in this long: report stuck
 SEGMENT_S = 120.0  # one follow_path / follow_route call walks at most this long, then the agent looks again
@@ -295,10 +298,11 @@ class Pose:
 # ============================================================ the local planner
 def local_ranges() -> dict[float, float]:
     """How far each direction is open, metres, by its bearing from straight ahead (+ right): the depth
-    strips, with any close named thing the detector sees closing its direction."""
+    strips, with any close named thing the detector sees closing its direction. With no fresh depth summary every
+    direction is 0: unknown is not open (it used to read 2 m open, and Pupper walked into a wall that way)."""
     strips = vision.fresh_freespace()
     named = sector_ranges(strips)
-    ranges = {b: (named[n] if strips is not None else 2.0) for n, b in SECTORS}
+    ranges = {b: (named[n] if strips is not None else 0.0) for n, b in SECTORS}  # no depth: nothing is known open
     for d in vision.fresh() or []:
         if not vision.is_close(d):
             continue
@@ -454,7 +458,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     held_at = -1e9  # when the sidewalk rule last changed what the planner or the supervisor did
     grass_since = None  # only grass ahead since then
     grass_held_at = -1e9  # when the grass rule last changed the way it walks, or stopped a step
-    block = {"stamp": None, "frames": 0}  # the depth sense's "in the way": on how many depth frames in a row
+    blind_since = None  # no usable depth since then
     logged_at = -1e9
     while robot.now() - start < max_s:
         if robot.fallen:
@@ -516,6 +520,24 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             return {"outcome": "stuck", "detail": f"not getting closer for {PROGRESS_S:.0f} s ({dist:.0f} m to go)",
                     "open_m": {f"{b:+.0f}deg": round(r, 1) for b, r in local_ranges().items()}, "walked_m": round(walked, 1)}
         rel = nav.wrap(nav.bearing_to(gx - pose.x, gy - pose.y) - head)
+        age = vision.freespace_age()
+        if age > DEPTH_STALE_S:  # blind: never a step forward; turning in place (toward the way on) is still safe
+            blind_since = robot.now() if blind_since is None else blind_since
+            if robot.now() - blind_since > BLIND_S:
+                robot.send_speed(0, 0, 0)
+                return {"outcome": "no_depth", "detail": f"my depth sense has given me nothing new for over"
+                        f" {DEPTH_STALE_S + BLIND_S:.0f} s, so I can't see what is ahead: I won't walk blind",
+                        "walked_m": round(walked, 1)}
+            vx = 0.0
+            wz = -math.copysign(speeds.turn / 2, rel) if abs(rel) > TURN_TOL_DEG else 0.0
+            robot.send_speed(0.0, 0.0, wz)
+            if NAV_LOG.on and robot.now() - logged_at >= 1.0:
+                logged_at = robot.now()
+                NAV_LOG.tick(robot, pose, vx=0.0, wz=wz, head=head, goal_rel=rel, choice=None, ranges={},
+                             grass=None, why=f"no depth sense (last frame {age:.1f} s old): not stepping")
+            await robot.sleep(dt)
+            continue
+        blind_since = None
         ranges = local_ranges()
         seen = vision.sidewalk_seen() if sidewalk_only else None
         if sidewalk_only and seen is None and not NO_SURFACE_WARNED["done"]:
@@ -572,21 +594,22 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             v = spd * max(0.0, min(1.0, (clear - STOP_MARGIN_M) / (OPEN_M - STOP_MARGIN_M)))
             if v < spd:
                 slowed = f"something {clear:.1f} m ahead"
-            if vision.fresh_freespace() is None:
-                if v > NO_DEPTH_SPEED:
-                    v, slowed = NO_DEPTH_SPEED, "no depth sense"
-            else:
-                age = vision.freespace_age()
-                cap = (clear - STOP_MARGIN_M) / (max(0.0, age) + REACT_S)
-                if cap < v:
-                    v, slowed = cap, f"depth {age:.1f} s old"
+            cap = (clear - STOP_MARGIN_M) / (max(0.0, age) + REACT_S)  # what it could stop in, given the look's age
+            if cap < v:
+                v, slowed = cap, f"depth {age:.1f} s old"
+            if age > DEPTH_SLOW_AGE_S and v > CRAWL_SPEED:
+                v, slowed = CRAWL_SPEED, f"depth {age:.1f} s old: crawling"
             if abs(steer) > 20.0:
                 c = max(0.5, math.cos(math.radians(steer)))
                 if v * c < v:
                     v, slowed = v * c, slowed or "curving"
-            want = max(min(CRAWL_SPEED, spd), min(v, spd))
-            want = max(limits.vx_min, min(want, max(vx, CRAWL_SPEED) + ACCEL * dt))  # speed up gently, slow at once
             wz = max(-MAX_STEER_DEG_S, min(MAX_STEER_DEG_S, -STEER_GAIN * steer))
+            if v <= 0.05:  # no room to step (it used to creep on at CRAWL_SPEED anyway): turn toward the way instead
+                want, slowed = 0.0, f"something {clear:.1f} m ahead: turning, not stepping"
+                wz = -math.copysign(speeds.turn / 2, steer) if abs(steer) > 5.0 else 0.0
+            else:
+                want = min(v, spd)
+                want = max(limits.vx_min, min(want, max(vx, CRAWL_SPEED) + ACCEL * dt))  # speed up gently, slow at once
         if want and sidewalk_only and sidewalk_toward(choice) is False:  # the old rule: never step off the sidewalk
             want, why, held_at = 0.0, "no sidewalk that way", robot.now()
         elif want and sidewalk_only and sidewalk_toward(0.0) is False:
@@ -606,18 +629,10 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             turn = choice if choice else (side or 1.0)
             wz = -math.copysign(speeds.turn, turn)
         if want:
-            blocked = vision.detection_blocked(want, 0.0)
-            if not blocked and vision.USE_DEPTH:
-                fb = vision.freespace_blocked(want, 0.0)
-                if fb and "right at my feet" not in fb:  # one noisy frame doesn't stop it: two in a row do
-                    stamp = vision.FREESPACE["time"]
-                    if stamp != block["stamp"]:
-                        block["stamp"], block["frames"] = stamp, block["frames"] + 1
-                    blocked = fb if block["frames"] >= DEPTH_BLOCK_FRAMES else None
-                else:
-                    blocked = fb
-                    if not fb:
-                        block["frames"] = 0
+            # The supervisor: a named thing close in the way (the detector), or anything the depth sense sees very
+            # close ahead, stops the step at once. Navigation checks depth whatever PUPPER_DEPTH_OBSTACLES says
+            # (that is find's indoor setting): outdoors a wall isn't anything the detector can name.
+            blocked = vision.detection_blocked(want, 0.0) or vision.freespace_blocked(want, 0.0)
             if blocked:  # no step forward; turning in place toward the open way is still allowed (it frees a wedge)
                 want, why = 0.0, blocked
                 wz = -math.copysign(speeds.turn / 2, choice) if choice else 0.0
@@ -744,6 +759,7 @@ to a place outdoors. You decide; a local planner walks; a safety layer can refus
   around small things and away from grass by itself, twice, without asking you. "grass_ahead" (only grass in
   front) or "stuck" after that: detour toward the side without it, reroute, or ask_person. If the person says the
   grass is fine, they will tell Gemini Live, which lifts the rule for this step.
+- "no_depth": you can't see what is ahead. Never try to walk on; wait a few seconds once, then ask_person.
 - Keep the person moving: every call you make, Pupper stands still while you decide. Don't call look or say
   before a detour; just detour.
 - If follow_route says battery_low, don't try to walk again: ask_person whether to stop here.
@@ -820,6 +836,12 @@ class RuleBrain:
                                               " me back onto it, then say continue?"}
         if out == "not_there_yet":
             return "follow_path", {}
+        if out == "no_depth":  # it can't see: wait once for the eyes to catch up, then ask (never walk blind)
+            self.blind = getattr(self, "blind", 0) + 1
+            if self.blind == 1:
+                return "wait", {"seconds": 5}
+            return "ask_person", {"question": "I can't see what's ahead of me right now (my depth sense isn't"
+                                              " answering), so I've stopped. Should I wait, or stop here?"}
         if out == "grass_ahead":  # the body already stepped aside twice: once more, then ask the person
             self.grass += 1
             if self.grass == 1:
@@ -1230,8 +1252,9 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 break
             head = nav.heading_deg(robot)
             pose.update(SLOW_SPEED if done else 0.0, head)
-            if vision.path_blocked(SLOW_SPEED, 0.0):
-                break
+            if (vision.freespace_age() > DEPTH_SLOW_AGE_S or vision.detection_blocked(SLOW_SPEED, 0.0)
+                    or vision.freespace_blocked(SLOW_SPEED, 0.0) or local_ranges().get(0.0, 0.0) < CLEAR_M):
+                break  # blind, or something in the way: never a blind step to the corner
             robot.send_speed(SLOW_SPEED, 0.0, 0.0)
             collapse_watch.hold_off(robot, 3.0)
             await robot.sleep(1.0 / LLM_CMD_RATE)

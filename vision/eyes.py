@@ -952,7 +952,8 @@ def next_period(status: dict, hz: float) -> float | None:
 
 DETECT_HZ = 5.0  # the camera loop (fetch, crop, detector) while the robot needs eyes: the Hailo takes ~12 ms a frame
 SURFACE_HZ = 2.0  # the segmenter's own loop runs at most this often ...
-SURFACE_REUSE_S = 1.5  # ... and a depth post carries its answer only if that frame is at most this far from its own
+SURFACE_REUSE_S = 2.5  # ... and a depth post carries its answer only if that frame is at most this far from its own
+SURFACE_INLINE_EVERY = 2  # with depth on the CPU: the segmenter runs after every 2nd depth frame, in the depth loop
 
 
 @dataclass
@@ -1018,6 +1019,11 @@ class Eyes:
         # Without a detector the camera loop has nothing fast to feed: it fetches only as often as depth runs.
         self.detect_hz = detect_hz if detector else hz
         self.surface_hz = max(0.1, float(surface_hz))
+        # With depth on the CPU the segmenter must not run beside it: both on the Pi's CPU, depth frames were 2.6 s
+        # old (median) on 2026-12-01 and the walk went blind. Then it runs in the depth loop, on every
+        # SURFACE_INLINE_EVERY-th frame, after that frame's depth post (depth first, always).
+        self.surface_inline = bool(surface) and not isinstance(depth, HailoDepth)
+        self.depth_frames = 0
         self.frame: Frame | None = None  # the newest frame
         self.lock = threading.Lock()
         self.new_frame = threading.Condition(self.lock)
@@ -1163,6 +1169,9 @@ class Eyes:
             self.rates["depth"].tick(time.time())
             reply = self.robot.post_freespace(summary, "metric", self.advertise if self.gemma else "", self.circle,
                                               frame_age_s=time.time() - f.taken, source=self.source)
+            self.depth_frames += 1
+            if self.surface_inline and self.depth_frames % SURFACE_INLINE_EVERY == 0:
+                self.surface_once(f)  # after the post: its answer rides on the next one
             self.wanted = reply.get("wanted") or None
             try:
                 self.cam_height_m = float(reply.get("cam_height_m") or self.cam_height_m)
@@ -1199,7 +1208,7 @@ class Eyes:
 
     # ---- segmenter loop: the newest frame, at most surface_hz
     def surface_loop(self) -> None:
-        if not self.surface or not self.depth:  # (its strips ride on the depth posts)
+        if not self.surface or not self.depth or self.surface_inline:  # (its strips ride on the depth posts)
             return
         done = 0
         while not self.stop.is_set():

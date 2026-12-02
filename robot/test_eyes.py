@@ -190,11 +190,20 @@ def main() -> int:
     robot = FakeRobot()
     slow = FakeSurface(ms=600)
     e = make(robot, depth=FakeDepth(ms=50), surface=slow, hz=10.0, surface_hz=5.0)
+    e.surface_inline = False  # as with depth on the Hailo: the segmenter has its own loop
     run(e, 2.0)
     check("a slow segmenter (0.6 s) doesn't slow the depth posts (0.05 s model: many posts per segmenter run)",
           len(robot.freespace) >= 3 * max(1, slow.calls), f"{len(robot.freespace)} depth posts, {slow.calls} segmenter runs")
     check("... and the depth posts carry its grass and sidewalk numbers once it has answered",
           any(all("sidewalk_frac" in st and "grass_frac" in st for st in strips) for _, _, strips in robot.freespace))
+    robot = FakeRobot()
+    cpu = make(robot, depth=FakeDepth(ms=100), surface=FakeSurface(ms=100), hz=10.0)
+    check("depth on the CPU: the segmenter doesn't run beside it (both on the Pi's CPU, depth went 2.6 s stale)",
+          cpu.surface_inline)
+    run(cpu, 2.0)
+    n_d, n_s = len(robot.freespace), cpu.surface.calls
+    check("... it runs after every 2nd depth frame instead, in the depth loop", n_d >= 4 and abs(n_s - n_d // 2) <= 1,
+          f"{n_d} depth posts, {n_s} segmenter runs")
     from PIL import Image
 
     img = Image.new("RGB", (56, 56), (120, 120, 120))

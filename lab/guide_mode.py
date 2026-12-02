@@ -63,6 +63,8 @@ STEP_M = 0.75  # one of the person's steps
 CLEAR_M = 1.2  # a direction open less than this is not led into (nav_agent's, for a robot alone, is 1.0)
 SIDE_M = 0.8  # ... nor one whose neighbouring strips are closer than this (nav_agent's 0.5): room for the person
 APPROACH_M = 1.5  # this close to the thing: walk straight at it (its own strip and neighbours read short)
+TURN_IN_PLACE_DEG = 35.0  # facing farther off than this: turn in place first (guide mode's own; navigation's is wider)
+STUCK_S = 8.0  # nothing open this long: stuck (guide mode's own; navigation waits longer)
 ARRIVE_M = 0.5  # stop this far short of it: the person, HANDLE_M behind, is then a couple of steps away
 BLIND_WALK_M = 0.6  # never walk farther than this on one box; stand and wait for a newer one
 LOST_S = 10.0  # no box this long: stop and say so (no searching on its own with a person holding on)
@@ -356,7 +358,7 @@ async def guide(robot: Robot, what: str) -> Result:
             blocked = blocked_ahead(name) if choice is not None else None
             if choice is None:
                 why = "nothing open enough for both of us"
-            elif abs(choice) > nav_agent.TURN_IN_PLACE_DEG or (blocked and abs(choice) > blind.AIM_DEG):
+            elif abs(choice) > TURN_IN_PLACE_DEG or (blocked and abs(choice) > blind.AIM_DEG):
                 # turn in place: the way is to one side, or a step forward is blocked and the open way is to one side
                 if not cued:
                     cued = True
@@ -374,7 +376,7 @@ async def guide(robot: Robot, what: str) -> Result:
                 wz = max(-STEER_DEG_S, min(STEER_DEG_S, -nav_agent.STEER_GAIN * choice))
             if why:
                 stuck_since = robot.now() if stuck_since is None else stuck_since
-                if robot.now() - stuck_since > nav_agent.STUCK_S:
+                if robot.now() - stuck_since > STUCK_S:
                     return done(False, f"stopped on the way to the {name}: {why}; I couldn't find a way around with"
                                        " room for you. Ask the person to help, or stop",
                                 "I can't find a way through with room for you. I've stopped.")
