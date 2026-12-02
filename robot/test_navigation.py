@@ -58,8 +58,9 @@ class World:
     """Where the fake robot is and which way it faces, moved by every speed it sends."""
 
     def __init__(self, rig: Rig, x=0.0, y=0.0, heading=90.0, gps_offset=(0.0, 0.0), acc=4.0, obstacles=(),
-                 strips=True, sidewalk=None) -> None:
+                 strips=True, sidewalk=None, compass_bias=0.0) -> None:
         self.rig, self.x, self.y, self.heading = rig, x, y, heading
+        self.compass_bias = compass_bias  # degrees the IMU's compass reads off (+: it reads clockwise of the truth)
         self.obstacles = list(obstacles)  # (x, y, radius) circles the depth sense sees
         self.strips = strips  # False: leave whatever eyes() posted
         self.sidewalk = sidewalk  # (x, y) -> bool: where the segmenter sees sidewalk (None: no surface sense)
@@ -118,7 +119,7 @@ class World:
             vision.update_freespace([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12)),
                                       **({"sidewalk_frac": self.ground(self.heading + b)} if self.sidewalk else {})}
                                      for n, b in agent.SECTORS], "metric", source="test")
-        yaw = math.radians(nav.north_yaw() - self.heading)  # the IMU's yaw is counter-clockwise
+        yaw = math.radians(nav.north_yaw() - (self.heading + self.compass_bias))  # the IMU's yaw is counter-clockwise
         self.rig.robot.send("/imu_sensor_broadcaster/imu", _Msg(
             orientation=_Quat(z=math.sin(yaw / 2), w=math.cos(yaw / 2)), angular_velocity=_Vec()))
         now = self.rig.clock.now
@@ -721,11 +722,95 @@ async def narration_tests() -> None:
     rig.close()
 
 
+async def human_nav_tests() -> None:
+    print("Navigation: walking like a person (step intentions, follow_path)")
+    import nav_intent
+    r = route(("north", 60, "Head south on North-South Axis toward Jane Stanford Way"),
+              ("west", 25, "Turn left onto Jane Stanford Way"), ("west", 10, "Continue"))
+    its = nav_intent.intents(r["steps"])
+    check("step intentions: direction, length, street, and what to do at the end",
+          abs(its[0].bearing) < 1 or abs(its[0].bearing - 360) < 1, str(its[0].summary()))
+    check("... the turn at the end of step 1 is a left onto Jane Stanford Way",
+          its[0].turn == "left" and its[0].turn_words == "turn left onto Jane Stanford Way"
+          and its[0].on_street == "North-South Axis", str(its[0].summary()))
+    check("... the last step ends in arriving; a 60 m step looks for its turn 15 m out (a quarter, at least 15)",
+          its[-1].turn == "end" and its[0].decision_zone_m == 15.0 and nav_intent.decision_zone(200) == 30.0,
+          f"{its[-1].turn} {its[0].decision_zone_m}")
+    line = nav.Line([(0, 0), (0, 10)])
+    a, off, b = nav_intent.signed_offset(line, 2.0, 5.0)
+    a2, off2, _ = nav_intent.signed_offset(line, -3.0, 5.0)
+    check("signed offset from a line: + to its right, - to its left", abs(a - 5) < 1e-6 and abs(off - 2) < 1e-6
+          and abs(off2 + 3) < 1e-6 and abs(b) < 1e-6, f"{a} {off} {off2} {b}")
+
+    def on_band(center):
+        return lambda x, y: abs(x - center(y)) <= 1.0 or y < 1.0  # a 2 m sidewalk (and a little plaza to start on)
+
+    def stayed(w, center, margin=1.3):
+        return [(round(x, 1), round(y, 1)) for x, y in w.path if y >= 1.0 and abs(x - center(y)) > margin]
+
+    # 1. The sidewalk curves (up to 4 m east of Google's straight line): it follows the sidewalk, not the line.
+    bulge = lambda y: 4.0 * math.sin(math.pi * min(max(y, 0.0), 40.0) / 40.0)
+    rig, w = fresh(route(("north", 40, "Head north on the path")), heading=0.0, sidewalk=on_band(bulge))
+    await rig.call("navigate", destination="the library")
+    w.advance()
+    off = stayed(w, bulge)
+    check("a curving sidewalk (4 m off Google's straight line): it follows the sidewalk all the way",
+          not off and w.y > 40 - agent.ARRIVE_M - 1.0 and not nav.ROUTE, f"{len(off)} off it, first {off[:1]}, at ({w.x:.1f}, {w.y:.1f})")
+    check("... and it never steered back toward the line onto the grass", max(x for x, y in w.path) >= 2.7,
+          f"furthest east {max(x for x, y in w.path):.1f} m")
+    rig.close()
+
+    # 2. GPS 6 m east of the truth: it keeps to the sidewalk it sees, not to where GPS says the line is.
+    straight = lambda y: 0.0
+    rig, w = fresh(route(("north", 40, "Head north on the path")), heading=0.0, sidewalk=on_band(straight),
+                   gps_offset=(6.0, 0.0))
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the library")
+    w.advance()
+    off = stayed(w, straight)
+    check("GPS 6 m off: it stays on the sidewalk and gets there (GPS within its own error isn't steered on)",
+          not off and w.y > 40 - agent.ARRIVE_M - 1.5 and not asked(before), f"{len(off)} off, at ({w.x:.1f}, {w.y:.1f}),"
+          f" asked {asked(before)}")
+    rig.close()
+
+    # 3. The compass reads 10 deg off: the sidewalk keeps it on course anyway.
+    rig, w = fresh(route(("north", 40, "Head north on the path")), heading=0.0, sidewalk=on_band(straight),
+                   compass_bias=10.0)
+    await rig.call("navigate", destination="the library")
+    w.advance()
+    off = stayed(w, straight)
+    check("the compass 10 deg off: it stays on the sidewalk and gets there", not off and w.y > 40 - agent.ARRIVE_M - 1.5,
+          f"{len(off)} off, at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 4. Before a turn, follow_path hands over at the decision zone (here 15 m out), and the turn is made.
+    rig, w = fresh(route(("north", 50, "Head north on Lomita Mall"), ("west", 20, "Turn left onto the path")), heading=0.0)
+    calls = []
+    orig = agent.RuleBrain.decide
+
+    async def spying(self, last):
+        if last is not None:
+            calls.append((last.get("outcome"), round(w.y, 1), last.get("metres_to_turn")))
+        return await orig(self, last)
+
+    agent.RuleBrain.decide = spying
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    agent.RuleBrain.decide = orig
+    turn = next((c for c in calls if c[0] == "approaching_turn"), None)
+    check("follow_path stops at the decision zone before a turn (about 15 m out)", turn is not None
+          and 50 - 15 - 3 <= turn[1] <= 50 - 15 + 3 and turn[2] is not None and 12 <= turn[2] <= 16, str(calls[:4]))
+    check("... and the turn is made: it arrives at the end of the second step", w.at(-20, 50) <= agent.ARRIVE_M + 1.0
+          and not nav.ROUTE, f"at ({w.x:.1f}, {w.y:.1f}); {calls}")
+    rig.close()
+
+
 async def main() -> int:
     await unit_tests()
     await tool_tests()
     await agent_tests()
     await narration_tests()
+    await human_nav_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 

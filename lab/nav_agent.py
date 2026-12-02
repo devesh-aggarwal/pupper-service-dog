@@ -46,6 +46,7 @@ import urllib.error
 import urllib.request
 
 import collapse_watch
+import nav_intent
 import nav_narration
 import navigation as nav
 import vision
@@ -59,6 +60,12 @@ log = logging.getLogger("navigation")
 # ---- the local planner
 NAV_SPEED = 0.4  # m/s, the default walking speed
 SLOW_SPEED = 0.25  # m/s, for detours and when something is close
+FOLLOW_AHEAD_M = 20.0  # follow_path aims this far along the way it means to go (a direction, not a point)
+CORRECT_M = 8.0  # follow_path: GPS more than this off the route's line nudges the direction back toward it
+CORRECT_MAX_DEG = 20.0  # ... by at most this much (under CORRECT_M, GPS is within its own error: ignored)
+OFF_COURSE_M = 25.0  # follow_path: farther than this from the line: stop and say so
+DIVERGE_DEG = 60.0  # follow_path: walking more than this off the intended direction ...
+DIVERGE_M = 10.0  # ... for this far: the path goes somewhere else; stop and say so
 SPEED_LEVELS = [0.25, 0.32, 0.4, 0.5]  # "slower" / "faster" step through these (above ~0.5 the policy runs)
 LOOKAHEAD_M = 6.0  # following the route: aim this far along its line (more than GPS's few metres of noise)
 ARRIVE_M = 5.0  # within this of a waypoint (about GPS's accuracy): reached
@@ -187,7 +194,8 @@ def sidewalk_toward(choice: float) -> bool | None:
     return None if name not in fr else fr[name] >= vision.SIDEWALK_MIN
 
 
-def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.0) -> float | None:
+def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.0,
+                   prefer: dict[float, float] | None = None) -> float | None:
     """Which way to walk, relative to straight ahead (+ right), to make progress toward a goal at goal_rel
     through what is open; None when nothing is. Straight at the goal when that is open; otherwise the open
     direction that leads closest to it. side (+1 right, -1 left): going around something on that side
@@ -209,18 +217,22 @@ def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.
         if not room(b) or (sides and b not in sides):
             continue
         score = min(r, 2.0) / 2.0 * (1.0 + math.cos(math.radians(b - goal_rel))) / 2.0
+        if prefer and b in prefer:  # more of it sidewalk: more likely the path that goes on (not a dead-end plaza)
+            score *= 0.5 + 0.5 * prefer[b]
         if best is None or score > best[0]:
             best = (score, b)
     return None if best is None or best[0] < 0.15 else best[1]
 
 
 async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: float,
-                line: nav.Line | None, still_ours, to_go=None, on_tick=None, sidewalk_only: bool = False) -> dict:
+                line: nav.Line | None, still_ours, to_go=None, on_tick=None, sidewalk_only: bool = False,
+                until=None) -> dict:
     """Walk toward goal() -> (x, y) until within tol, through the local planner, under the supervisor.
     speed: m/s, or a function giving it (read every tick, so "slower" takes effect at once). line: the
     route's line, for the geofence (None: no geofence). to_go() -> metres left, for the progress watchdog
     (default: the distance to goal()). on_tick(): called every tick (the narrator). sidewalk_only: walk
-    only onto sidewalk the eyes see (the sidewalk rule; off on an approved road step). An outcome dict."""
+    only onto sidewalk the eyes see (the sidewalk rule; off on an approved road step). until(heading) -> an
+    outcome dict to stop with, or None to go on (follow_path's end conditions). An outcome dict."""
     speeds = robot.speeds()
     limits = speeds.limits
     start = robot.now()
@@ -252,6 +264,12 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         spd = max(limits.vx_min, min(speed() if callable(speed) else speed, limits.vx_max))
         if on_tick is not None:
             on_tick()
+        if until is not None:
+            done = until(head)
+            if done is not None:
+                robot.send_speed(0, 0, 0)
+                done.setdefault("walked_m", round(walked, 1))
+                return done
         if pose.fix_age() > nav.GPS_LOST_S:
             return {"outcome": "gps_lost", "detail": f"no GPS fix for {pose.fix_age():.0f} s"}
         if line is not None:
@@ -287,7 +305,9 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         else:
             no_sidewalk_since = None
         plan_ranges = sidewalk_ranges(ranges) if sidewalk_only else ranges
-        choice = choose_heading(rel, plan_ranges, side)
+        fr = vision.surface_strips() if sidewalk_only else None
+        prefer = {b: fr[n] for n, b in SECTORS if n in fr} if fr else None
+        choice = choose_heading(rel, plan_ranges, side, prefer)
         if sidewalk_only and choice != choose_heading(rel, ranges, side):  # the rule changed the way it walks
             held_at = robot.now()
         if choice is None or choice == rel:
@@ -306,6 +326,16 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             wz = max(-MAX_STEER_DEG_S, min(MAX_STEER_DEG_S, -STEER_GAIN * choice))
         if vx and sidewalk_only and sidewalk_toward(choice) is False:  # the supervisor: never step off the sidewalk
             vx, why, held_at = 0.0, "no sidewalk that way", robot.now()
+        elif vx and sidewalk_only and sidewalk_toward(0.0) is False:
+            # A step goes where it faces now, not where it is turning to: curving toward sidewalk on one side while
+            # facing lawn walked onto the lawn (seen in the desk tests). Turn in place toward the sidewalk first.
+            vx, held_at = 0.0, robot.now()
+            turn_to = choice if choice else 0.0
+            if side and turn_to * side < 0:  # keep to the side it is already going around (else it rocks in place)
+                turn_to = side
+            wz = -math.copysign(speeds.turn, turn_to) if turn_to else 0.0
+            if not side and turn_to:
+                side = math.copysign(1.0, turn_to)
         if vx:
             blocked = vision.path_blocked(vx, 0.0)  # the supervisor: whatever the planner chose
             if blocked:  # no step forward; turning in place toward the open way is still allowed (it frees a wedge)
@@ -361,6 +391,11 @@ AGENT_TOOLS = [
     {"name": "look", "description": "Ask a question about your camera's view (wide, about 220 degrees): 'is the path ahead"
      " blocked?', 'is there a way around on the left?', 'is this a street crossing?'.",
      "parameters": {"type": "OBJECT", "properties": {"question": {"type": "STRING"}}, "required": ["question"]}},
+    {"name": "follow_path", "description": "Walk the current step the way a person would: along the sidewalk you"
+     " can see, roughly in the step's direction, curving with the path (GPS only keeps you near the route)."
+     " Returns when the turn is close (approaching_turn), at the end of a straight-on step, after about a minute,"
+     " or when the path goes elsewhere (path_diverges), you are off course, or stuck.",
+     "parameters": {"type": "OBJECT", "properties": {"slow": {"type": "BOOLEAN", "description": "walk slowly (crowded)"}}}},
     {"name": "follow_route", "description": "Walk the current step of the route toward its end (the local planner steers"
      " around small obstacles). Returns when the step's end is reached, after about a minute, or when stuck.",
      "parameters": {"type": "OBJECT", "properties": {"slow": {"type": "BOOLEAN", "description": "walk slowly (crowded)"}}}},
@@ -385,7 +420,10 @@ AGENT_TOOLS = [
 AGENT_PROMPT = """You are the navigator inside Pupper, a small robot dog guiding a person (often blind or low vision)
 to a place outdoors. You decide; a local planner walks; a safety layer can refuse.
 
-- Google's route is your plan. Call follow_route to walk the current step. The local planner already steers around
+- Google's route is your plan, not a line to trace. Call follow_path to walk the current step: it follows the
+  sidewalk you see in the step's direction. When it says approaching_turn, call follow_route to walk the last
+  metres to the corner (it ends the step there). path_diverges or off_course: look, then reroute or ask_person.
+- follow_route walks a step straight along Google's line to its end; use it for the last metres to a turn. The local planner already steers around
   small things; you only act when it reports a problem.
 - When follow_route says "stuck": call surroundings and/or look to see why, then choose: wait (people passing),
   detour a few metres to the open side and then follow_route again, reroute (the way is truly blocked), or ask_person.
@@ -412,16 +450,23 @@ class RuleBrain:
 
     async def decide(self, last: dict | None) -> tuple[str, dict]:
         if last is None:
-            return "follow_route", {}
+            return "follow_path", {}
         out = last.get("outcome", "")
         if out == "arrived":
             return "finish", {"arrived": True, "summary": "arrived"}
+        if out == "approaching_turn":
+            return "follow_route", {}  # the last metres to the corner (milestone 2: look for the turn instead)
         if out in ("reached", "segment_done", "rerouted", "waited", "said"):
             if out == "reached":
                 self.detours = self.no_sidewalk = 0
-            return "follow_route", {}
+            return "follow_path", {}
         if out == "detoured":
-            return "follow_route", {}
+            return "follow_path", {}
+        if out in ("path_diverges", "off_course"):
+            if last.get("reroutes_left", 0) > 0:
+                return "reroute", {}
+            return "ask_person", {"question": f"I've lost the way: {last.get('detail', out)}. Can you point me back"
+                                              " onto the route?"}
         if out == "needs_person_ok":
             return "ask_person", {"question": f"The next step is: {last.get('instruction', '')}. It goes onto or"
                                               " across a road, and I can't see traffic. Tell me when it is safe."}
@@ -658,6 +703,95 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                 return {"outcome": "reached", "detail": f"end of step {i + 1}", "next_instruction": nxt["instruction"],
                         "next_needs_person_ok": needs_ok(nxt), "next_has_stairs": nav.has_stairs(nxt)}, None
             if out["outcome"] == "stuck":
+                out["reroutes_left"] = REROUTES_MAX - R["reroutes"]
+            return out, ("ended" if out["outcome"] in ("ended", "fell") else None)
+        if name == "follow_path":
+            if i >= len(R["steps"]):
+                return {"outcome": "arrived"}, None
+            st = R["steps"][i]
+            if nav.has_stairs(st):
+                return {"outcome": "stairs", "instruction": st["instruction"], "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
+            if needs_ok(st) and i not in R["approved"]:
+                return {"outcome": "needs_person_ok", "instruction": st["instruction"],
+                        "detail": "ask the person whether it is safe; follow_path refuses until they approve"}, None
+            intent = nav_intent.intents(R["steps"])[i]
+            line = step_line(i)
+            last_step = i == len(R["steps"]) - 1
+            narrator = AGENT.get("narrator")
+            after = sum(x["distance_m"] for x in R["steps"][i + 1:])
+            diverged = {"from": None}  # where walking well off the intended direction began
+
+            def where() -> tuple[float, float, float]:
+                return nav_intent.signed_offset(line, pose.x, pose.y)
+
+            def direction() -> float:
+                """The way it means to go: the route's direction here, nudged toward the line only when GPS
+                is well off it (within CORRECT_M it is within GPS's own error)."""
+                _, off, seg_bearing = where()
+                over = abs(off) - CORRECT_M
+                if over <= 0:
+                    return seg_bearing
+                nudge = min(CORRECT_MAX_DEG, 2.0 * over)
+                return (seg_bearing - math.copysign(nudge, off)) % 360.0  # right of the line (+): turn left
+
+            def goal():
+                b = math.radians(direction())
+                return pose.x + FOLLOW_AHEAD_M * math.sin(b), pose.y + FOLLOW_AHEAD_M * math.cos(b)
+
+            def left_on_step() -> float:
+                along, _, _ = where()
+                return max(0.0, line.length - along)
+
+            def until(head: float):
+                along, off, _ = where()
+                left = max(0.0, line.length - along)
+                if abs(off) > OFF_COURSE_M:
+                    return {"outcome": "off_course", "detail": f"about {abs(off):.0f} m from the route's line"}
+                if intent.turn in ("straight", "end"):
+                    if left <= ARRIVE_M:
+                        return {"outcome": "step_end", "metres_left": round(left, 1)}
+                elif left <= intent.decision_zone_m:
+                    nxt = R["steps"][i + 1]
+                    return {"outcome": "approaching_turn", "metres_to_turn": round(left), "turn": intent.turn,
+                            "turn_words": intent.turn_words, "next_needs_person_ok": needs_ok(nxt),
+                            "next_has_stairs": nav.has_stairs(nxt)}
+                if abs(nav.wrap(head - direction())) > DIVERGE_DEG:
+                    if diverged["from"] is None:
+                        diverged["from"] = (pose.x, pose.y)
+                    elif math.hypot(pose.x - diverged["from"][0], pose.y - diverged["from"][1]) > DIVERGE_M:
+                        return {"outcome": "path_diverges", "detail": f"the path I can walk on leads"
+                                f" {nav.compass_word(head)}, not {nav.compass_word(direction())} as the route goes"}
+                else:
+                    diverged["from"] = None
+                return None
+
+            def tick() -> None:
+                if narrator is not None:
+                    left = left_on_step()
+                    narrator.tick(R["steps"], i, left, left + after)
+
+            out = await drive(robot, pose, goal, max_s=SEGMENT_S, tol=0.0, line=line, still_ours=still_ours,
+                              speed=lambda: min(SLOW_SPEED, R.get("speed", NAV_SPEED)) if args.get("slow")
+                              else R.get("speed", NAV_SPEED),
+                              to_go=left_on_step, on_tick=tick, until=until,
+                              sidewalk_only=SIDEWALK_ONLY and not needs_ok(st))
+            if out["outcome"] == "step_end":
+                R["waypoint"] = i + 1
+                if last_step:
+                    if narrator is not None:
+                        narrator.on_arrived(R["destination"])
+                    return {"outcome": "arrived", "detail": f"at {R['destination']}"}, None
+                nxt = R["steps"][R["waypoint"]]
+                if narrator is not None and not needs_ok(nxt):
+                    narrator.on_waypoint(nxt)
+                return {"outcome": "reached", "detail": f"end of step {i + 1} (straight on)",
+                        "next_instruction": nxt["instruction"], "next_needs_person_ok": needs_ok(nxt),
+                        "next_has_stairs": nav.has_stairs(nxt)}, None
+            if out["outcome"] == "segment_done":
+                out["metres_left_on_step"] = round(left_on_step())
+            if out["outcome"] == "stuck":
+                out["reroutes_left"] = REROUTES_MAX - R["reroutes"]
+            if out["outcome"] in ("off_course", "path_diverges"):
                 out["reroutes_left"] = REROUTES_MAX - R["reroutes"]
             return out, ("ended" if out["outcome"] in ("ended", "fell") else None)
         if name == "detour":

@@ -71,7 +71,10 @@ def steps_phrase(m: float) -> str:
 def street_of(step: dict) -> str:
     """The street or path a step is on ('onto Serra St' -> 'Serra Street'), or ''."""
     m = re.search(r"\b(?:onto|on|along|toward|towards)\s+([^./]+)", step.get("instruction", ""))
-    return speakable(m.group(1)).strip() if m else ""
+    if not m:
+        return ""
+    name = re.split(r"\s+(?:toward|towards|onto|for|until|and|then|past)\s+", m.group(1))[0]  # "X toward Y" -> X
+    return speakable(name).strip()
 
 
 def maneuver_words(step: dict) -> str:

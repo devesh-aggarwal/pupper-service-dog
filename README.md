@@ -536,6 +536,17 @@ carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collaps
 walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
 compass reading or a Maps key, and refuses a route over 2 km (probably the wrong place).
 
+**Walking like a person** (`lab/nav_intent.py`, `follow_path`). Google's steps become intentions: a direction,
+a rough length, the street, and what to do at the end ("walk south about 80 m along North-South Axis, then turn
+left onto Jane Stanford Way"). `follow_path` walks that the way a person would: along the sidewalk it sees,
+roughly in the step's direction, curving with the path, preferring the way with more sidewalk. GPS only nudges
+it back toward the route when it is more than 8 m off (`CORRECT_M`; within that it is within GPS's own error),
+and stops it at 25 m (`OFF_COURSE_M`). It hands back to the agent when the turn is close (`decision_zone_m`, a
+quarter of the step, 15-30 m), at the end of a straight-on step, when the path leads well away from the route
+(`path_diverges`), or when it is off course. For now the agent then walks the last metres to the corner with
+`follow_route`; looking for the turn with the camera (`inspect_junction`, `take_turn`) comes next. A step goes
+where Pupper faces: with sidewalk only to one side, it turns in place toward it before stepping.
+
 **Turn-by-turn narration** (`lab/nav_narration.py`). While it walks, Pupper tells the person what is coming,
 in their steps (about 0.75 m each, rounded): "Let's go. Head north on Lomita Mall. Then in about 80 steps, turn
 left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there so you can check for
