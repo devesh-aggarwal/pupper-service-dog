@@ -48,6 +48,15 @@ export class GeminiLiveService {
   private lastOutputLevel = 0;
   private caption = '';
   private heard = '';  // what Gemini heard the person say this turn (input transcript)
+  // Pupper speaks only when addressed by name (lab/attention.py enforces the same for tool calls): Gemini
+  // Live hears everyone nearby, and answered bystanders' talk. A turn may be spoken when "Pupper" (or how
+  // the transcript hears it: Popper, Puffer, Bopper, Copper, Papa, Pup) was said in the last FOLLOW_UP_MS,
+  // or when the turn answers a message from Pupper's own body (a navigation question, an emergency).
+  private static WAKE = /\b(?:hey[\s,]+)?(?:(?!paper\b)[pbc][aou]p{1,2}(?:er|a|y)|puffer|pup)\b/i;
+  private static FOLLOW_UP_MS = 30000;
+  private addressedUntil = 0;
+  private robotTurnOpen = false;  // a turn started by a robot event: always spoken
+  private quietLogged = false;
   private captionTimer: number | null = null;
 
   public robotBridge: RobotBridge;
@@ -470,6 +479,7 @@ export class GeminiLiveService {
     this.sessionPromise.then(session => {
       if (!this.connected) return;
       try {
+        this.robotTurnOpen = true;  // Pupper's own body asked: its answer is always spoken
         session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: event.for_gemini }] }], turnComplete: true });
       } catch (err) {
         // Session may have closed
@@ -490,6 +500,10 @@ export class GeminiLiveService {
     // The person's words arrive in pieces; log them once Gemini starts answering or acting.
     const heardPart = (message.serverContent as any)?.inputTranscription?.text;
     if (heardPart) this.heard += heardPart;
+    if (heardPart && GeminiLiveService.WAKE.test(this.heard)) {
+      this.addressedUntil = Date.now() + GeminiLiveService.FOLLOW_UP_MS;
+    }
+    const mayTalk = this.robotTurnOpen || Date.now() < this.addressedUntil;
     if (this.heard.trim() && (message.toolCall || message.serverContent?.modelTurn || message.serverContent?.turnComplete)) {
       const words = this.heard.trim();
       this.heard = '';
@@ -499,7 +513,11 @@ export class GeminiLiveService {
 
     // Check for native audio output
     const audioData = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
-    if (audioData && this.audioContext && this.analyser) {
+    if (audioData && !mayTalk && !this.quietLogged) {
+      this.quietLogged = true;
+      this.log('info', 'Not addressed as "Pupper": staying quiet');
+    }
+    if (audioData && mayTalk && this.audioContext && this.analyser) {
       await this.playAudioBase64(audioData);
     }
 
@@ -510,14 +528,18 @@ export class GeminiLiveService {
     }
 
     // Captions: the transcript of what Pupper says, for people who can't hear it.
-    const transcript = (message.serverContent as any)?.outputTranscription?.text;
+    const transcript = mayTalk ? (message.serverContent as any)?.outputTranscription?.text : undefined;
     if (transcript && this.config.captions) {
       this.showCaption(this.caption + transcript, false);
-    } else if (textPart && this.config.captions && !isAudioOutputModel(this.config.modelName)) {
+    } else if (textPart && mayTalk && this.config.captions && !isAudioOutputModel(this.config.modelName)) {
       this.showCaption(this.caption + textPart, false);
     }
     if (message.serverContent?.turnComplete && this.caption) {
       this.showCaption(this.caption, true);
+    }
+    if (message.serverContent?.turnComplete) {
+      this.robotTurnOpen = false;
+      this.quietLogged = false;
     }
 
     if (message.toolCall) {

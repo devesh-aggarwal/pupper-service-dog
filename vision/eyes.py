@@ -8,19 +8,24 @@ wallet). Runs beside the robot server, on the Pi (robot/start.sh starts it).
     python3 vision/eyes.py --image photo.jpg --look "what is on the floor?"   # ... and ask Gemma
     python3 vision/eyes.py --no-gemma                             # detector and depth only: nothing leaves the Pi
 
-What it does, a few times a second (``--hz``) while the robot needs eyes (a motion running or queued,
-follow mode on, a search started in the last 10 s, the debug page open), once every 5 s while it is idle, and nothing at all
-while another eyes service is posting:
+What it does while the robot needs eyes (a motion running or queued, follow mode on, a search started in
+the last 10 s, the debug page open), once every 5 s while it is idle, and nothing at all while another eyes
+service is posting. Three loops, each on its own thread, so the slow depth model never holds up the fast
+detector (``Eyes``):
 
-  1. fetches the raw fisheye frame from the robot server (GET /camera/raw: the lens model is measured on it),
-  2. runs a monocular depth model on it (Depth Anything V2 Small, ONNX, on the CPU) and posts a
-     free-space summary to POST /vision/freespace: for five vertical strips of the lower half of the
+  1. fetches the raw fisheye frame from the robot server (GET /camera/raw: the lens model is measured on it)
+     and crops it to the lens disc, once per frame, ``--detect-hz`` times a second (default 5),
+  2. runs a monocular depth model (Depth Anything V2 Small, ONNX, on the CPU) on the newest frame, at most
+     ``--hz`` times a second (on the Pi it takes about a second), and posts a free-space summary to POST /vision/freespace: for five vertical strips of the lower half of the
      frame, how close the nearest surface is. lab/vision.py turns that into "blocked" and stops
      find's walking. This is class-agnostic: a chair leg, a cable, a shoe all count,
      With the sidewalk segmenter (``Surface``, SegFormer-B0 on Cityscapes), each strip also says how much
      of the ground just ahead of the feet is sidewalk (``sidewalk_frac``) or road (``road_frac``):
      navigation walks only on sidewalk it sees (lab/nav_agent.py),
-  3. runs the COCO object detector and posts its boxes to POST /vision/detections,
+     The segmenter runs on every ``--surface-every``-th depth frame (default 2); the others reuse its
+     last answer when that is at most SURFACE_REUSE_S older,
+  3. runs the COCO object detector on every frame step 1 fetches (the Hailo-8: ~12 ms) and posts its boxes to
+     POST /vision/detections,
   4. asks the robot what find's walk-up wants (GET /vision/wanted) and, when there is something, asks
      Gemma where it is in the frame and posts the box to POST /vision/target (about once a second),
   5. answers POST /exists {"name"} on its own port (``--port``, default 8100) with whether a thing is
@@ -56,6 +61,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -798,11 +804,62 @@ def next_period(status: dict, hz: float) -> float | None:
     return 1.0 / hz if status.get("attention") else 1.0 / IDLE_HZ
 
 
+DETECT_HZ = 5.0  # the camera loop (fetch, crop, detector) while the robot needs eyes: the Hailo takes ~12 ms a frame
+SURFACE_EVERY = 2  # the segmenter runs on every Nth depth frame; the others reuse its last answer ...
+SURFACE_REUSE_S = 1.5  # ... only if that answer's frame is at most this much older (else it runs anyway)
+
+
+@dataclass
+class Frame:
+    """One camera frame, fetched and cropped once: every model and every question reads this."""
+    seq: int
+    jpeg: bytes  # as the camera sent it
+    crop: object  # PIL image: the white-balanced disc crop
+    geom: tuple[float, float, float]  # the crop's place in the frame (box_to_frame)
+    size: tuple[int, int]  # the full frame's size
+    taken: float  # time.time() when it was fetched: every box's and strip's age counts from here
+    disc_jpeg: bytes | None = None  # the crop as a JPEG, made the first time Gemma needs it
+
+
+def disc_jpeg(f: Frame) -> bytes:
+    """The frame's disc crop as a JPEG (what Gemma is shown), encoded once per frame."""
+    if f.disc_jpeg is None:
+        buf = io.BytesIO()
+        f.crop.save(buf, "JPEG", quality=85)
+        f.disc_jpeg = buf.getvalue()
+    return f.disc_jpeg
+
+
+class Rate:
+    """How often something happens, smoothed (for /health)."""
+
+    def __init__(self) -> None:
+        self.last, self.hz = 0.0, 0.0
+
+    def tick(self, now: float) -> None:
+        if self.last:
+            dt = max(1e-3, now - self.last)
+            self.hz = 1.0 / dt if not self.hz else 0.7 * self.hz + 0.3 / dt
+        self.last = now
+
+
 class Eyes:
+    """Three loops on their own threads, so a slow model never holds up a fast one:
+
+      camera_loop   fetches a frame, crops it once, runs the object detector on it and posts the boxes, at
+                    detect_hz while the robot needs eyes (IDLE_HZ while idle; asleep while another eyes service
+                    posts). On the Hailo the detector takes ~12 ms, so the named-obstacle stop sees a person
+                    within about 1/detect_hz s, instead of waiting behind the depth model.
+      depth_loop    takes the newest frame the camera loop has (never one it has done already), at most at hz:
+                    depth (the CPU's slowest job, ~1 s on the Pi) and the sidewalk segmenter (every
+                    surface_every-th depth frame), then posts the strips, aged from that frame.
+      gemma_loop    the wanted thing (find) and scene descriptions, through Google's API, on the newest frame.
+    """
+
     def __init__(self, robot: RobotLink | None, depth: Depth | None, gemma: Gemma | None, *, hz: float,
                  describe_every: float, advertise: str, hfov_deg: float = HFOV_DEG, wb: bool = True,
                  detector: "Detector | None" = None, source: str = "", always: bool = False,
-                 surface: Surface | None = None):
+                 surface: Surface | None = None, detect_hz: float = DETECT_HZ, surface_every: int = SURFACE_EVERY):
         self.robot, self.depth, self.gemma, self.detector, self.surface = robot, depth, gemma, detector, surface
         self.source = source or socket.gethostname()
         self.always = always  # no gating: full rate whatever the robot is doing (for testing)
@@ -810,18 +867,29 @@ class Eyes:
         self.detections: list[dict] = []  # the detector's latest boxes, in full-frame fractions
         self.detector_hit = 0.0  # when the detector last had a box for the wanted thing (else Gemma takes over)
         self.hz, self.describe_every, self.advertise, self.hfov_deg, self.wb = hz, describe_every, advertise, hfov_deg, wb
-        self.latest: bytes | None = None  # the latest JPEG
-        self.latest_time = 0.0
+        # Without a detector the camera loop has nothing fast to feed: it fetches only as often as depth runs.
+        self.detect_hz = detect_hz if detector else hz
+        self.surface_every = max(1, int(surface_every))
+        self.frame: Frame | None = None  # the newest frame
         self.lock = threading.Lock()
+        self.new_frame = threading.Condition(self.lock)
+        self.stop = threading.Event()  # ends every loop (the desk tests)
         self.wanted: str | None = None
         self.summary: list[dict] = []
         self.circle: tuple[float, float, float] = (0.5, 0.5, 0.5)  # the fisheye's disc, found from the frames
         self.mask = circle_mask(depth.size if depth else DEPTH_INPUT)
         self.cam_height_m = CAM_HEIGHT_STANDING_M  # the robot says which (standing or lying) with each reply
-        self.stats = {"frames": 0, "depth_ms": 0.0, "gemma_ms": 0.0, "surface_ms": 0.0}
+        self.surface_last: tuple[float, dict] | None = None  # (frame taken, strips) of the segmenter's last answer
+        self.surface_skipped = 0
+        self.rates = {"camera": Rate(), "detect": Rate(), "depth": Rate(), "surface": Rate()}
+        self.stats = {"frames": 0, "frame_ms": 0.0, "detect_ms": 0.0, "depth_ms": 0.0, "gemma_ms": 0.0, "surface_ms": 0.0}
+
+    def health_stats(self) -> dict:
+        return {**self.stats, **{f"{k}_hz": round(r.hz, 2) for k, r in self.rates.items()}}
 
     def crop(self, jpeg: bytes):
-        """The latest frame cropped to its disc: (PIL image, crop geometry, full size)."""
+        """A frame cropped to its disc: (PIL image, crop geometry, full size). The camera loop calls this once
+        per frame; everything else reads its Frame."""
         from PIL import Image
 
         im = Image.open(io.BytesIO(jpeg))
@@ -834,117 +902,176 @@ class Eyes:
         crop, geom = crop_to_circle(im, self.circle)
         return crop, geom, im.size
 
-    # ---- depth loop: a few times a second while it matters, idle otherwise, asleep while another eyes service is on
-    def depth_loop(self) -> None:
-        from PIL import Image
+    def newest(self) -> Frame | None:
+        with self.lock:
+            return self.frame
 
+    def nap(self, seconds: float) -> None:
+        self.stop.wait(max(0.0, seconds))
+
+    # ---- camera loop: fetch, crop once, detect; a few times a second while it matters, idle otherwise
+    def camera_loop(self) -> None:
         next_frame = 0.0
-        while True:
+        seq = 0
+        wanted_at = 0.0  # without depth, what find wants is asked for here, once a second
+        while not self.stop.is_set():
             t0 = time.time()
             if not self.always and self.robot:
                 status = self.robot.status(self.source)
-                period = next_period(status, self.hz)
+                period = next_period(status, self.detect_hz)
                 self.state = "standby" if period is None else ("full" if status.get("attention") else "idle")
                 if period is None:  # another eyes service is posting: nothing to add, keep cool
-                    time.sleep(STANDBY_S)
+                    self.nap(STANDBY_S)
                     continue
-                if t0 < next_frame:  # idle: not yet time for the next frame; just keep polling
-                    time.sleep(min(POLL_S, next_frame - t0))
+                if t0 < next_frame:  # not yet time for the next frame; just keep polling
+                    self.nap(min(POLL_S, next_frame - t0))
                     continue
                 next_frame = t0 + period
             else:
-                next_frame = t0 + 1.0 / self.hz
+                next_frame = t0 + 1.0 / self.detect_hz
             jpeg = self.robot.frame() if self.robot else None
-            t_frame = time.time()  # the frame is the camera's latest at this moment: every box's age counts from here
+            taken = time.time()  # the frame is the camera's latest at this moment: every box's age counts from here
             if jpeg:
-                with self.lock:
-                    self.latest, self.latest_time = jpeg, t_frame
                 self.stats["frames"] += 1
-                if self.detector:
-                    try:
-                        crop, geom, size = self.crop(jpeg)
-                        px = getattr(self.detector, "input_px", DETECT_PX)  # the Hailo takes the whole crop
-                        dets = self.detector.detect(crop.resize((px, px)) if crop.size[0] > px else crop)
-                        for d in dets:
-                            d["box"] = box_to_frame(d["box"], geom, size)
-                        self.detections = dets
-                        self.robot.post_detections(dets, size, time.time() - t_frame)
-                        label = Detector.wanted_label(self.wanted) if self.wanted else None
-                        if label:  # the wanted thing has a class: the detector's box, every frame, nearest first
-                            hits = [d for d in dets if Detector.matches(d["label"], label)]
-                            best = max(hits, key=lambda d: d["box"][1] + d["box"][3]) if hits else None  # lowest = nearest
-                            if best:
-                                self.detector_hit = time.time()
-                                self.robot.post_target(self.wanted, best["box"], best["score"], source="detector",
-                                                       frame_age_s=time.time() - t_frame)
-                            elif time.time() - self.detector_hit > DETECTOR_PATIENCE_S + 5:
-                                self.robot.post_target(self.wanted, None, 0.0, source="detector")  # Gemma had its turn too
-                    except Exception as e:
-                        log.warning("detector failed: %s", e)
-                if self.depth:  # (the segmenter rides on the depth posts: strips without depth would read "all open")
-                    try:
-                        crop, geom, size = self.crop(jpeg)
-                        mask = self.mask if self.circle[2] < 0.5 else None
-                        closeness, metric = self.depth.closeness(crop)
-                        self.summary = freespace_from_closeness(closeness, metric, self.hfov_deg, mask, self.cam_height_m, geom, size)
-                        self.stats["depth_ms"] = (time.time() - t0) * 1000
-                        if self.surface:
-                            t1 = time.time()
-                            try:
-                                surf = surface_strips(self.surface.labels(crop), mask, self.hfov_deg, self.cam_height_m)
-                            except Exception as e:  # the segmenter failing must not take the depth sense with it
-                                log.warning("segmenter failed: %s", e)
-                                surf = {}
-                            for st in self.summary:
-                                st.update(surf.get(st["name"], {}))
-                            self.stats["surface_ms"] = (time.time() - t1) * 1000
-                        reply = self.robot.post_freespace(self.summary, "metric", self.advertise if self.gemma else "", self.circle,
-                                                          frame_age_s=time.time() - t0, source=self.source)
-                        self.wanted = reply.get("wanted") or None
-                        try:
-                            self.cam_height_m = float(reply.get("cam_height_m") or self.cam_height_m)
-                        except (TypeError, ValueError):
-                            pass
-                    except Exception as e:  # a bad frame must not kill the eyes
-                        log.warning("depth failed: %s", e)
-                else:
-                    self.wanted = self.robot.wanted()
+                try:
+                    crop, geom, size = self.crop(jpeg)
+                except Exception as e:  # a bad frame must not kill the eyes
+                    log.warning("bad frame: %s", e)
+                    crop = None
+                if crop is not None:
+                    seq += 1
+                    frame = Frame(seq, jpeg, crop, geom, size, taken)
+                    self.stats["frame_ms"] = (time.time() - t0) * 1000
+                    self.rates["camera"].tick(taken)
+                    with self.new_frame:
+                        self.frame = frame
+                        self.new_frame.notify_all()
+                    if not self.depth and self.robot and taken - wanted_at >= 1.0:  # (else the depth posts' replies carry it)
+                        wanted_at = taken
+                        self.wanted = self.robot.wanted()
+                    if self.detector:
+                        self.detect(frame)
             if self.always or not self.robot:
-                time.sleep(max(0.0, next_frame - time.time()))
+                self.nap(next_frame - time.time())
+
+    def detect(self, f: Frame) -> None:
+        """The object detector on one frame: post its boxes, and the wanted thing's box when it has a class."""
+        try:
+            t1 = time.time()
+            px = getattr(self.detector, "input_px", DETECT_PX)  # the Hailo takes the whole crop
+            dets = self.detector.detect(f.crop.resize((px, px)) if f.crop.size[0] > px else f.crop)
+            for d in dets:
+                d["box"] = box_to_frame(d["box"], f.geom, f.size)
+            self.detections = dets
+            self.stats["detect_ms"] = (time.time() - t1) * 1000
+            self.rates["detect"].tick(time.time())
+            self.robot.post_detections(dets, f.size, time.time() - f.taken)
+            label = Detector.wanted_label(self.wanted) if self.wanted else None
+            if label:  # the wanted thing has a class: the detector's box, every frame, nearest first
+                hits = [d for d in dets if Detector.matches(d["label"], label)]
+                best = max(hits, key=lambda d: d["box"][1] + d["box"][3]) if hits else None  # lowest = nearest
+                if best:
+                    self.detector_hit = time.time()
+                    self.robot.post_target(self.wanted, best["box"], best["score"], source="detector",
+                                           frame_age_s=time.time() - f.taken)
+                elif time.time() - self.detector_hit > DETECTOR_PATIENCE_S + 5:
+                    self.robot.post_target(self.wanted, None, 0.0, source="detector")  # Gemma had its turn too
+        except Exception as e:
+            log.warning("detector failed: %s", e)
+
+    # ---- depth loop: the newest frame, at most hz; the slow CPU models
+    def depth_loop(self) -> None:
+        if not self.depth:  # (the segmenter rides on the depth posts: strips without depth would read "all open")
+            return
+        done = 0  # the last frame depth ran on
+        while not self.stop.is_set():
+            with self.new_frame:
+                while not self.stop.is_set() and (self.frame is None or self.frame.seq == done):
+                    self.new_frame.wait(POLL_S)
+                f = self.frame
+            if self.stop.is_set() or f is None:
+                break
+            done = f.seq
+            t0 = time.time()
+            self.depth_frame(f)
+            self.nap(t0 + 1.0 / self.hz - time.time())
+
+    def depth_frame(self, f: Frame) -> None:
+        try:
+            mask = self.mask if self.circle[2] < 0.5 else None
+            t0 = time.time()
+            closeness, metric = self.depth.closeness(f.crop)
+            summary = freespace_from_closeness(closeness, metric, self.hfov_deg, mask, self.cam_height_m, f.geom, f.size)
+            self.stats["depth_ms"] = (time.time() - t0) * 1000
+            if self.surface:
+                surf = self.surface_for(f, mask)
+                for st in summary:
+                    st.update(surf.get(st["name"], {}))
+            self.summary = summary
+            self.rates["depth"].tick(time.time())
+            reply = self.robot.post_freespace(summary, "metric", self.advertise if self.gemma else "", self.circle,
+                                              frame_age_s=time.time() - f.taken, source=self.source)
+            self.wanted = reply.get("wanted") or None
+            try:
+                self.cam_height_m = float(reply.get("cam_height_m") or self.cam_height_m)
+            except (TypeError, ValueError):
+                pass
+        except Exception as e:  # a bad frame must not kill the eyes
+            log.warning("depth failed: %s", e)
+
+    def surface_for(self, f: Frame, mask) -> dict:
+        """The segmenter's strips for this frame: run it on every surface_every-th depth frame, else reuse its
+        last answer if that is from a frame at most SURFACE_REUSE_S older (the ground ahead changes slowly at a
+        walk, but not while turning: an old answer is never reused for long)."""
+        last = self.surface_last
+        if (last is not None and self.surface_skipped < self.surface_every - 1
+                and 0.0 <= f.taken - last[0] <= SURFACE_REUSE_S):
+            self.surface_skipped += 1
+            return last[1]
+        t1 = time.time()
+        try:
+            surf = surface_strips(self.surface.labels(f.crop), mask, self.hfov_deg, self.cam_height_m)
+        except Exception as e:  # the segmenter failing must not take the depth sense with it
+            log.warning("segmenter failed: %s", e)
+            self.surface_last = None
+            return {}
+        self.surface_last, self.surface_skipped = (f.taken, surf), 0
+        self.stats["surface_ms"] = (time.time() - t1) * 1000
+        self.rates["surface"].tick(time.time())
+        return surf
 
     # ---- Gemma loop: track the wanted thing, else describe now and then
     def gemma_loop(self) -> None:
         last_described = 0.0
         confirmed: str | None = None  # the wanted thing exists() said yes to
         tracker = TargetTracker()
-        last_frame = 0.0  # the frame last asked about: each look is at a new frame
-        while True:
-            with self.lock:
-                jpeg, taken = self.latest, self.latest_time  # when the frame Gemma is asked about was fetched
-            if not jpeg or not self.gemma or not self.robot or self.state == "standby":
-                time.sleep(0.5)
+        last_frame = 0  # the frame last asked about: each look is at a new frame
+        while not self.stop.is_set():
+            f = self.newest()
+            if f is None or not self.gemma or not self.robot or self.state == "standby":
+                self.nap(0.5)
                 continue
             t0 = time.time()
-            wanted = self.wanted
-            crop, geom, size = self.crop(jpeg)
-            buf = io.BytesIO()
-            crop.save(buf, "JPEG", quality=85)
-            jpeg = buf.getvalue()  # Gemma sees the disc, not the black border
+            wanted, taken, geom, size = self.wanted, f.taken, f.geom, f.size
             if wanted and self.detector and Detector.wanted_label(wanted) and time.time() - self.detector_hit <= DETECTOR_PATIENCE_S:
-                time.sleep(0.2)  # the detector has this one (every frame, with a real box)
+                self.nap(0.2)  # the detector has this one (every frame, with a real box)
+                continue
+            if not wanted and not (self.describe_every > 0 and time.time() - last_described >= self.describe_every):
+                self.nap(0.2)  # nothing to ask: no crop, no JPEG (this used to encode one five times a second)
                 continue
             if wanted:
-                if taken == last_frame:  # no new frame since the last look (frames come at --hz): wait for one
-                    time.sleep(0.1)
+                if f.seq == last_frame:  # no new frame since the last look: wait for one
+                    self.nap(0.1)
                     continue
-                last_frame = taken
+                last_frame = f.seq
+                jpeg = disc_jpeg(f)  # Gemma sees the disc, not the black border
                 if confirmed != wanted:  # a new target: first ask whether it is there at all
                     tracker.reset()
                     there = self.gemma.exists(jpeg, wanted)
                     self.stats["gemma_ms"] = (time.time() - t0) * 1000
                     if getattr(self.gemma, "failed", False):
                         log.warning("target %r: Gemma didn't answer; asking again", wanted)
-                        time.sleep(1.0)
+                        self.nap(1.0)
                         continue
                     if not there:
                         self.robot.post_target(wanted, None, 0.0)
@@ -963,27 +1090,23 @@ class Eyes:
                 log.info("target %r: %s -> %s (%.0f ms)", wanted, "no answer" if failed else
                          "box %s" % [round(v, 2) for v in box] if box else "not seen", what, (time.time() - t0) * 1000)
                 if failed:
-                    time.sleep(1.0)  # busy or rate-limited: don't hammer the API
+                    self.nap(1.0)  # busy or rate-limited: don't hammer the API
             elif self.describe_every > 0 and time.time() - last_described >= self.describe_every:
                 confirmed = None
                 tracker.reset()
-                text = self.gemma.describe(jpeg)
+                text = self.gemma.describe(disc_jpeg(f))
                 if text:
                     self.robot.post_scene(text)
                     log.info("scene (%.0f ms): %s", (time.time() - t0) * 1000, text)
                 last_described = time.time()
-            else:
-                time.sleep(0.2)
-                continue
             self.stats["gemma_ms"] = (time.time() - t0) * 1000
 
     # ---- /exists: is a thing in the frame? (find asks this at every stop)
     def exists(self, name: str) -> dict:
-        with self.lock:
-            jpeg, age = self.latest, time.time() - self.latest_time
-        if not jpeg:
+        f = self.newest()
+        if f is None:
             return {"found": False, "error": "no camera frame yet"}
-        t0 = time.time()
+        t0, age = time.time(), time.time() - f.taken
         label = Detector.wanted_label(name) if self.detector else None
         if label:  # a thing with a class: the detector's word, this frame
             hits = [d for d in self.detections if Detector.matches(d["label"], label)]
@@ -992,25 +1115,18 @@ class Eyes:
                 return {"found": True, "box": best["box"], "source": "detector", "frame_age_s": round(age, 1)}
         if not self.gemma:
             return {"found": False, "source": "detector", "frame_age_s": round(age, 1)}
-        crop, _, _ = self.crop(jpeg)
-        buf = io.BytesIO()
-        crop.save(buf, "JPEG", quality=85)
-        found = self.gemma.exists(buf.getvalue(), name)
+        found = self.gemma.exists(disc_jpeg(f), name)
         return {"found": found, "source": "gemma", "frame_age_s": round(age, 1), "ms": round((time.time() - t0) * 1000)}
 
     # ---- /look
     def look(self, question: str) -> dict:
-        with self.lock:
-            jpeg, age = self.latest, time.time() - self.latest_time
-        if not jpeg:
+        f = self.newest()
+        if f is None:
             return {"answer": "", "error": "no camera frame yet"}
         if not self.gemma:
             return {"answer": "", "error": "Gemma is off (--no-gemma, or no Gemini key)"}
-        t0 = time.time()
-        crop, _, _ = self.crop(jpeg)
-        buf = io.BytesIO()
-        crop.save(buf, "JPEG", quality=85)
-        answer = self.gemma.answer(buf.getvalue(), question)
+        t0, age = time.time(), time.time() - f.taken
+        answer = self.gemma.answer(disc_jpeg(f), question)
         return {"answer": answer, "frame_age_s": round(age, 1), "ms": round((time.time() - t0) * 1000)}
 
     def serve(self, port: int) -> ThreadingHTTPServer:
@@ -1033,7 +1149,7 @@ class Eyes:
                     self._send(200, {"ok": True, "depth": eyes.depth is not None, "gemma": eyes.gemma is not None,
                                      "detector": eyes.detector is not None, "detections": eyes.detections,
                                      "state": eyes.state, "source": eyes.source,
-                                     "wanted": eyes.wanted, "freespace": eyes.summary, **eyes.stats})
+                                     "wanted": eyes.wanted, "freespace": eyes.summary, **eyes.health_stats()})
                 else:
                     self._send(404, {"error": "GET /health, POST /look or POST /exists"})
 
@@ -1096,7 +1212,11 @@ def main() -> None:
     ap.add_argument("--robot", default="http://localhost:8000", help="the robot server (through the SSH tunnel)")
     ap.add_argument("--image", help="one image instead of the robot: print the depth summary and exit")
     ap.add_argument("--look", help="with --image: a question for Gemma about it")
-    ap.add_argument("--hz", type=float, default=5.0, help="depth frames per second while the robot needs eyes (idle: one every 5 s)")
+    ap.add_argument("--hz", type=float, default=5.0, help="depth frames per second at most while the robot needs eyes (idle: one every 5 s)")
+    ap.add_argument("--detect-hz", type=float, default=DETECT_HZ,
+                    help="camera frames (and object detector runs) per second while the robot needs eyes; its own loop, not held up by depth")
+    ap.add_argument("--surface-every", type=int, default=SURFACE_EVERY,
+                    help=f"run the sidewalk segmenter on every Nth depth frame; the others reuse its answer if it is at most {SURFACE_REUSE_S:g} s older")
     ap.add_argument("--always", action="store_true", help="full rate always: no idling, no standing down for another eyes service")
     ap.add_argument("--source", default="", help="this service's name in the robot's bookkeeping (default: the hostname)")
     ap.add_argument("--port", type=int, default=8100, help="where /look is served")
@@ -1223,12 +1343,13 @@ def main() -> None:
 
     eyes = Eyes(RobotLink(a.robot), depth, gemma, hz=a.hz, describe_every=a.describe_every, advertise=a.advertise,
                 hfov_deg=a.hfov, wb=not a.no_white_balance, detector=detector, source=a.source, always=a.always,
-                surface=surface)
+                surface=surface, detect_hz=a.detect_hz, surface_every=a.surface_every)
     eyes.serve(a.port)
     log.info("serving /look on port %d (robot reaches it at %s); frames from %s", a.port, a.advertise, a.robot)
-    threading.Thread(target=eyes.gemma_loop, daemon=True).start()
+    threading.Thread(target=eyes.gemma_loop, daemon=True, name="gemma").start()
+    threading.Thread(target=eyes.depth_loop, daemon=True, name="depth").start()
     try:
-        eyes.depth_loop()
+        eyes.camera_loop()  # the main thread: SIGTERM's exit lands here, and the Hailo is let go
     except KeyboardInterrupt:
         pass
 
