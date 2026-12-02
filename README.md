@@ -75,6 +75,16 @@ By voice (or text, with `lab/chat.py`):
   stops just short of it: "We're at the chair. It's straight ahead, about 2 steps in front of you." It can't
   feel the handle yet. **Desk-tested only so far.** See [Guide mode](#guide-mode).
 
+**Only when called "Pupper"** (`lab/attention.py`). Gemini Live hears everyone near Pupper, and acted on
+bystanders' talk (an overheard "take two steps forward" walked it; "why is it dead?" stopped a route). Now a
+tool call runs only if someone said "Pupper" in the last 30 s (follow-ups like "yes, go" count), as the
+transcript writes it too: Popper, Puffer, Bopper, Copper, Papa, Pup. The robot server enforces it on every
+tool call (`POST /tools/<name>`, from the transcripts at `POST /heard`; the log says "IGNORED: not addressed
+as Pupper"), and the web app doesn't play Gemini's voice or captions for a turn nobody addressed to Pupper.
+Always allowed, whoever speaks: `stop`, `call_for_help`, `emergency_response`, `robot_status`, and answering a
+question Pupper itself asked (a road on a route). Messages from Pupper's own body are always spoken.
+`PUPPER_WAKE_WORD=off` turns the server's rule off. Tests: `python3 lab/test.py attention`.
+
 ## What's where
 
 ```
@@ -231,8 +241,8 @@ the Pi) stay quick, the Wi-Fi uplink is the bottleneck. At a venue Pupper's upli
   never gives.
 - **Collapse watch**: one frame about every 2 s to `gemini-3.5-flash-lite`, shrunk to 512 px (`MAX_PX` in
   `vision/gemini_vision.py`). "Stop watching for falls" turns it off for the session.
-- **The eyes service**: a frame every 5 s while idle, about one a second while a search or follow
-  runs, to the eyes' model through Google's API. `PUPPER_EYES_GEMMA=off ./run_pupper.sh` keeps the
+- **The eyes service**: a frame every 5 s while idle, about one a second while a search runs, to the
+  eyes' model through Google's API (only while `find` is looking for something the detector can't name). `PUPPER_EYES_GEMMA=off ./run_pupper.sh` keeps the
   detector and depth and sends nothing.
 
 To see it: `curl -s localhost:8000/camera/raw | wc -c` is one raw frame; `cat
@@ -252,6 +262,7 @@ python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one grou
 python3 lab/test.py collapse   # collapse watch (robot/test_collapse.py)
 python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world with obstacles, GPS, routes, a scripted Gemini)
 python3 lab/test.py guide      # guide mode (robot/test_guide.py: a simulated room, and the person on the handle behind Pupper)
+python3 lab/test.py eyes       # the eyes service's loops (robot/test_eyes.py: fake models; needs numpy and Pillow)
 python3 hearing/test_signal.py # the sound detector's signal chain (needs numpy and scipy)
 python3 lab/chat.py            # your prompt and tools, on a fake robot: nothing moves
 python3 lab/chat.py --show     # print every tool description as Gemini reads it, then chat
@@ -426,15 +437,37 @@ read its instructions as "stop it now", and the beep ended before anyone heard i
 "Beep so I can find you" starts it by hand (5-120 s). While it beeps, deaf mode ignores what it hears.
 
 **The eyes service** (`vision/eyes.py`). It fetches the raw camera frame the robot server serves
-(`GET /camera/raw`) and posts to it: the COCO object detector's boxes (EfficientDet-Lite0 through
-MediaPipe, 80 everyday classes: cup, bottle, cell phone, chair, backpack ...) to
-`POST /vision/detections`, and a depth summary (Depth Anything V2 Small, ONNX) to
+(`GET /camera/raw`) and posts to it: the COCO object detector's boxes (80 everyday classes: cup,
+bottle, cell phone, chair, backpack ...) to `POST /vision/detections`, and a depth summary (Depth Anything V2 Small, ONNX) to
 `POST /vision/freespace`: for five strips of the view cut by bearing, where the nearest thing
 standing on the floor meets the floor, and the fisheye's image disc. For a thing the detector has
-no class for (keys, a wallet, glasses) it asks Gemma. `robot/start.sh` starts it on the Pi (about
-1 Hz; Gemma through Google's API with the Gemini key; `PUPPER_EYES_GEMMA=off` for detector and
-depth only, `PUPPER_EYES=off` to skip it; log `/tmp/gemini-pupper/eyes.log`). `run_pupper.sh`
-installs its packages the first time.
+no class for (keys, a wallet, glasses) it asks Gemma. `robot/start.sh` starts it on the Pi (Gemma
+through Google's API with the Gemini key; `PUPPER_EYES_GEMMA=off` for detector and depth only,
+`PUPPER_EYES=off` to skip it; log `/tmp/gemini-pupper/eyes.log`). `run_pupper.sh` installs its
+packages the first time.
+
+**Its loops.** Three threads, so the slow depth model never holds up the fast detector:
+
+| Loop | What it does | Rate on the Pi (`robot/start.sh`) |
+| --- | --- | --- |
+| camera | fetches a frame, crops it to the lens disc **once** (everything else reads that crop), runs the object detector and posts the boxes | `--detect-hz 5` (the Hailo takes ~12 ms): a person stepping in front is seen within about 0.2 s |
+| depth | depth (Depth Anything V2 Small on the CPU, about a second at `--depth-size 224`) on the newest frame (never one it has done), and the sidewalk segmenter on every other depth frame (`--surface-every 2`; the frames between reuse its answer only if it is at most 1.5 s older, `SURFACE_REUSE_S`) | at most `--hz 1`; slower if the model is |
+| gemma | the thing `find` wants, through Google's API, on the newest frame; nothing (no request, no JPEG) while nothing is wanted | about one a second while searching |
+
+Each post carries the age of the frame it came from, so a slow depth post never looks fresh. While idle, every
+loop drops to one frame every 5 s. `curl localhost:8100/health` (on the Pi; reads only) shows each loop's real
+rate and time: `camera_hz`, `detect_hz`, `depth_hz`, `surface_hz`, and `frame_ms`, `detect_ms`, `depth_ms`,
+`surface_ms`. Tests: `python3 lab/test.py eyes` (fake models with real delays; needs numpy and Pillow).
+
+**The detector runs on the Hailo-8** (the AI accelerator on the Pi's PCIe slot) when it can:
+YOLOv8s (`/usr/share/hailo-models/yolov8s_h8.hef`, from the Pi's `hailo-all` package) takes about
+12 ms a frame there, against about 210 ms for EfficientDet-Lite0 through MediaPipe on the CPU, which
+is the fallback (`--detector auto`, the default; `hailo` or `cpu` to choose). It shares the chip
+through HailoRT's multi-process service (`hailort.service`) and never opens it directly. A program
+that holds the chip directly locks out everyone else, and the robot stack's own person detector
+(`hailo_detection`, for the face's eyes) does that. While it runs, the eyes service falls back to
+the CPU detector (and to none if `mediapipe` is missing). The eyes service closes the chip on every
+way out, SIGTERM included: leaving without that crashed `hailort.service` on the Pupper.
 
 **The camera.** The robot server serves two views of the same frame. `GET /camera/image` is the
 fisheye undistorted to a normal-looking 700-pixel, 220-degree view (`robot/fisheye_converter.py`,
@@ -543,6 +576,17 @@ carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collaps
 walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
 compass reading or a Maps key, and refuses a route over 2 km (probably the wrong place).
 
+**Walking like a person** (`lab/nav_intent.py`, `follow_path`). Google's steps become intentions: a direction,
+a rough length, the street, and what to do at the end ("walk south about 80 m along North-South Axis, then turn
+left onto Jane Stanford Way"). `follow_path` walks that the way a person would: along the sidewalk it sees,
+roughly in the step's direction, curving with the path, preferring the way with more sidewalk. GPS only nudges
+it back toward the route when it is more than 8 m off (`CORRECT_M`; within that it is within GPS's own error),
+and stops it at 25 m (`OFF_COURSE_M`). It hands back to the agent when the turn is close (`decision_zone_m`, a
+quarter of the step, 15-30 m), at the end of a straight-on step, when the path leads well away from the route
+(`path_diverges`), or when it is off course. For now the agent then walks the last metres to the corner with
+`follow_route`; looking for the turn with the camera (`inspect_junction`, `take_turn`) comes next. A step goes
+where Pupper faces: with sidewalk only to one side, it turns in place toward it before stepping.
+
 **Turn-by-turn narration** (`lab/nav_narration.py`). While it walks, Pupper tells the person what is coming,
 in their steps (about 0.75 m each, rounded): "Let's go. Head north on Lomita Mall. Then in about 80 steps, turn
 left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there so you can check for
@@ -560,6 +604,8 @@ minute on a long stretch), `normal` (no reminders), `quiet` (turns, roads and ar
 the planner reads it every tick), "talk less" / "more detail" (`quieter` / `more_detail`), and "where are we?"
 (`status`: "We're on Lomita Mall, heading north. In about 40 steps we turn right onto Panama Mall. About 70
 steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robot/start.sh` doesn't).
+
+**Turning the sidewalk model off.** `PUPPER_SIDEWALK=off robot/start.sh` starts the eyes service without the sidewalk segmenter (`--no-surface`) and turns navigation's sidewalk rule off (`PUPPER_SIDEWALK_ONLY=off`): walks then keep to the route by GPS and steer around obstacles, but don't know sidewalk from grass.
 
 **Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
 (its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
@@ -600,11 +646,15 @@ speed and turn limits are unchanged.
 
 `curl localhost:8000/gps` shows the fix, its age, the source's state, the compass heading and the route.
 
-**Which way it faces: the IMU's compass.** The IMU (a BNO08x) runs its magnetometer-fused rotation
-vector, so its yaw is a compass. `robot/imu_heading.py` measured it (lying down and standing, against an
-iPhone's compass): yaw -44 deg faces north and every direction was within about 10 deg. That is
-`NORTH_YAW_DEG`; to change it without editing code, put `{"north_yaw_deg": <yaw facing north>}` in
-`~/.config/gemini-pupper/heading.json`. If Pupper drifts off the line in one direction, re-measure it.
+**Which way it faces: the IMU's compass, calibrated facing north at start-up.** The IMU's yaw is not fixed to
+north across boots: north read yaw -44 deg one day and +149 deg after a later boot (measured on the robot), so a
+saved offset sent Pupper nearly the opposite way. So **start Pupper facing north** (by a phone's compass): when
+the robot server starts it waits for the IMU, averages the yaw over a second and takes that as north
+(`calibrate_north_at_start` in `lab/navigation.py`; the server log says "compass: calibrated at start-up").
+Recalibrate any time with Pupper facing north: say "you're facing north" (`navigation(action="facing_north")`)
+or `curl -X POST localhost:8000/gps/facing_north`. `GET /gps` shows `north_yaw_deg` and `north_source`.
+`PUPPER_NORTH_AT_START=off` keeps the saved north instead (`~/.config/gemini-pupper/heading.json`, else
+`NORTH_YAW_DEG`). Clockwise still lowers the yaw (the IMU's mounting), so one offset is all it needs.
 
 **The Google Maps key.** Not the Gemini key: a Google Cloud project with billing on and the Routes API
 enabled (Google's monthly free usage covers testing). Put the key in

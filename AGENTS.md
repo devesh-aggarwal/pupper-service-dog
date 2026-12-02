@@ -51,7 +51,7 @@ team's own Lab 6 policy.
 | `lab/deaf_mode.py` | deaf mode: the `deaf_mode` tool, the urgent-sound list, the event bus and the red alert screen |
 | `hearing/` | the sound detector deaf mode uses: the meter, the detector and YAMNet |
 | `lab/blind_mode.py`, `lab/vision.py`, `lab/fisheye_geom.py`, `lab/debug_view.py` | blind mode: the `find` and `beacon` tools, the senses and the obstacle rule `find` walks by, Lab 5's lens model, and what the debug page (`GET /debug`) shows |
-| `vision/eyes.py` | blind mode's eyes service: the object detector, depth and Gemma, posting to the robot server |
+| `vision/eyes.py` | blind mode's eyes service: the object detector, depth and Gemma, posting to the robot server. Three loops on their own threads (camera + detector, depth + segmenter, Gemma); tests `python3 lab/test.py eyes` |
 | `lab/collapse_watch.py`, `vision/` | collapse watch (on by default): someone collapsed in view -> walk up, "Fall detected! Is everything alright? Do you want me to call your emergency contact?", then wait for the answer; "yes, call" -> siren, then "calling your emergency contact" (only said: nothing is ever called) |
 | `lab/nav_agent.py`, `lab/navigation.py` | navigation: `navigate` and `navigation`. A navigator agent (Gemini function calling, or `RuleBrain`) plans on Google's walking route; a local planner steers around obstacles; a safety supervisor (limits, obstacle stop, geofence, stairs, the road gate) sits below. `navigation.py` is GPS (NMEA or `POST /gps`), the IMU's compass and the routes; tests `python3 lab/test.py nav` |
 | `lab/guide_mode.py` | guide mode: `guide` and `guiding`. Lead a person holding the rigid handle to a thing in the room: blind mode's tracking, navigation's planner with room for the person, the never-under-a-table rule; tests `python3 lab/test.py guide` |
@@ -103,8 +103,9 @@ robot, so it falls under safety rule 1: only with an OK from the person at the r
   written. Groups: `todo1` ... `todo11`, `part1` ... `part7`, `robot`,
   `deaf` (deaf mode, `robot/test_deaf_mode.py`), `blind` (blind mode,
   `robot/test_blind_mode.py`; one of its groups: `python3 lab/test.py blind find`),
-  `collapse` (collapse watch, `robot/test_collapse.py`), `nav` (`robot/test_navigation.py`) and
-  `guide` (guide mode, `robot/test_guide.py`).
+  `collapse` (collapse watch, `robot/test_collapse.py`), `nav` (`robot/test_navigation.py`),
+  `guide` (guide mode, `robot/test_guide.py`), `attention` (the wake word, `robot/test_attention.py`) and
+  `eyes` (the eyes service's loops, `robot/test_eyes.py`; needs numpy and Pillow).
 - `python3 hearing/test_signal.py` (needs numpy and scipy): the sound detector.
 - `python3 lab/chat.py`: talk to Gemini in text with the prompt and tools, on
   the fake robot (nothing moves). It shows each tool call, the reply Gemini

@@ -36,6 +36,7 @@ from fisheye_converter import equirect_height, fisheye_to_equirectangular, load_
 from robot_api import LIMITS, Robot
 
 behaviors = gemini_tools.load_lab()  # lab/: every tool, and the behaviors they call
+import attention  # noqa: E402  lab/attention.py: act only when addressed as "Pupper" (lab/ is on the path now)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("server")
@@ -134,6 +135,7 @@ async def lifespan(app: FastAPI):
     tools.gemini_view = undistort_jpeg  # collapse watch's camera check sees what Gemini Live sees
     tasks = [asyncio.create_task(detections.run()), asyncio.create_task(behaviors.watch_for_collapse(tools))]
     log.info("navigation: %s", behaviors.start_gps())  # NMEA from a USB receiver or GPS2IP ($PUPPER_GPS)
+    tasks.append(asyncio.create_task(log_result(behaviors.calibrate_north_at_start(tools))))  # starts facing north
     yield
     for task in tasks:
         task.cancel()
@@ -202,6 +204,16 @@ def tool_list():
 
 @app.post("/tools/{name}")
 async def tool_call(name: str, args: dict = Body(default={})):
+    waiting = bool(behaviors.nav.ROUTE.get("question")) and not behaviors.nav.ROUTE.get("running")
+    if not attention.allowed(name, args, waiting_on_person=waiting):
+        # The transcript can arrive just after the call it led to: give it a moment.
+        end = asyncio.get_event_loop().time() + attention.WAIT_FOR_WORDS_S
+        while asyncio.get_event_loop().time() < end and not attention.allowed(name, args, waiting_on_person=waiting):
+            await asyncio.sleep(0.1)
+    if not attention.allowed(name, args, waiting_on_person=waiting):
+        log.info("tool %s(%s) -> IGNORED: not addressed as Pupper (last heard: %r)", name, args,
+                 attention.STATE["last_words"][:80])
+        return {"success": False, "message": attention.REFUSED}
     res = await gemini_tools.call(T(), name, args)
     log.info("tool %s(%s) -> %s: %s", name, args, "ok" if res.ok else "FAILED", res.message)
     return res.as_dict()
@@ -527,6 +539,18 @@ class GpsIn(BaseModel):
     source: str = "post"
 
 
+async def log_result(coro) -> None:
+    log.info("%s", await coro)
+
+
+@app.post("/gps/facing_north")
+async def gps_facing_north():
+    """Pupper is facing north now: take the IMU's yaw as north (the compass navigation steers by). Moves nothing."""
+    yaw = await behaviors.calibrate_north(T(), "told it is facing north")
+    return {"success": yaw is not None,
+            "message": f"north is yaw {yaw:+.1f} deg" if yaw is not None else "no IMU readings: is the robot stack running?"}
+
+
 @app.get("/gps")
 def gps():
     """Navigation's GPS fix, compass heading and route (lab/navigation.py). Moves nothing."""
@@ -543,7 +567,8 @@ def gps_post(req: GpsIn):
 @app.post("/heard")
 def heard(text: str = Body(..., embed=True)):
     """What Gemini heard the person say (the app's input transcript), for the live log. Moves nothing."""
-    log.info("heard %r", text[:300])
+    named = attention.heard(text)
+    log.info("heard %r%s", text[:300], " (addressed)" if named else "")
     return {"success": True}
 
 
