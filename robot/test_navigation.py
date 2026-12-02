@@ -1644,7 +1644,143 @@ async def crossing_tests() -> None:
     agent.ASK_TRAFFIC = orig_ask
 
 
+async def haptic_tests() -> None:
+    print("Navigation: the haptic leash (cues felt in the handle)")
+    import haptic_leash as hl
+
+    check("the tests never buzz the real leash (PUPPER_LEASH=off: cues are only recorded)", not agent.HAPTIC.sender.on)
+    side = hl.turn_side
+    check("turn side from Google's maneuver: left, right, slight/sharp/fork too; straight on is no cue",
+          [side({"maneuver": m}) for m in ("TURN_LEFT", "TURN_SLIGHT_RIGHT", "FORK_LEFT", "TURN_SHARP_RIGHT",
+                                            "STRAIGHT", "DEPART", "NAME_CHANGE")]
+          == ["left", "right", "left", "right", None, None, None])
+    check("... and from the words when there is no maneuver ('Turn left onto ...', but not 'the left sidewalk')",
+          side({"instruction": "Turn left onto Serra St"}) == "left" and side({"instruction": "Keep right"}) == "right"
+          and side({"instruction": "Head north on the left sidewalk"}) is None)
+
+    class Rec:  # a Sender that only records
+        def __init__(self):
+            self.history = []
+
+        def cue(self, name):
+            self.history.append(name)
+
+    h = hl.NavHaptics(Rec())
+    for t in (0.0, 0.3, 0.6):  # something in the way for a moment: no buzz
+        h.obstacle(True, False, t)
+    h.obstacle(False, True, 0.7)
+    check("something in the way for under a second: no cue", h.sender.history == [], str(h.sender.history))
+    for t in (1.0, 1.5, 2.0, 2.5):
+        h.obstacle(True, False, t)
+    check("in the way for a second: STOP, once", h.sender.history == ["stop"], str(h.sender.history))
+    h.obstacle(False, False, 3.0)  # the way is open but it isn't walking yet: still waiting
+    h.obstacle(False, True, 3.2)
+    h.obstacle(True, False, 3.6)  # in the way again before a second of walking: no GO, no second STOP
+    h.obstacle(False, True, 4.0)
+    h.obstacle(False, True, 4.5)
+    check("open again, but walking for under a second (or blocked again meanwhile): no GO yet",
+          h.sender.history == ["stop"], str(h.sender.history))
+    h.obstacle(False, True, 5.0)
+    check("walking with the way open for a second: GO", h.sender.history == ["stop", "go"], str(h.sender.history))
+    h = hl.NavHaptics(Rec())
+    h.obstacle(True, False, 0.0)  # stopped by something in the way, then turning in place: the view ahead opens
+    for t in (0.4, 0.8, 1.2):
+        h.obstacle(False, False, t)
+    check("stopped by something, then turning in place to find a way: still STOP after a second",
+          h.sender.history == ["stop"], str(h.sender.history))
+    h = hl.NavHaptics(Rec())
+    for t in (0.0, 1.0, 2.0):  # turning in place at a corner, nothing in the way: no STOP
+        h.obstacle(False, False, t)
+    check("turning in place at a corner (nothing in the way): no cue", h.sender.history == [], str(h.sender.history))
+    h = hl.NavHaptics(Rec())
+    step = {"maneuver": "TURN_RIGHT", "instruction": "Turn right"}
+    h.turn(step), h.turn(step), h.turn({"maneuver": "STRAIGHT"}), h.arrived(), h.arrived()
+    check("a turn is felt once per step, straight on not at all, and ARRIVED once", h.sender.history == ["right", "arrived"],
+          str(h.sender.history))
+    h = hl.NavHaptics(Rec())
+    h.road_wait()
+    for t in (0.0, 1.0, 2.0, 3.0):  # the person said go (Pupper couldn't tell): it walks on, no GO buzz
+        h.obstacle(False, True, t)
+    for t in (4.0, 5.0, 6.0):  # ... and a later obstacle still gets its STOP
+        h.obstacle(True, False, t)
+    check("a road the person gave the go-ahead for: no GO (their call); later obstacles still get STOP",
+          h.sender.history == ["stop", "stop"], str(h.sender.history))
+
+    sent, gate = [], __import__("threading").Event()
+
+    class Leash:  # a leash that is slow to answer its first cue
+        def send(self, cmd):
+            if not sent:
+                gate.wait(2.0)
+            sent.append(cmd)
+            return "OK " + cmd
+
+    s = hl.Sender(Leash())
+    s.on = True
+    s.cue("left")
+    await _real_sleep(0.05)  # LEFT is being sent; RIGHT and GO wait behind it
+    s.cue("right"), s.cue("go"), s.cue("stop")
+    gate.set()
+    for _ in range(100):
+        if len(sent) >= 2:
+            break
+        _real_sleep(0.01)
+    _real_sleep(0.05)
+    check("STOP jumps the queue: cues still waiting are dropped, STOP goes next", sent == ["LEFT", "STOP"], str(sent))
+
+    def felt() -> list[str]:
+        return agent.HAPTIC.sender.history
+
+    # A walk: north 60 m, left 20 m. LEFT at the corner, then ARRIVED at the end, each once.
+    rig, w = fresh(route(("north", 60, "Head north on Lomita Mall"), ("west", 20, "Turn left onto the path")), heading=0.0)
+    felt().clear()
+    where: list[tuple[str, float, float]] = []
+    orig_cue = agent.HAPTIC.sender.cue
+    agent.HAPTIC.sender.cue = lambda name: (where.append((name, w.x, w.y)), orig_cue(name))
+    await rig.call("navigate", destination="Green Library")
+    w.advance()
+    agent.HAPTIC.sender.cue = orig_cue
+    check("a walk with a left turn: LEFT, then ARRIVED, each once", felt() == ["left", "arrived"], str(felt()))
+    check("... LEFT at the corner, ARRIVED at the end", len(where) == 2 and math.hypot(where[0][1], where[0][2] - 60) <= 6
+          and math.hypot(where[1][1] + 20, where[1][2] - 60) <= agent.ARRIVE_M + 1.0,
+          str([(n, round(x, 1), round(y, 1)) for n, x, y in where]))
+    rig.close()
+
+    # A road: STOP as it stops to check for traffic, GO when it saw the road clear (after the turn onto it).
+    rig, w = fresh(route(("north", 20, "Head north"), ("west", 12, "Turn left onto Serra St")), heading=0.0)
+    orig_ask = agent.ASK_TRAFFIC
+    traffic(rig, w, [CARS] * 2 + [CLEAR])
+    felt().clear()
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    agent.ASK_TRAFFIC = orig_ask
+    check("a road: LEFT, STOP at the road, GO once it is clear, ARRIVED", felt() == ["left", "stop", "go", "arrived"],
+          str(felt()))
+    rig.close()
+
+    # A wall across the way: STOP as it stands at the wall (turning in place to find a way around counts as
+    # standing). Feeling its way along the wall it walks a few seconds, then stands again: GO and STOP, each
+    # true when felt, alternating, and never a flurry.
+    fetch = lambda k, lat, lon, dest: route(("north", 30, "Head north"))  # noqa: E731
+    rig, w = fresh(fetch, heading=0.0, obstacles=wall(10.0, -30.0, 30.0))
+    felt().clear()
+    when: list[tuple[str, float, float]] = []
+    orig_cue = agent.HAPTIC.sender.cue
+    agent.HAPTIC.sender.cue = lambda name: (when.append((name, rig.clock.monotonic(), w.y)), orig_cue(name))
+    await rig.call("navigate", destination="the cafe")
+    await walk_until_idle(rig, w)
+    agent.HAPTIC.sender.cue = orig_cue
+    check("something in the way: STOP first, at the wall", felt()[:1] == ["stop"] and when and when[0][2] > 8.0,
+          str([(n, round(y, 1)) for n, _, y in when]))
+    check("... then STOP and GO alternate (never twice the same), at least 5 s apart (no flurry in the handle)",
+          all(a[0] != b[0] and b[1] - a[1] >= 5.0 for a, b in zip(when, when[1:])),
+          str([(n, round(t, 1)) for n, t, _ in when]))
+    await rig.call("navigation", action="stop")
+    rig.close()
+
+
 async def main() -> int:
+    await haptic_tests()
     await unit_tests()
     await tool_tests()
     await agent_tests()

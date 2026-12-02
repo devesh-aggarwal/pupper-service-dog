@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import sys
 import tempfile
@@ -34,6 +35,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+# The tests never buzz the real haptic leash, even when it is plugged in: its cues are only recorded
+# (lab/haptic_leash.py, nav_agent.HAPTIC.sender.history).
+os.environ["PUPPER_LEASH"] = "off"
 
 
 # ----------------------------------------------------------------------------- fake ROS
