@@ -54,6 +54,7 @@ team's own Lab 6 policy.
 | `vision/eyes.py` | blind mode's eyes service: the object detector, depth and Gemma, posting to the robot server |
 | `lab/collapse_watch.py`, `vision/` | collapse watch (on by default): someone collapsed in view -> walk up, "Fall detected! Is everything alright? Do you want me to call your emergency contact?", then wait for the answer; "yes, call" -> siren, then "calling your emergency contact" (only said: nothing is ever called) |
 | `lab/nav_agent.py`, `lab/navigation.py` | navigation: `navigate` and `navigation`. A navigator agent (Gemini function calling, or `RuleBrain`) plans on Google's walking route; a local planner steers around obstacles; a safety supervisor (limits, obstacle stop, geofence, stairs, the road gate) sits below. `navigation.py` is GPS (NMEA or `POST /gps`), the IMU's compass and the routes; tests `python3 lab/test.py nav` |
+| `lab/guide_mode.py` | guide mode: `guide` and `guiding`. Lead a person holding the rigid handle to a thing in the room: blind mode's tracking, navigation's planner with room for the person, the never-under-a-table rule; tests `python3 lab/test.py guide` |
 | `robot/` | the Robot API, the tool registry, the robot server, the tests, the launch files and scripts |
 | `web/` | the web app (TypeScript): the face, the debug view and the Gemini Live client |
 | `tricks/` | one folder per trick (`policy.json` + `trick.yaml`; `robot/tricks.py` lists the fields) |
@@ -101,8 +102,9 @@ robot, so it falls under safety rule 1: only with an OK from the person at the r
   change in `lab/` or `robot/`. It checks what the tools do, not how they are
   written. Groups: `todo1` ... `todo11`, `part1` ... `part7`, `robot`,
   `deaf` (deaf mode, `robot/test_deaf_mode.py`), `blind` (blind mode,
-  `robot/test_blind_mode.py`; one of its groups: `python3 lab/test.py blind find`) and
-  `collapse` (collapse watch, `robot/test_collapse.py`).
+  `robot/test_blind_mode.py`; one of its groups: `python3 lab/test.py blind find`),
+  `collapse` (collapse watch, `robot/test_collapse.py`), `nav` (`robot/test_navigation.py`) and
+  `guide` (guide mode, `robot/test_guide.py`).
 - `python3 hearing/test_signal.py` (needs numpy and scipy): the sound detector.
 - `python3 lab/chat.py`: talk to Gemini in text with the prompt and tools, on
   the fake robot (nothing moves). It shows each tool call, the reply Gemini
