@@ -243,27 +243,69 @@ ROUTES_FIELDS = ("routes.distanceMeters,routes.duration,routes.legs.steps.distan
                  "routes.legs.steps.polyline.encodedPolyline,routes.legs.steps.navigationInstruction")
 
 
-def google_route(key: str, lat: float, lon: float, destination: str) -> dict:
-    """Ask the Routes API for a walking route. {"distance_m", "duration_s", "steps": [{"instruction",
-    "maneuver", "distance_m", "points"}]}. Raises ValueError with a reason Gemini can say."""
-    body = {"origin": {"location": {"latLng": {"latitude": lat, "longitude": lon}}},
-            "destination": {"address": destination}, "travelMode": "WALK", "languageCode": "en-US", "units": "METRIC"}
-    req = urllib.request.Request(ROUTES_URL, data=json.dumps(body).encode(), method="POST", headers={
-        "Content-Type": "application/json", "X-Goog-Api-Key": key, "X-Goog-FieldMask": ROUTES_FIELDS})
+PLACES_URL = "https://places.googleapis.com/v1/places:searchText"
+PLACES_NEAR_M = 3000.0  # the place lookup prefers results this close to where Pupper is (campus, not a namesake)
+
+
+def _post_google(url: str, key: str, fields: str, body: dict, api: str) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
+        "Content-Type": "application/json", "X-Goog-Api-Key": key, "X-Goog-FieldMask": fields})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode())
+            return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         try:
             why = json.loads(e.read().decode()).get("error", {}).get("message", "")
         except ValueError:
             why = ""
-        raise ValueError(f"Google's Routes API said {e.code}: {why or e.reason}") from e
+        raise ValueError(f"Google's {api} said {e.code}: {why or e.reason}") from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise ValueError(f"couldn't reach Google's Routes API ({e}); is there internet?") from e
-    routes = data.get("routes") or []
+        raise ValueError(f"couldn't reach Google's {api} ({e}); is there internet?") from e
+
+
+def find_place(key: str, lat: float, lon: float, name: str) -> dict | None:
+    """Google Places text search for a name, preferring places near (lat, lon): {"name", "lat", "lon",
+    "address"}, or None if it finds nothing. Campus building names ("Shriram Center", "Huang Engineering Quad")
+    that the Routes API can't route to as an address are found this way. Raises ValueError (e.g. the key
+    doesn't have the Places API (New) enabled)."""
+    data = _post_google(PLACES_URL, key, "places.displayName,places.location,places.formattedAddress",
+                        {"textQuery": name, "maxResultCount": 1, "locationBias": {"circle": {
+                            "center": {"latitude": lat, "longitude": lon}, "radius": PLACES_NEAR_M}}}, "Places API")
+    places = data.get("places") or []
+    if not places or "location" not in places[0]:
+        return None
+    p = places[0]
+    return {"name": (p.get("displayName") or {}).get("text", name), "lat": p["location"]["latitude"],
+            "lon": p["location"]["longitude"], "address": p.get("formattedAddress", "")}
+
+
+def _routes(key: str, lat: float, lon: float, destination: dict) -> list:
+    body = {"origin": {"location": {"latLng": {"latitude": lat, "longitude": lon}}},
+            "destination": destination, "travelMode": "WALK", "languageCode": "en-US", "units": "METRIC"}
+    return _post_google(ROUTES_URL, key, ROUTES_FIELDS, body, "Routes API").get("routes") or []
+
+
+def google_route(key: str, lat: float, lon: float, destination: str) -> dict:
+    """Ask the Routes API for a walking route. {"distance_m", "duration_s", "steps": [{"instruction",
+    "maneuver", "distance_m", "points"}], "place"?}. A name it can't route to as an address is looked up as a
+    place near Pupper first (find_place), then routed to by its position ("place" says what was found).
+    Raises ValueError with a reason Gemini can say."""
+    place = None
+    try:
+        routes = _routes(key, lat, lon, {"address": destination})
+    except ValueError:
+        routes = []
     if not routes:
-        raise ValueError(f"Google found no walking route to '{destination}'")
+        try:
+            place = find_place(key, lat, lon, destination)
+        except ValueError as e:
+            raise ValueError(f"Google found no walking route to '{destination}' as an address, and the place lookup"
+                             f" failed ({e})") from e
+        if place is None:
+            raise ValueError(f"Google found no walking route to '{destination}', and no place by that name nearby")
+        routes = _routes(key, lat, lon, {"location": {"latLng": {"latitude": place["lat"], "longitude": place["lon"]}}})
+        if not routes:
+            raise ValueError(f"Google found {place['name']} but no walking route to it")
     route = routes[0]
     steps = []
     for leg in route.get("legs", []):
@@ -278,8 +320,11 @@ def google_route(key: str, lat: float, lon: float, destination: str) -> dict:
     if not steps:
         raise ValueError(f"Google's route to '{destination}' had no steps")
     dur = str(route.get("duration", "0s")).rstrip("s")
-    return {"distance_m": float(route.get("distanceMeters", sum(s["distance_m"] for s in steps))),
-            "duration_s": float(dur) if dur.replace(".", "", 1).isdigit() else 0.0, "steps": steps}
+    out = {"distance_m": float(route.get("distanceMeters", sum(s["distance_m"] for s in steps))),
+           "duration_s": float(dur) if dur.replace(".", "", 1).isdigit() else 0.0, "steps": steps}
+    if place is not None:
+        out["place"] = place
+    return out
 
 
 FETCH_ROUTE = google_route  # the desk tests put a fake here

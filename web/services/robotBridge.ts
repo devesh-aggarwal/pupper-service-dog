@@ -139,9 +139,9 @@ class RobotBridge {
     return this.request('/system/mode', 'GET');
   }
 
-  /** What Gemini heard the person say, for the robot server's log (nothing moves). */
-  async logHeard(text: string) {
-    return this.request('/heard', 'POST', { text });
+  /** What Gemini heard, for the robot server's log and wake word (nothing moves). own: Pupper's own voice, heard back. */
+  async logHeard(text: string, own = false) {
+    return this.request('/heard', 'POST', { text, own });
   }
 
   async setFollowMode(enabled: boolean) {

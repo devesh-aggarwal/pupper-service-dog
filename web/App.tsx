@@ -156,11 +156,15 @@ const App: React.FC = () => {
     const events = new RobotEvents(bridge, e => {
       if (e.display) showDisplay(e.display);
       else if (e.kind === 'sound_end' || e.kind === 'emergency_end') showDisplay(null);
-      if (e.display?.say) speak(e.display.say);  // collapse watch: "Fall detected! Is everything alright?..." out loud
+      if (e.display?.say) {  // collapse watch: "Fall detected! Is everything alright?..." out loud
+        geminiRef.current?.noteOwnWords(e.display.say);
+        speak(e.display.say);
+      }
       // The navigator's turn-by-turn cues ("In about 40 steps, turn left"): said in the browser's own voice
       // once Gemini stops talking, and captioned for a few seconds (for someone who can't hear them).
       const say = typeof e.data?.say === 'string' ? (e.data.say as string) : '';
       if (say) {
+        geminiRef.current?.noteOwnWords(say);  // its echo through the microphone isn't a person talking
         speakWhenQuiet(say, String(e.data?.priority ?? 'info'), () => geminiRef.current?.isSpeaking() ?? false);
         setCaption(say);
         setTimeout(() => setCaption(c => (c === say ? null : c)), 6000);

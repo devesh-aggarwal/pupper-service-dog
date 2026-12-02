@@ -134,7 +134,7 @@ def update_freespace(strips: list, mode: str = "relative", eyes_url: str = "", c
                           "near_frac": None if near is None else max(0.0, min(1.0, float(near))),
                           "nearness": None if nearness is None else max(0.0, min(1.0, float(nearness))),
                           **{k: None if st.get(k) is None else max(0.0, min(1.0, float(st[k])))
-                             for k in ("sidewalk_frac", "road_frac")}})
+                             for k in ("sidewalk_frac", "road_frac", "grass_frac", "grass_near_frac")}})
         except (KeyError, TypeError, ValueError):
             continue
     try:
@@ -198,11 +198,18 @@ def camera_height_m(robot) -> float:
 
 
 # ============================================================ the depth sense
-def fresh_freespace() -> list[dict] | None:
-    """The strips if the depth summary is recent, else None (no depth sense: no rule applies)."""
-    if time.time() - FREESPACE["time"] > FREESPACE_FRESH_S:
+def fresh_freespace(max_age_s: float = FREESPACE_FRESH_S) -> list[dict] | None:
+    """The strips if the depth summary is recent (its frame at most max_age_s old), else None (no depth
+    sense: no rule applies)."""
+    if time.time() - FREESPACE["time"] > max_age_s:
         return None
     return FREESPACE["strips"]
+
+
+def freespace_age() -> float:
+    """How old the latest depth summary's frame is, seconds (inf: none yet). At walking pace this is how far
+    behind the depth sense is: 1 s old at 1 m/s is a metre walked since that look."""
+    return time.time() - FREESPACE["time"] if FREESPACE["time"] else float("inf")
 
 
 def strip_blocked(st: dict) -> str | None:
@@ -270,6 +277,23 @@ def sidewalk_seen() -> bool | None:
     if fr is None:
         return None
     return any(f >= SIDEWALK_MIN for n, f in fr.items() if n in AHEAD)
+
+
+# ---- grass: navigation never walks onto it (every other surface is fine)
+# The segmenter's strips also say how much of the ground ahead is grass (green terrain or vegetation):
+# grass_near_frac for 0.3-1 m ahead of the feet, grass_frac for 1-3 m. No numbers: the rule stands aside.
+GRASS_MIN = 0.4  # a strip whose band is at least this much grass counts as grass that way
+
+
+def grass_strips() -> dict[str, dict[str, float]] | None:
+    """{strip: {"feet": grass_near_frac, "ahead": grass_frac}} from the latest fresh summary (a band with no
+    number is left out), or None when there is no grass data at all."""
+    out = {}
+    for st in fresh_freespace() or []:
+        g = {k: st[f] for k, f in (("feet", "grass_near_frac"), ("ahead", "grass_frac")) if st.get(f) is not None}
+        if g:
+            out[st["name"]] = g
+    return out or None
 
 
 # ============================================================ the detector

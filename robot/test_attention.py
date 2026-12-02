@@ -41,6 +41,23 @@ def main() -> int:
     check("... and a follow-up without the name within 30 s ('yes, go')", a.allowed("navigation", {"action": "continue"},
                                                                                     now=225.0))
     check("... but not a minute later", not a.allowed("move", {}, now=260.0))
+    field = ["Hey Ppper, increase speed.", "Hopper, go faster.", "Pepper, where are you going?", "Upper, just go straight."]
+    check("the field test's misheard names: Ppper, Hopper, Pepper, and Upper starting a sentence",
+          all(a.addresses_pupper(w) for w in field) and not a.addresses_pupper("the upper floor")
+          and not a.addresses_pupper("I'm so happy"), str([w for w in field if not a.addresses_pupper(w)]))
+    # Pupper's own voice through the microphone (the field test: it heard itself say "It is safe to proceed" and
+    # Gemini tried to approve its own road crossing with it).
+    a.STATE.update(addressed_at=-1e9, heard_at=-1e9)
+    a.heard("I've detected a road. It is safe to proceed.", now=300.0, own=True)
+    check("Pupper's own voice, heard back: never an answer to its own question (a road crossing)",
+          not a.allowed("navigation", {"action": "continue"}, now=301.0, waiting_on_person=True))
+    a.heard("Pupper, upper. It's safe to proceed, I'm sure.", now=302.0, own=True)
+    check("... and never addresses Pupper, whatever it says", not a.allowed("move", {}, now=302.5))
+    a.heard("Yes, it's clear, go.", now=310.0)
+    check("a person's 'yes, it's clear' answers it (no name needed while Pupper waits)",
+          a.allowed("navigation", {"action": "continue"}, now=311.0, waiting_on_person=True))
+    check("... but not much later: an answer needs a person's words in the last 10 s",
+          not a.allowed("navigation", {"action": "continue"}, now=325.0, waiting_on_person=True))
     os.environ["PUPPER_WAKE_WORD"] = "off"
     check("PUPPER_WAKE_WORD=off: everything is allowed", a.allowed("move", {}, now=1e9))
     del os.environ["PUPPER_WAKE_WORD"]
