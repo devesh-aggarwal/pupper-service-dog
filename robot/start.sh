@@ -30,6 +30,10 @@ ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/in
 # Walks stop only for things the detector names (a person, a chair): the depth sense saw obstacles on
 # clear floor (lab/vision.py, USE_DEPTH). PUPPER_DEPTH_OBSTACLES=on robot/start.sh brings it back.
 export PUPPER_DEPTH_OBSTACLES=${PUPPER_DEPTH_OBSTACLES:-off}
+# Navigation's sidewalk segmenter: PUPPER_SIDEWALK=off skips it (the eyes service doesn't load it, and
+# navigation's sidewalk rule is off: PUPPER_SIDEWALK_ONLY=off).
+SURFACE="--fetch-surface-model"
+if [ "${PUPPER_SIDEWALK:-on}" = "off" ]; then SURFACE="--no-surface"; export PUPPER_SIDEWALK_ONLY=off; fi
 
 [ -f "$REPO/web/dist/index.html" ] || { echo "Missing $REPO/web/dist: run robot/setup.sh first (it builds the web app)"; exit 1; }
 if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then
@@ -60,7 +64,7 @@ curl -s -o /dev/null localhost:8000/health || { echo "robot server did not start
 pkill -f "[v]ision/eyes.py" 2>/dev/null
 GEMMA="--no-gemma"; [ "${PUPPER_EYES_GEMMA:-on}" != "off" ] && [ -s "$KEY_FILE" ] && GEMMA="--gemma-api-key-file $KEY_FILE"
 if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL" 2>/dev/null; then
-  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --depth-size 224 --fetch-depth-model --fetch-detector-model --fetch-surface-model \
+  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --depth-size 224 --fetch-depth-model --fetch-detector-model $SURFACE \
     > $LOG/eyes.log 2>&1 < /dev/null &
   for i in $(seq 1 20); do curl -s -o /dev/null localhost:8100/health && break; sleep 1; done
   curl -s -o /dev/null localhost:8100/health && echo "      eyes: detector + depth on the Pi (log $LOG/eyes.log)" \

@@ -574,6 +574,8 @@ the planner reads it every tick), "talk less" / "more detail" (`quieter` / `more
 (`status`: "We're on Lomita Mall, heading north. In about 40 steps we turn right onto Panama Mall. About 70
 steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robot/start.sh` doesn't).
 
+**Turning the sidewalk model off.** `PUPPER_SIDEWALK=off robot/start.sh` starts the eyes service without the sidewalk segmenter (`--no-surface`) and turns navigation's sidewalk rule off (`PUPPER_SIDEWALK_ONLY=off`): walks then keep to the route by GPS and steer around obstacles, but don't know sidewalk from grass.
+
 **Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
 (its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
 local planner still steers by the depth sense either way, but nothing unnamed (a pole, a bollard, a curb)
