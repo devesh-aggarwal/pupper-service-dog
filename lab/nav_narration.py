@@ -154,7 +154,7 @@ class Narrator:
                 self.say(f"Arriving {steps_phrase(to_end)}", "turn")
         else:
             nxt = steps[i + 1]
-            gate = " I'll stop there so you can check for traffic" if self.needs_ok(nxt) else ""
+            gate = " I'll stop there and check for traffic" if self.needs_ok(nxt) else ""
             for key, at, margin in (("far", FAR_M, 5.0), ("near", NEAR_M, 4.0)):
                 if to_end <= at and start > at + margin and (i, key) not in self.done:
                     self.done.add((i, key))
@@ -221,8 +221,8 @@ class Narrator:
         self.say(words if words.startswith(("continue", "keep")) else f"{words} now", "turn")
 
     def on_gate(self, step: dict) -> None:
-        street = street_of(step)
-        self.say(f"We're at {street or 'a road'}. Check for traffic, and tell me when it's safe to cross.", "turn")
+        """Pupper's own traffic check couldn't tell (nav_agent.crossing_gate says the rest itself)."""
+        self.say("I can't make sure the road is clear. Check for traffic, and tell me when it's safe to cross.", "turn")
 
     def on_detour(self, bearing_deg: float) -> None:
         if self.at_least("normal"):
