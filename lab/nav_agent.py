@@ -1072,6 +1072,11 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
                 " (that's my fastest for guiding)" if k == len(SPEED_LEVELS) - 1 and action == "faster" else "")
         return Result(True, f"walking {'slower' if action == 'slower' else 'faster'} now, at {SPEED_LEVELS[k]:g} m/s{edge}."
                             " Confirm in a few words")
+    if action == "facing_north":  # "you're facing north now": the compass is set from here (moves nothing)
+        yaw = await nav.calibrate_north(robot, "the person said it faces north")
+        if yaw is None:
+            return Result(False, "I can't set my compass: my IMU isn't reporting (is the robot stack running?)")
+        return Result(True, "compass set: I'm facing north now. Confirm in a few words")
     if action in ("quieter", "more_detail"):
         level = AGENT.get("level", nav_narration.DEFAULT_LEVEL)
         k = nav_narration.LEVELS.index(level) + (-1 if action == "quieter" else 1)
@@ -1142,9 +1147,12 @@ async def navigate_tool(robot: Robot, destination: str) -> Result:
     "The navigation in progress. 'continue': go on after you asked the person something; pass their answer as"
     " reply (for a road: only once they say it is safe). 'skip': they carried you past a step (stairs). 'status':"
     " 'where are we?', 'how far is it?': gives a sentence to say. 'slower' / 'faster': walking speed (works while"
-    " walking). 'quieter' / 'more_detail': how much you say along the way ('talk less', 'more detail'). 'stop': end it.",
-    action=Param("string", "continue, skip, status, slower, faster, quieter, more_detail or stop.",
-                 enum=["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "stop"]),
+    " walking). 'quieter' / 'more_detail': how much you say along the way ('talk less', 'more detail')."
+    " 'facing_north': the person says you are facing north now (sets your compass; works with no route)."
+    " 'stop': end it.",
+    action=Param("string", "continue, skip, status, slower, faster, quieter, more_detail, facing_north or stop.",
+                 enum=["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "facing_north",
+                       "stop"]),
     reply=Param("string", "What the person said, for continue: 'it's safe, go', 'go left around the bench'.", required=False),
 )
 async def navigation_tool(robot: Robot, action: str, reply: str = "") -> Result:

@@ -58,9 +58,10 @@ class World:
     """Where the fake robot is and which way it faces, moved by every speed it sends."""
 
     def __init__(self, rig: Rig, x=0.0, y=0.0, heading=90.0, gps_offset=(0.0, 0.0), acc=4.0, obstacles=(),
-                 strips=True, sidewalk=None, compass_bias=0.0) -> None:
+                 strips=True, sidewalk=None, compass_bias=0.0, imu_north=None) -> None:
         self.rig, self.x, self.y, self.heading = rig, x, y, heading
         self.compass_bias = compass_bias  # degrees the IMU's compass reads off (+: it reads clockwise of the truth)
+        self.imu_north = nav.north_yaw() if imu_north is None else imu_north  # the IMU's yaw facing true north, this boot
         self.obstacles = list(obstacles)  # (x, y, radius) circles the depth sense sees
         self.strips = strips  # False: leave whatever eyes() posted
         self.sidewalk = sidewalk  # (x, y) -> bool: where the segmenter sees sidewalk (None: no surface sense)
@@ -119,7 +120,7 @@ class World:
             vision.update_freespace([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12)),
                                       **({"sidewalk_frac": self.ground(self.heading + b)} if self.sidewalk else {})}
                                      for n, b in agent.SECTORS], "metric", source="test")
-        yaw = math.radians(nav.north_yaw() - (self.heading + self.compass_bias))  # the IMU's yaw is counter-clockwise
+        yaw = math.radians(self.imu_north - (self.heading + self.compass_bias))  # the IMU's yaw is counter-clockwise
         self.rig.robot.send("/imu_sensor_broadcaster/imu", _Msg(
             orientation=_Quat(z=math.sin(yaw / 2), w=math.cos(yaw / 2)), angular_velocity=_Vec()))
         now = self.rig.clock.now
@@ -146,6 +147,7 @@ def fresh(fake_route: dict | None = None, *, key: str | None = "test-key", **wor
     nav.FETCH_ROUTE = fake_route if callable(fake_route) else (lambda k, lat, lon, dest: fake_route)
     os.environ["PUPPER_NAV_BRAIN"] = "rules"
     agent.BATTERY = lambda: 80.0  # a charged battery (the real script would read the Pi's own)
+    nav.NORTH.update(yaw=None, source="", at=None)  # not calibrated: north is NORTH_YAW_DEG
     agent.make_brain = _make_brain
     nav.maps_key = lambda: key
     deaf_mode.clear_display()
@@ -242,7 +244,8 @@ async def tool_tests() -> None:
     decls = {d["name"]: d for d in tools.declarations(rig.ts)}
     rig.close()
     check("Gemini gets navigate and navigation", "navigate" in decls and "navigation" in decls
-          and decls["navigation"]["parameters"]["properties"]["action"]["enum"] == ["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "stop"])
+          and decls["navigation"]["parameters"]["properties"]["action"]["enum"] == ["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "facing_north",
+                                                                         "stop"])
 
     rig, w = fresh(route(("north", 30, "Head north on Lomita Mall")), key=None)
     res = await rig.call("navigate", destination="Green Library")
@@ -815,12 +818,51 @@ async def human_nav_tests() -> None:
     rig.close()
 
 
+async def compass_tests() -> None:
+    print("Navigation: the compass, calibrated facing north at start-up")
+    # This boot the IMU's yaw facing true north is +148.6 deg (measured on the robot), not the saved -44.
+    rig, w = fresh(route(("north", 20, "Head north")), heading=0.0, imu_north=148.6)
+    before = nav.heading_deg(rig.ts)
+    check("not calibrated: facing north, the compass reads about 167 (south): what sent it the wrong way",
+          before is not None and abs(nav.wrap(before - 167.4)) < 1.0, f"{before}")
+    msg = await nav.calibrate_north_at_start(rig.ts)
+    w.sense()  # (the simulated IMU reports when asked; the real one ~200 times a second)
+    after = nav.heading_deg(rig.ts)
+    check("calibrated at start-up (facing north): it reads 0 now", "calibrated at start-up" in msg
+          and abs(nav.wrap(after)) < 0.5 and nav.north_source() == "facing north at start-up", f"{msg} / {after}")
+    w.heading = 90.0
+    w.sense()
+    check("... and turned to face east, it reads 90", abs(nav.wrap(nav.heading_deg(rig.ts) - 90.0)) < 0.5,
+          str(nav.heading_deg(rig.ts)))
+    await rig.call("navigate", destination="the library")
+    w.advance()
+    check("... so a route north walks north (to the end of it), not south", w.y > 20 - agent.ARRIVE_M - 1.0
+          and abs(w.x) < 3.0, f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    rig, w = fresh(route(("north", 20, "Head north")), heading=200.0, imu_north=30.0)
+    res = await rig.call("navigation", action="facing_north")
+    w.sense()
+    check("'facing_north' with no route: the compass is set from where it faces now",
+          res.ok and abs(nav.wrap(nav.heading_deg(rig.ts))) < 0.5, f"{res.message} {nav.heading_deg(rig.ts)}")
+    rig.close()
+
+    rig, w = fresh(route(("north", 20, "Head north")), heading=0.0, imu_north=148.6)
+    os.environ["PUPPER_NORTH_AT_START"] = "off"
+    msg = await nav.calibrate_north_at_start(rig.ts)
+    del os.environ["PUPPER_NORTH_AT_START"]
+    check("PUPPER_NORTH_AT_START=off: no calibration (the saved north is kept)", "off" in msg and nav.NORTH["yaw"] is None,
+          msg)
+    rig.close()
+
+
 async def main() -> int:
     await unit_tests()
     await tool_tests()
     await agent_tests()
     await narration_tests()
     await human_nav_tests()
+    await compass_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 

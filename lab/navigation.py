@@ -85,11 +85,63 @@ def gps_fix(robot: Robot) -> tuple[dict | None, str]:
     return dict(GPS), ""
 
 
+# North from start-up: Pupper starts facing north, and the robot server takes the IMU's yaw then as north.
+# The IMU's yaw is not fixed to north across boots: north read -44 deg on one day and +149 deg after a
+# later boot (measured on the robot), so a saved offset sent it the opposite way. calibrate_north sets it;
+# PUPPER_NORTH_AT_START=off keeps heading.json / NORTH_YAW_DEG instead.
+NORTH: dict = {"yaw": None, "source": "", "at": None}
+CALIBRATE_S = 1.0  # average the yaw over this long
+CALIBRATE_WAIT_S = 180.0  # at start-up, wait this long for the IMU (the robot stack comes up first)
+
+
 def north_yaw() -> float:
+    if NORTH["yaw"] is not None:
+        return NORTH["yaw"]
     try:
         return float(json.loads((CONFIG / "heading.json").read_text())["north_yaw_deg"])
     except (OSError, ValueError, KeyError, TypeError):
         return NORTH_YAW_DEG
+
+
+def north_source() -> str:
+    if NORTH["yaw"] is not None:
+        return NORTH["source"]
+    return "heading.json" if (CONFIG / "heading.json").exists() else "NORTH_YAW_DEG (not calibrated)"
+
+
+async def calibrate_north(robot: Robot, why: str = "facing north now") -> float | None:
+    """Take the IMU's yaw now (its circular mean over CALIBRATE_S) as north. None without IMU readings."""
+    samples, end, last = [], robot.now() + CALIBRATE_S, None
+    while robot.now() < end:
+        t = getattr(robot, "yaw_time", 0.0)
+        yaw = getattr(robot, "yaw_deg", None)
+        if yaw is not None and robot.now() - t <= HEADING_FRESH_S and t != last:
+            samples.append(yaw)
+            last = t
+        await robot.sleep(0.05)
+    if not samples:
+        return None
+    s = sum(math.sin(math.radians(a)) for a in samples) / len(samples)
+    c = sum(math.cos(math.radians(a)) for a in samples) / len(samples)
+    yaw = math.degrees(math.atan2(s, c))
+    NORTH.update(yaw=yaw, source=why, at=time.time())
+    log.info("compass calibrated: yaw %+.1f deg is north (%s, %d samples)", yaw, why, len(samples))
+    return yaw
+
+
+async def calibrate_north_at_start(robot: Robot) -> str:
+    """The robot server runs this once: wait for the IMU, then take the yaw as north (Pupper starts facing north)."""
+    if os.environ.get("PUPPER_NORTH_AT_START", "on") == "off":
+        return f"compass: north from {north_source()} (PUPPER_NORTH_AT_START=off)"
+    start = robot.now()
+    while robot.now() - start < CALIBRATE_WAIT_S:
+        if getattr(robot, "yaw_deg", None) is not None and robot.now() - getattr(robot, "yaw_time", 0.0) <= HEADING_FRESH_S:
+            yaw = await calibrate_north(robot, "facing north at start-up")
+            if yaw is not None:
+                return f"compass: calibrated at start-up, north is yaw {yaw:+.1f} deg (Pupper must start facing north)"
+        await robot.sleep(0.5)
+    log.warning("compass: no IMU readings in %.0f s; north stays %s", CALIBRATE_WAIT_S, north_source())
+    return f"compass: not calibrated (no IMU readings); north from {north_source()}"
 
 
 def heading_deg(robot: Robot) -> float | None:
@@ -277,7 +329,7 @@ def gps_state(robot: Robot) -> dict:
     if ROUTE:
         route["steps"] = [{k: v for k, v in st.items() if k != "points"} for st in ROUTE["steps"]]
     return {"gps": fix, "source": dict(GPS_SOURCE), "heading_deg": None if head is None else round(head, 1),
-            "north_yaw_deg": north_yaw(), "route": route}
+            "north_yaw_deg": north_yaw(), "north_source": north_source(), "route": route}
 
 
 # ============================================================ GPS from NMEA (a USB receiver, or GPS2IP)

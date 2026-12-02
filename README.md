@@ -613,11 +613,15 @@ speed and turn limits are unchanged.
 
 `curl localhost:8000/gps` shows the fix, its age, the source's state, the compass heading and the route.
 
-**Which way it faces: the IMU's compass.** The IMU (a BNO08x) runs its magnetometer-fused rotation
-vector, so its yaw is a compass. `robot/imu_heading.py` measured it (lying down and standing, against an
-iPhone's compass): yaw -44 deg faces north and every direction was within about 10 deg. That is
-`NORTH_YAW_DEG`; to change it without editing code, put `{"north_yaw_deg": <yaw facing north>}` in
-`~/.config/gemini-pupper/heading.json`. If Pupper drifts off the line in one direction, re-measure it.
+**Which way it faces: the IMU's compass, calibrated facing north at start-up.** The IMU's yaw is not fixed to
+north across boots: north read yaw -44 deg one day and +149 deg after a later boot (measured on the robot), so a
+saved offset sent Pupper nearly the opposite way. So **start Pupper facing north** (by a phone's compass): when
+the robot server starts it waits for the IMU, averages the yaw over a second and takes that as north
+(`calibrate_north_at_start` in `lab/navigation.py`; the server log says "compass: calibrated at start-up").
+Recalibrate any time with Pupper facing north: say "you're facing north" (`navigation(action="facing_north")`)
+or `curl -X POST localhost:8000/gps/facing_north`. `GET /gps` shows `north_yaw_deg` and `north_source`.
+`PUPPER_NORTH_AT_START=off` keeps the saved north instead (`~/.config/gemini-pupper/heading.json`, else
+`NORTH_YAW_DEG`). Clockwise still lowers the yaw (the IMU's mounting), so one offset is all it needs.
 
 **The Google Maps key.** Not the Gemini key: a Google Cloud project with billing on and the Routes API
 enabled (Google's monthly free usage covers testing). Put the key in

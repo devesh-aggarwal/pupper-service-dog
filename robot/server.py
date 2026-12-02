@@ -134,6 +134,7 @@ async def lifespan(app: FastAPI):
     tools.gemini_view = undistort_jpeg  # collapse watch's camera check sees what Gemini Live sees
     tasks = [asyncio.create_task(detections.run()), asyncio.create_task(behaviors.watch_for_collapse(tools))]
     log.info("navigation: %s", behaviors.start_gps())  # NMEA from a USB receiver or GPS2IP ($PUPPER_GPS)
+    tasks.append(asyncio.create_task(log_result(behaviors.calibrate_north_at_start(tools))))  # starts facing north
     yield
     for task in tasks:
         task.cancel()
@@ -525,6 +526,18 @@ class GpsIn(BaseModel):
     lon: float
     accuracy_m: float | None = None
     source: str = "post"
+
+
+async def log_result(coro) -> None:
+    log.info("%s", await coro)
+
+
+@app.post("/gps/facing_north")
+async def gps_facing_north():
+    """Pupper is facing north now: take the IMU's yaw as north (the compass navigation steers by). Moves nothing."""
+    yaw = await behaviors.calibrate_north(T(), "told it is facing north")
+    return {"success": yaw is not None,
+            "message": f"north is yaw {yaw:+.1f} deg" if yaw is not None else "no IMU readings: is the robot stack running?"}
 
 
 @app.get("/gps")
