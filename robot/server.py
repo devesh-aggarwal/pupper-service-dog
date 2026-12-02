@@ -564,11 +564,32 @@ def gps_post(req: GpsIn):
     return {"success": ok, "message": "fix stored" if ok else "not a valid position"}
 
 
+# While Pupper waits on its own question (a road, "which way?"), a plain go-ahead is the answer even if Gemini
+# doesn't act on it (in the field, "Go pupper, go" got no navigation call and the route sat waiting).
+GO_AHEAD = re.compile(r"(?i)^(?!.*\b(?:no|not|don'?t|wait|stop|hold)\b)\W*(?:(?:hey|oi|okay|ok)\W+)?(?:\w+\W+)?(?:yes|yeah|yep|go|go on|go ahead|keep going|continue|"
+                      r"carry on|it'?s (?:safe|clear|fine|okay)|all clear|you can go|let'?s go)\b")
+GO_AHEAD_WAIT_S = 3.0  # Gemini gets this long to answer it itself (with the person's exact words)
+
+
 @app.post("/heard")
-def heard(text: str = Body(..., embed=True)):
-    """What Gemini heard the person say (the app's input transcript), for the live log. Moves nothing."""
-    named = attention.heard(text)
-    log.info("heard %r%s", text[:300], " (addressed)" if named else "")
+async def heard(text: str = Body(...), own: bool = Body(False)):
+    """What Gemini heard (the app's input transcript), for the live log and the wake word. own: heard while Pupper
+    itself was talking (its own voice through the microphone): logged, never taken as a person's words.
+    Moves nothing, except that a person's plain go-ahead answers Pupper's own question if Gemini doesn't."""
+    named = attention.heard(text, own=own)
+    log.info("heard %r%s", text[:300], " (Pupper's own voice: ignored)" if own else " (addressed)" if named else "")
+    R = behaviors.nav.ROUTE
+    if not own and R.get("question") and not R.get("running") and GO_AHEAD.match(text or ""):
+        asked = R.get("id")
+
+        async def answer_it() -> None:
+            await asyncio.sleep(GO_AHEAD_WAIT_S)
+            R = behaviors.nav.ROUTE
+            if R.get("id") == asked and R.get("question") and not R.get("running"):
+                res = await gemini_tools.call(T(), "navigation", {"action": "continue", "reply": text[:200]})
+                log.info("go-ahead %r answered Pupper's question (Gemini didn't): %s", text[:80], res.message)
+
+        asyncio.ensure_future(answer_it())
     return {"success": True}
 
 

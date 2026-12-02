@@ -107,12 +107,12 @@ class FakeDepth:
 class FakeSurface:
     size = 56
 
-    def __init__(self) -> None:
-        self.calls = 0
+    def __init__(self, ms: float = 20.0) -> None:
+        self.calls, self.ms = 0, ms
 
     def labels(self, image):
         self.calls += 1
-        time.sleep(0.02)
+        time.sleep(self.ms / 1000)
         return np.full((14, 14), eyes.SIDEWALK, np.int16)  # all sidewalk
 
 
@@ -130,7 +130,7 @@ class FakeGemma:
 
 
 def run(e: "eyes.Eyes", seconds: float) -> None:
-    threads = [threading.Thread(target=f, daemon=True) for f in (e.camera_loop, e.depth_loop, e.gemma_loop)]
+    threads = [threading.Thread(target=f, daemon=True) for f in (e.camera_loop, e.depth_loop, e.gemma_loop, e.surface_loop)]
     for t in threads:
         t.start()
     time.sleep(seconds)
@@ -141,15 +141,15 @@ def run(e: "eyes.Eyes", seconds: float) -> None:
         t.join(timeout=2.0)
 
 
-def make(robot, *, depth=None, detector=None, surface=None, gemma=None, hz=5.0, detect_hz=20.0, every=2) -> "eyes.Eyes":
+def make(robot, *, depth=None, detector=None, surface=None, gemma=None, hz=5.0, detect_hz=20.0, surface_hz=2.0) -> "eyes.Eyes":
     return eyes.Eyes(robot, depth, gemma, hz=hz, describe_every=0.0, advertise="", detector=detector, source="test",
-                     surface=surface, detect_hz=detect_hz, surface_every=every)
+                     surface=surface, detect_hz=detect_hz, surface_hz=surface_hz)
 
 
 def main() -> int:
     import logging
     logging.getLogger("eyes").setLevel(logging.CRITICAL)  # the broken-model checks would print their warnings
-    print("Eyes: the detector's own loop, one crop per frame, the segmenter every other depth frame")
+    print("Eyes: the detector's own loop, one crop per frame, the segmenter's own loop, grass")
 
     # ---- 1. the detector isn't held up by depth
     robot, det, depth, surf = FakeRobot(), FakeDetector(), FakeDepth(ms=300), FakeSurface()
@@ -185,44 +185,52 @@ def main() -> int:
           all(k in health for k in ("camera_hz", "detect_hz", "depth_hz", "surface_hz", "detect_ms", "frame_ms"))
           and health["detect_hz"] > health["depth_hz"] > 0, str(health))
 
-    # ---- 2. the segmenter: every other depth frame, never an old answer
-    n_depth = len(robot.freespace)
-    check("the segmenter runs on about every other depth frame (--surface-every 2)",
-          n_depth // 2 <= surf.calls <= n_depth // 2 + 1, f"{surf.calls} segmenter runs for {n_depth} depth frames")
-    check("... and every depth post still carries sidewalk_frac (reused on the frames between)",
-          all(all("sidewalk_frac" in st for st in strips) for _, _, strips in robot.freespace))
-    e2 = make(FakeRobot(), depth=FakeDepth(ms=0), surface=FakeSurface(), every=2)
-    F = lambda seq, t: eyes.Frame(seq, b"", None, (0, 0, 1), (1, 1), t)  # noqa: E731
-    e2.surface.labels = lambda im: np.full((14, 14), eyes.SIDEWALK, np.int16)
-    calls = []
-    real = eyes.surface_strips
-    eyes.surface_strips = lambda *a, **k: calls.append(1) or real(*a, **k)
-    try:
-        for seq, t in enumerate([0.0, 1.0, 2.0, 3.0, 5.0, 7.0], 1):  # 1 s apart, then 2 s apart
-            e2.surface_for(F(seq, t), None)
-    finally:
-        eyes.surface_strips = real
-    check("surface_for: runs, reuses, runs, reuses at 1 s apart; runs every time when frames are 2 s apart"
-          f" (over SURFACE_REUSE_S={eyes.SURFACE_REUSE_S:g})", len(calls) == 4, f"{len(calls)} runs for 6 frames")
-    e3 = make(FakeRobot(), depth=FakeDepth(ms=0), surface=FakeSurface(), every=1)
-    e3.surface.labels = lambda im: np.zeros((14, 14), np.int16)
-    for seq in range(1, 4):
-        e3.surface_for(F(seq, seq * 0.1), None)
-    e4 = make(FakeRobot(), depth=FakeDepth(ms=0), surface=FakeSurface(), every=2)
-    runs = {"n": 0}
+    # ---- 2. the segmenter: its own loop, so a slow one never slows depth; never an old answer
+    check("the segmenter runs in its own loop (at most --surface-hz)", 1 <= surf.calls <= 6, f"{surf.calls} runs in 2 s")
+    robot = FakeRobot()
+    slow = FakeSurface(ms=600)
+    e = make(robot, depth=FakeDepth(ms=50), surface=slow, hz=10.0, surface_hz=5.0)
+    run(e, 2.0)
+    check("a slow segmenter (0.6 s) doesn't slow the depth posts (0.05 s model: many posts per segmenter run)",
+          len(robot.freespace) >= 3 * max(1, slow.calls), f"{len(robot.freespace)} depth posts, {slow.calls} segmenter runs")
+    check("... and the depth posts carry its grass and sidewalk numbers once it has answered",
+          any(all("sidewalk_frac" in st and "grass_frac" in st for st in strips) for _, _, strips in robot.freespace))
+    from PIL import Image
 
-    def flaky(im):
-        runs["n"] += 1
-        if runs["n"] == 2:
-            raise RuntimeError("segmenter down")
-        return np.full((14, 14), eyes.SIDEWALK, np.int16)
+    img = Image.new("RGB", (56, 56), (120, 120, 120))
+    F = lambda seq, t: eyes.Frame(seq, b"", img, (0, 0, 1), (1, 1), t)  # noqa: E731
+    e2 = make(FakeRobot(), depth=FakeDepth(ms=0), surface=FakeSurface(ms=0))
+    e2.surface_once(F(1, 10.0))
+    check("surface_near: the segmenter's answer for a depth frame up to SURFACE_REUSE_S away ...",
+          bool(e2.surface_near(F(2, 10.0 + eyes.SURFACE_REUSE_S - 0.1))))
+    check("... and nothing for one further away (no grass data: the rule stands aside, never an old answer)",
+          e2.surface_near(F(3, 10.0 + eyes.SURFACE_REUSE_S + 0.5)) == {})
+    e2.surface.labels = lambda im: (_ for _ in ()).throw(RuntimeError("segmenter down"))
+    got = e2.surface_once(F(4, 20.0))
+    check("a segmenter failure posts no surface data, and drops the last answer", got == {} and e2.surface_last is None
+          and e2.surface_near(F(5, 20.0)) == {})
 
-    e4.surface.labels = flaky
-    got = [e4.surface_for(F(seq, seq * 0.5), None) for seq in (1, 2, 3, 4)]  # runs, reuses, fails, runs again
-    check("a segmenter failure posts no sidewalk data (the rule stays out of the way), and the next frame runs it again",
-          bool(got[0]) and got[1] == got[0] and got[2] == {} and bool(got[3]) and runs["n"] == 3,
-          f"{[bool(g) for g in got]}, {runs['n']} runs")
-    check("--surface-every 1: the segmenter runs on every depth frame", e3.surface_skipped == 0 and abs(e3.surface_last[0] - 0.3) < 1e-9)
+    # ---- 2b. grass: terrain or vegetation that is green; soil, gravel and concrete are fine
+    n = 64
+    lab = np.full((n, n), eyes.TERRAIN, np.int16)
+    lab[:, 40:] = eyes.SIDEWALK
+    rgb = np.zeros((n, n, 3), np.uint8)
+    rgb[:, :20] = (70, 130, 50)  # green: grass
+    rgb[:, 20:40] = (150, 120, 85)  # tan: a decomposed-granite path (still "terrain" to the model)
+    rgb[:, 40:] = (150, 150, 150)  # grey concrete
+    st = eyes.surface_strips(lab, rgb=rgb)
+    check("grass: green terrain on the left is grass, at the feet and ahead",
+          st["left"]["grass_near_frac"] == 1.0 and st["left"]["grass_frac"] == 1.0, str(st["left"]))
+    check("... a tan dirt path (terrain, not green) isn't, and neither is the sidewalk",
+          st["center"]["grass_near_frac"] == 0.0 and st["right"]["grass_frac"] == 0.0, str(st))
+    lab2 = np.full((n, n), eyes.SIDEWALK, np.int16)
+    top, bottom = eyes.ground_rows(n, eyes.CAM_HEIGHT_STANDING_M, *eyes.GRASS_FEET_M)
+    lab2[top:bottom] = eyes.TERRAIN  # grass just at the feet, sidewalk beyond
+    st2 = eyes.surface_strips(lab2, rgb=np.full((n, n, 3), (60, 140, 40), np.uint8))
+    check("... grass at the feet and sidewalk beyond: grass_near_frac high, grass_frac low",
+          st2["center"]["grass_near_frac"] >= 0.8 and st2["center"]["grass_frac"] <= 0.3, str(st2["center"]))
+    check("ellipse_mask: the disc squeezed into a 256 x 320 map", eyes.ellipse_mask(256, 320).shape == (256, 320)
+          and eyes.ellipse_mask(256, 320)[128, 160] and not eyes.ellipse_mask(256, 320)[0, 0])
 
     # ---- 3. one slow or broken model doesn't stop another
     robot = FakeRobot()

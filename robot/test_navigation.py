@@ -58,13 +58,15 @@ class World:
     """Where the fake robot is and which way it faces, moved by every speed it sends."""
 
     def __init__(self, rig: Rig, x=0.0, y=0.0, heading=90.0, gps_offset=(0.0, 0.0), acc=4.0, obstacles=(),
-                 strips=True, sidewalk=None, compass_bias=0.0, imu_north=None) -> None:
+                 strips=True, sidewalk=None, compass_bias=0.0, imu_north=None, grass=None, depth_age=0.0) -> None:
         self.rig, self.x, self.y, self.heading = rig, x, y, heading
         self.compass_bias = compass_bias  # degrees the IMU's compass reads off (+: it reads clockwise of the truth)
         self.imu_north = nav.north_yaw() if imu_north is None else imu_north  # the IMU's yaw facing true north, this boot
         self.obstacles = list(obstacles)  # (x, y, radius) circles the depth sense sees
         self.strips = strips  # False: leave whatever eyes() posted
         self.sidewalk = sidewalk  # (x, y) -> bool: where the segmenter sees sidewalk (None: no surface sense)
+        self.grass = grass  # (x, y) -> bool: where it sees grass (None: no grass numbers)
+        self.depth_age = depth_age  # how old each depth post's frame is, s (the Pi's CPU model: about 1-2 s)
         self.clearance = float("inf")  # the closest the robot's middle came to an obstacle's edge
         self.cmd = (0.0, 0.0)  # (vx m/s, wz deg/s) being walked
         self.last = rig.clock.now
@@ -112,14 +114,22 @@ class World:
         pts = [(self.x + d * math.sin(h), self.y + d * math.cos(h)) for d in (0.5, 1.0, 1.5, 2.0)]
         return sum(bool(self.sidewalk(x, y)) for x, y in pts) / len(pts)
 
+    def grassy(self, compass_deg: float, near: float, far: float) -> float:
+        """The share of the ground near..far ahead along a bearing that is grass."""
+        h = math.radians(compass_deg)
+        ds = [near + (far - near) * k / 4 for k in range(5)]
+        return sum(bool(self.grass(self.x + d * math.sin(h), self.y + d * math.cos(h))) for d in ds) / len(ds)
+
     def sense(self, force: bool = False) -> None:
         """The IMU (every call), the depth strips (every call) and the GPS (once a second)."""
         for ox, oy, r in self.obstacles:
             self.clearance = min(self.clearance, math.hypot(self.x - ox, self.y - oy) - r)
         if self.strips:
             vision.update_freespace([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12)),
-                                      **({"sidewalk_frac": self.ground(self.heading + b)} if self.sidewalk else {})}
-                                     for n, b in agent.SECTORS], "metric", source="test")
+                                      **({"sidewalk_frac": self.ground(self.heading + b)} if self.sidewalk else {}),
+                                      **({"grass_near_frac": self.grassy(self.heading + b, 0.3, 1.0),
+                                          "grass_frac": self.grassy(self.heading + b, 1.0, 3.0)} if self.grass else {})}
+                                     for n, b in agent.SECTORS], "metric", frame_age_s=self.depth_age, source="test")
         yaw = math.radians(self.imu_north - (self.heading + self.compass_bias))  # the IMU's yaw is counter-clockwise
         self.rig.robot.send("/imu_sensor_broadcaster/imu", _Msg(
             orientation=_Quat(z=math.sin(yaw / 2), w=math.cos(yaw / 2)), angular_velocity=_Vec()))
@@ -152,8 +162,12 @@ def fresh(fake_route: dict | None = None, *, key: str | None = "test-key", **wor
     nav.maps_key = lambda: key
     deaf_mode.clear_display()
     eyes()
+    agent.SIDEWALK_ONLY = SIDEWALK_RULE["on"] and world.get("sidewalk") is not None  # PUPPER_SIDEWALK_ONLY=on there
     w = World(rig, **world)
     return rig, w
+
+
+SIDEWALK_RULE = {"on": True}  # the old sidewalk rule's tests turn it on (its default is now off)
 
 
 _make_brain = agent.make_brain
@@ -221,6 +235,40 @@ async def unit_tests() -> None:
     t_gga = nav.GPS["time"]
     check("while GGA comes too, RMC lines are ignored (GGA has the accuracy)", not nav.take_nmea(rmc, now=201.0)
           and nav.GPS["time"] == t_gga and nav.GPS["acc_m"] is not None, str(nav.GPS))
+    # A campus building name the Routes API can't route to as an address: looked up as a place near Pupper first.
+    real_post = nav._post_google
+    sent = []
+    poly = "_p~iF~ps|U_ulLnnqC"  # (any two points)
+
+    def fake_post(url, key, fields, body, api):
+        sent.append((api, body))
+        if api == "Places API":
+            return {"places": [{"displayName": {"text": "Shriram Center for Bioengineering"},
+                                "location": {"latitude": 37.4290, "longitude": -122.1720}, "formattedAddress": "443 Via Ortega"}]}
+        if "address" in body["destination"]:
+            return {}  # "no walking route" (what Google answered for 'Shriram Center' in the field)
+        return {"routes": [{"distanceMeters": 300, "duration": "240s", "legs": [{"steps": [
+            {"distanceMeters": 300, "polyline": {"encodedPolyline": poly}, "navigationInstruction": {"instructions": "Head north"}}]}]}]}
+
+    nav._post_google = fake_post
+    try:
+        r = nav.google_route("k", 37.4298, -122.1730, "Shriram Center")
+    finally:
+        nav._post_google = real_post
+    places = [b for a, b in sent if a == "Places API"]
+    check("a name Google can't route to as an address: found as a place near Pupper, then routed to by position",
+          r.get("place", {}).get("name") == "Shriram Center for Bioengineering" and places
+          and places[0]["locationBias"]["circle"]["center"]["latitude"] == 37.4298
+          and "location" in sent[-1][1]["destination"], str(sent))
+    nav._post_google = lambda *a: (_ for _ in ()).throw(ValueError("Google's Places API said 403: not enabled"))
+    try:
+        nav.google_route("k", 37.4298, -122.1730, "Shriram Center")
+        msg = ""
+    except ValueError as e:
+        msg = str(e)
+    finally:
+        nav._post_google = real_post
+    check("... and if the lookup fails (Places API not enabled on the key), it says why", "Places API said 403" in msg, msg)
     line = nav.Line([(0, 0), (0, 10), (10, 10)])
     s, off = line.project(2, 5)
     check("projects onto a polyline (distance along, distance off)", abs(s - 5) < 1e-6 and abs(off - 2) < 1e-6, f"{s} {off}")
@@ -244,8 +292,8 @@ async def tool_tests() -> None:
     decls = {d["name"]: d for d in tools.declarations(rig.ts)}
     rig.close()
     check("Gemini gets navigate and navigation", "navigate" in decls and "navigation" in decls
-          and decls["navigation"]["parameters"]["properties"]["action"]["enum"] == ["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "facing_north",
-                                                                         "stop"])
+          and decls["navigation"]["parameters"]["properties"]["action"]["enum"] == ["continue", "skip", "status", "slower", "faster", "quieter", "more_detail", "grass_ok",
+                                                                         "facing_north", "stop"])
 
     rig, w = fresh(route(("north", 30, "Head north on Lomita Mall")), key=None)
     res = await rig.call("navigate", destination="Green Library")
@@ -328,7 +376,8 @@ async def agent_tests() -> None:
           and w.at(0, 30) <= agent.ARRIVE_M + 1.0 and not asked(before), f"clearance {w.clearance:.2f} m, at ({w.x:.1f}, {w.y:.1f})")
     rig.close()
 
-    # 3. A wall across the way: stuck, detours don't get past, reroute finds another way.
+    # 3. A wall across the way, too long to step around (60 m): stuck, detours don't get past, reroute finds another
+    # way. (An 18 m wall it now walks around the end of, curving along it, with no reroute.)
     calls = []
 
     def fetch(k, lat, lon, dest):
@@ -337,14 +386,14 @@ async def agent_tests() -> None:
             return route(("north", 30, "Head north"))
         x = (lon - LON0) * M_PER_DEG_LON
         y = (lat - LAT0) * M_PER_DEG_LAT
-        return route(("west", 12 + x, "Head west"), ("north", 30 - y, "Turn right"), start=(x, y))
+        return route(("west", 35 + x, "Head west"), ("north", 30 - y, "Turn right"), start=(x, y))
 
-    rig, w = fresh(fetch, heading=0.0, obstacles=wall(10.0, -9.0, 9.0))
+    rig, w = fresh(fetch, heading=0.0, obstacles=wall(10.0, -30.0, 30.0))  # too long to sidestep around
     before = deaf_mode.EVENTS.last_id
     await rig.call("navigate", destination="the bookstore")
     w.advance()
     check("a wall across the way: it rerouted from where it was stuck", len(calls) >= 2, f"{len(calls)} route requests")
-    check("... and got there the other way, never touching the wall", w.at(-12, 30) <= agent.ARRIVE_M + 1.5
+    check("... and got there the other way, never touching the wall", w.at(-35, 30) <= agent.ARRIVE_M + 1.5
           and w.clearance > 0.1, f"at ({w.x:.1f}, {w.y:.1f}), clearance {w.clearance:.2f}")
     rig.close()
 
@@ -483,7 +532,7 @@ async def agent_tests() -> None:
     rig.close()
 
     # 14. PUPPER_SIDEWALK_ONLY=off: it walks the lawn as before.
-    agent.SIDEWALK_ONLY = False
+    SIDEWALK_RULE["on"] = False
     try:
         rig, w = fresh(route(("north", 20, "Head north")), heading=0.0, sidewalk=lambda x, y: y < 5.0)
         await rig.call("navigate", destination="the bookstore")
@@ -492,7 +541,7 @@ async def agent_tests() -> None:
               f"at ({w.x:.1f}, {w.y:.1f})")
         rig.close()
     finally:
-        agent.SIDEWALK_ONLY = True
+        SIDEWALK_RULE["on"] = True
 
     # 9b. The route is stopped while Gemini is still deciding: the run ends quietly, nothing runs on a cleared route.
     cleared_at = {}
@@ -650,7 +699,7 @@ async def narration_tests() -> None:
           [x for x in said(before)] == ["A bench on your right.", "A bench on your right."], str(said(before)))
     rig.close()
 
-    # Slower takes effect mid-walk; faster stops at 0.5 m/s.
+    # Slower takes effect mid-walk; faster stops at 1.0 m/s (the fastest for guiding).
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0)
     await tools.call(rig.ts, "navigate", {"destination": "the bookstore"})
 
@@ -670,12 +719,12 @@ async def narration_tests() -> None:
     mark = len(rig.robot.twists())
     await until_walking(mark, 20)
     later = walking(mark)
-    check("'slower' works while walking, at once", res.ok and "0.32" in res.message and later and max(later) <= 0.32 + 1e-6,
-          f"{res.message} / {later[:3]}")
+    check("'slower' works while walking, at once (1.0 -> 0.9 m/s)", res.ok and "0.9 m/s" in res.message and later
+          and max(later) <= 0.9 + 1e-6, f"{res.message} / {later[:3]}")
     for _ in range(4):
         res = await tools.call(rig.ts, "navigation", {"action": "faster"})
-    check("'faster' tops out at 0.5 m/s (above that the policy runs)", "0.5 m/s" in res.message and "fastest" in res.message,
-          res.message)
+    check("'faster' tops out at 1 m/s (a little under a person's walking pace)", "1 m/s" in res.message
+          and "fastest" in res.message, res.message)
     await rig.settle()
     rig.close()
     agent.AGENT["speed"] = agent.NAV_SPEED
@@ -706,6 +755,8 @@ async def narration_tests() -> None:
     words = said(before)
     check("before a road it says it will stop so they can check for traffic", any("check for traffic" in t and "Serra Street"
           in t for t in words[:-1]), str(words))
+    check("nobody answers the road question: it is asked once more after 20 s (and only once)",
+          sum(t.startswith("We're at Serra Street.") for t in words) == 2, str(words))
     check("at the road: 'We're at Serra Street. Check for traffic...'", words and words[-1].startswith("We're at Serra Street."
           " Check for traffic"), str(words[-1:]))
     asks = [e for e in deaf_mode.EVENTS.since(before) if e["text"].startswith("asking:")]
@@ -726,9 +777,9 @@ async def narration_tests() -> None:
             return route(("north", 30, "Head north"))
         x = (lon - LON0) * M_PER_DEG_LON
         y = (lat - LAT0) * M_PER_DEG_LAT
-        return route(("west", 12 + x, "Head west"), ("north", 30 - y, "Turn right"), start=(x, y))
+        return route(("west", 35 + x, "Head west"), ("north", 30 - y, "Turn right"), start=(x, y))
 
-    rig, w = fresh(fetch, heading=0.0, obstacles=wall(10.0, -9.0, 9.0))
+    rig, w = fresh(fetch, heading=0.0, obstacles=wall(10.0, -30.0, 30.0))  # too long to sidestep around
     before = deaf_mode.EVENTS.last_id
     await rig.call("navigate", destination="the bookstore")
     w.advance()
@@ -955,17 +1006,25 @@ def town(length: float, junctions: list[dict], *, turn_y: float | None = None) -
     return walls
 
 
-def fake_vision(w, junctions: list[dict], unavailable: bool = False):
-    """inspect_junction's camera question, answered from the world: the side paths within a few metres."""
+def fake_vision(w, junctions: list[dict], unavailable: bool = False, starts: bool = False, asks: list | None = None):
+    """inspect_junction's camera question, answered from the world: the side paths within a few metres. starts:
+    also say where each starts (beside, within_5m, further), as the real question now asks. asks: record, for
+    each question, whether the robot was walking when it was asked."""
     async def ask(robot, expected, onto):
+        if asks is not None:
+            asks.append(w.cmd[0] > 0)
         if unavailable:
             return None
         paths = [{"direction": "ahead", "kind": "sidewalk", "confidence": 0.9}]
         crossing = False
         for j in junctions:
-            if abs(w.y - j["y"]) <= 3.5 and not j.get("hidden"):
-                paths.append({"direction": "left" if j["side"] < 0 else "right", "kind": j.get("kind", "path"),
-                              "confidence": j.get("conf", 0.85)})
+            d = j["y"] - w.y  # how far ahead the side path is
+            if (abs(d) <= 3.5 or (starts and -1.5 <= d <= 8.0)) and not j.get("hidden"):
+                p = {"direction": "left" if j["side"] < 0 else "right", "kind": j.get("kind", "path"),
+                     "confidence": j.get("conf", 0.85)}
+                if starts:
+                    p["starts"] = "beside" if abs(d) <= 1.0 else "within_5m" if d <= 5.0 else "further"
+                paths.append(p)
                 crossing = crossing or bool(j.get("crossing"))
         return {"at_intersection": len(paths) > 1, "paths": paths, "crossing_ahead": crossing, "street_signs": []}
     return ask
@@ -1087,8 +1146,166 @@ async def junction_tests() -> None:
           {"approach_turn", "inspect_junction", "take_turn", "continue_past"} <= names, str(sorted(names)))
     rig.close()
 
+    # 8. In the open (no wall to see a gap in), with GPS 5 m behind: the camera, asked while walking up, says
+    # the path starts right beside it; it turns there, without standing still to ask.
+    js = [{"y": 30.0, "side": -1}]
+    asks: list = []
+    rig, w = fresh(route(("north", 30, "Head north on the path"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   gps_offset=(0.0, -5.0))
+    agent.ASK_JUNCTION = fake_vision(w, js, starts=True, asks=asks)
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    west = [(x, y) for x, y in w.path if x < -2.0]
+    check("in the open, GPS 5 m behind: the camera, asked while walking, finds the path; it turns at it",
+          west and abs(west[0][1] - 30.0) <= 1.5 and w.x < -14.0, f"turned at y={west[0][1] if west else None}")
+    check("... every camera question was asked while walking (none stood still for)", asks and all(asks), str(asks))
+    rig.close()
+
     agent.ASK_JUNCTION = orig_ask
     agent.Pose.relocate = orig_relocate
+
+
+async def seamless_tests() -> None:
+    """The field test's lessons (2026-12-01): it crawled at 0.25-0.4 m/s, stopped to turn and to ask Gemini at every
+    small doubt, walked into a ditch off the path, and said it had arrived too early."""
+    print("Navigation: walking pace, no stop-and-go, the grass rule, the arrival check")
+    agent.AGENT["speed"] = agent.NAV_SPEED
+
+    def moving(rig) -> list:
+        return [(m.linear.x, m.angular.z) for _, m in rig.robot.twists()]
+
+    # 1. An open, straight 60 m route: about walking pace, and it never stops on the way.
+    rig, w = fresh(route(("north", 60, "Head north on Lomita Mall")), heading=0.0)
+    t0 = rig.clock.now
+    await rig.call("navigate", destination="Green Library")
+    w.advance()
+    tw = moving(rig)
+    first = next(k for k, (vx, _) in enumerate(tw) if vx > 0)
+    last = max(k for k, (vx, _) in enumerate(tw) if vx > 0)
+    stops = sum(1 for vx, _ in tw[first:last] if vx <= 0)
+    check("an open route: it walks at about 1 m/s (a little under a person's pace)",
+          0.95 <= max(vx for vx, _ in tw) <= 1.0 + 1e-6, f"top {max(vx for vx, _ in tw):.2f} m/s")
+    check("... and never stops on the way (no zero-speed command between setting off and arriving)",
+          stops == 0 and w.at(0, 60) <= agent.ARRIVE_END_M + 1.0, f"{stops} stops, at ({w.x:.1f}, {w.y:.1f})")
+    check("... so 60 m takes about a minute (it took over 2 at 0.4 m/s)", rig.clock.now - t0 < 75.0,
+          f"{rig.clock.now - t0:.0f} s")
+    rig.close()
+
+    # 2. The Pi's CPU depth model: each depth frame 1.5 s old. It walks slower, as far as it could stop in.
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, depth_age=1.5)
+    await rig.call("navigate", destination="Green Library")
+    w.advance()
+    top = max(vx for vx, _ in moving(rig))
+    cap = (agent.OPEN_M - agent.STOP_MARGIN_M) / (1.5 + agent.REACT_S)
+    check(f"depth frames 1.5 s old: it walks no faster than what it can see clear ({cap:.2f} m/s), and still walks",
+          0.6 <= top <= cap + 1e-6 and w.at(0, 30) <= agent.ARRIVE_END_M + 1.0, f"top {top:.2f} m/s")
+    rig.close()
+
+    # 3. One noisy depth frame saying "something low ahead" doesn't stop it; the same thing frame after frame does.
+    real_fb, real_use = vision.freespace_blocked, vision.USE_DEPTH
+    vision.USE_DEPTH = True
+    calls = {"n": 0}
+
+    def one_noisy_frame(vx, vy):
+        calls["n"] += 1
+        return "blocked: something low is right in front of me, very close; ..." if calls["n"] == 200 else None
+
+    try:
+        vision.freespace_blocked = one_noisy_frame
+        rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+        await rig.call("navigate", destination="Green Library")
+        w.advance()
+        tw = moving(rig)
+        first = next(k for k, (vx, _) in enumerate(tw) if vx > 0)
+        last = max(k for k, (vx, _) in enumerate(tw) if vx > 0)
+        check("one noisy depth frame ('something low ahead') doesn't stop the walk",
+              calls["n"] >= 200 and all(vx > 0 for vx, _ in tw[first:last]), f"{calls['n']} checks")
+        rig.close()
+        vision.freespace_blocked = lambda vx, vy: "blocked: something low is right in front of me, very close; ..."
+        rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+        await rig.call("navigate", destination="Green Library")
+        w.advance()
+        check("... but the same thing on every frame does (it never walks into it)", w.y < 1.0, f"walked to y={w.y:.1f}")
+        rig.close()
+    finally:
+        vision.freespace_blocked, vision.USE_DEPTH = real_fb, real_use
+
+    # 4. The grass rule: a 2 m path curving up to 3 m off Google's straight line, lawn on both sides. It keeps to
+    # the path (it walked into a ditch beside one in the field), at walking pace.
+    def center(y: float) -> float:
+        return 3.0 * math.sin(math.pi * max(0.0, y) / 40.0)
+
+    path = lambda x, y: abs(x - center(y)) <= 1.0 or y < 1.0  # noqa: E731  (a little plaza to start on)
+    rig, w = fresh(route(("north", 40, "Head north on the path")), heading=0.0, grass=lambda x, y: not path(x, y))
+    await rig.call("navigate", destination="the library")
+    w.advance()
+    off = max(abs(x - center(y)) for x, y in w.path if y >= 1.0)
+    check("grass both sides of a curving path: it keeps to the path all the way (never a foot on the lawn)",
+          off <= 1.0 and w.y > 40 - agent.ARRIVE_END_M - 1.5, f"at most {off:.2f} m from the middle; y={w.y:.1f}")
+    check("... at about walking pace", max(vx for vx, _ in moving(rig)) >= 0.8)
+    rig.close()
+
+    # 5. The path ends at a lawn: it never steps onto it, and asks; "the grass is fine" lets it walk across.
+    lawn = lambda x, y: y > 12.0  # noqa: E731
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, grass=lawn)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the quad")
+    w.advance()
+    q = asked(before)
+    check("a path that ends at a lawn: it doesn't step onto the grass, and asks the person",
+          max(y for _, y in w.path) <= 12.0 and q and "grass" in q[-1], f"{q}; furthest y {max(y for _, y in w.path):.1f}")
+    res = await tools.call(rig.ts, "navigation", {"action": "grass_ok"})
+    await rig.settle()
+    w.advance()
+    check("... 'the grass is fine' (navigation grass_ok): it walks across the lawn and gets there",
+          res.ok and w.y >= 30 - agent.ARRIVE_END_M - 1.0 and abs(w.x) <= agent.CORRECT_M + 1.0 and not nav.ROUTE,
+          f"{res.message}; at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 6. Something in the way it can't get past: it sidesteps by itself twice (no decision, no stop to think), then
+    # the navigator decides.
+    calls_log = []
+    real_write, real_on = agent.NAV_LOG.write, agent.NAV_LOG.on
+    agent.NAV_LOG.write = lambda kind, **f: calls_log.append((f.get("tool"), f.get("decided"))) if kind == "call" else None
+    agent.NAV_LOG.on = False  # (tick's log lines stay off; calls are recorded through write)
+    try:
+        rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, obstacles=wall(10.0, -30.0, 30.0))
+        await rig.call("navigate", destination="the bookstore")
+        w.advance()
+        rig.close()
+    finally:
+        agent.NAV_LOG.write, agent.NAV_LOG.on = real_write, real_on
+    first_brain = next((k for k, (_, d) in enumerate(calls_log) if d == "RuleBrain"), len(calls_log))
+    auto_detours = [t for t, d in calls_log[:first_brain] if t == "detour" and d == "auto"]
+    check("stuck: it sidesteps by itself first (no navigator decision, at most twice), then it is asked",
+          calls_log[:2] == [("follow_path", "auto"), ("detour", "auto")] and 1 <= len(auto_detours) <= agent.AUTO_DETOURS
+          and first_brain < len(calls_log), str(calls_log[:8]))
+
+    # 7. The navigator says "arrived" 50 m short (as Gemini did in the field): refused, it keeps going.
+    class SaysArrived(agent.RuleBrain):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen = []
+
+        async def decide(self, last):
+            self.seen.append(last)
+            if not any((x or {}).get("outcome") == "not_there_yet" for x in self.seen):
+                return "finish", {"arrived": True, "summary": "I think we're there"}
+            return "finish", {"arrived": False, "summary": "testing"}
+
+    brain = SaysArrived()
+    agent.make_brain = lambda: brain
+    rig, w = fresh(route(("north", 60, "Head north")), heading=0.0, obstacles=wall(10.0, -30.0, 30.0))
+    agent.make_brain = lambda: brain  # (fresh() put the rules back)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="Coupa Cafe")
+    w.advance()
+    refusal = next((x for x in brain.seen if (x or {}).get("outcome") == "not_there_yet"), None)
+    check("'arrived' 50 m from the end is refused (not_there_yet, with how far is left)",
+          refusal is not None and refusal["metres_left"] > agent.ARRIVE_DEST_M
+          and not any(e["text"].startswith("arrived") for e in nav_events(before)), str(refusal))
+    rig.close()
+    agent.make_brain = _make_brain
 
 
 async def main() -> int:
@@ -1100,6 +1317,7 @@ async def main() -> int:
     await compass_tests()
     await no_pause_tests()
     await junction_tests()
+    await seamless_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 

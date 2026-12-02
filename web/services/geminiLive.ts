@@ -48,11 +48,22 @@ export class GeminiLiveService {
   private lastOutputLevel = 0;
   private caption = '';
   private heard = '';  // what Gemini heard the person say this turn (input transcript)
+  // Pupper's own voice comes back through the microphone, and Gemini transcribes it as if a person said it (in the
+  // field it heard itself say "It is safe to proceed" and tried to approve its own road crossing). A transcript
+  // heard mostly while Pupper was talking (or just after), or that repeats what it just said, is sent as `own`, and
+  // the robot server never takes it as a person's words (lab/attention.py).
+  private heardParts = 0;
+  private heardOwnParts = 0;
+  private lastOwnVoiceAt = 0;
+  private ownWords: { at: number; words: string[] }[] = [];  // what Pupper said lately (its transcript, its cues)
+  private static OWN_TAIL_MS = 700;  // the room's echo: this long after Pupper stops, it can still be heard
+  private static OWN_WORDS_MS = 20000;
   // Pupper speaks only when addressed by name (lab/attention.py enforces the same for tool calls): Gemini
   // Live hears everyone nearby, and answered bystanders' talk. A turn may be spoken when "Pupper" (or how
   // the transcript hears it: Popper, Puffer, Bopper, Copper, Papa, Pup) was said in the last FOLLOW_UP_MS,
   // or when the turn answers a message from Pupper's own body (a navigation question, an emergency).
-  private static WAKE = /\b(?:hey[\s,]+)?(?:(?!paper\b)[pbc][aou]p{1,2}(?:er|a|y)|puffer|pup)\b/i;
+  // (and from the field test: Hopper, Pepper, Ppper, and "Upper" starting a sentence; the same as lab/attention.py)
+  private static WAKE = /(?:\b(?:hey[\s,]+)?(?:(?!paper\b)[pbc][aou]p{1,2}(?:er|a|y)|puffer|pup|hopper|pepper|ppper)\b|^\W*(?:hey[\s,]+)?upper\b)/i;
   private static FOLLOW_UP_MS = 30000;
   private addressedUntil = 0;
   private robotTurnOpen = false;  // a turn started by a robot event: always spoken
@@ -368,6 +379,32 @@ export class GeminiLiveService {
     return this.queuedSources.length > 0;
   }
 
+  /** Is any voice of Pupper's playing, or did one just stop (Gemini's, or the browser's own speech)? */
+  private ownVoiceNow(): boolean {
+    const browser = typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis.speaking;
+    if (this.isSpeaking() || browser) this.lastOwnVoiceAt = Date.now();
+    return Date.now() - this.lastOwnVoiceAt < GeminiLiveService.OWN_TAIL_MS;
+  }
+
+  /** Something Pupper said out loud (its transcript, or a navigation cue): an echo of it isn't a person talking. */
+  public noteOwnWords(text: string): void {
+    const now = Date.now();
+    this.ownWords = this.ownWords.filter(w => now - w.at < GeminiLiveService.OWN_WORDS_MS);
+    this.ownWords.push({ at: now, words: GeminiLiveService.wordsOf(text) });
+  }
+
+  private static wordsOf(text: string): string[] {
+    return (text.toLowerCase().match(/[a-z0-9']{3,}/g) || []);
+  }
+
+  /** Does a transcript mostly repeat what Pupper said in the last OWN_WORDS_MS? */
+  private echoesOwn(text: string): boolean {
+    const heard = GeminiLiveService.wordsOf(text);
+    if (heard.length < 3) return false;
+    const said = new Set(this.ownWords.filter(w => Date.now() - w.at < GeminiLiveService.OWN_WORDS_MS).flatMap(w => w.words));
+    return heard.filter(w => said.has(w)).length >= 0.7 * heard.length;
+  }
+
   private async playAudioBase64(audioData: string): Promise<void> {
     if (!this.audioContext || !this.analyser) return;
     if (this.audioContext.state === 'suspended') {
@@ -385,6 +422,7 @@ export class GeminiLiveService {
     // Streaming callers must be able to enqueue the next chunk immediately;
     // waiting for playback to finish here would recreate full-response latency.
     source.onended = () => {
+      this.lastOwnVoiceAt = Date.now();
       const idx = this.queuedSources.indexOf(source);
       if (idx !== -1) {
         this.queuedSources.splice(idx, 1);
@@ -499,16 +537,22 @@ export class GeminiLiveService {
   private async handleMessage(message: LiveServerMessage) {
     // The person's words arrive in pieces; log them once Gemini starts answering or acting.
     const heardPart = (message.serverContent as any)?.inputTranscription?.text;
-    if (heardPart) this.heard += heardPart;
+    if (heardPart) {
+      this.heard += heardPart;
+      this.heardParts += 1;
+      if (this.ownVoiceNow()) this.heardOwnParts += 1;
+    }
     if (heardPart && GeminiLiveService.WAKE.test(this.heard)) {
       this.addressedUntil = Date.now() + GeminiLiveService.FOLLOW_UP_MS;
     }
     const mayTalk = this.robotTurnOpen || Date.now() < this.addressedUntil;
     if (this.heard.trim() && (message.toolCall || message.serverContent?.modelTurn || message.serverContent?.turnComplete)) {
       const words = this.heard.trim();
+      const own = 2 * this.heardOwnParts >= this.heardParts || this.echoesOwn(words);
       this.heard = '';
-      this.log('user', `Heard: ${words}`);
-      this.robotBridge.logHeard(words);
+      this.heardParts = this.heardOwnParts = 0;
+      this.log('user', `Heard${own ? " (Pupper's own voice)" : ''}: ${words}`);
+      this.robotBridge.logHeard(words, own);
     }
 
     // Check for native audio output
@@ -528,7 +572,9 @@ export class GeminiLiveService {
     }
 
     // Captions: the transcript of what Pupper says, for people who can't hear it.
-    const transcript = mayTalk ? (message.serverContent as any)?.outputTranscription?.text : undefined;
+    const spoke = (message.serverContent as any)?.outputTranscription?.text;
+    if (spoke && mayTalk) this.noteOwnWords(spoke);
+    const transcript = mayTalk ? spoke : undefined;
     if (transcript && this.config.captions) {
       this.showCaption(this.caption + transcript, false);
     } else if (textPart && mayTalk && this.config.captions && !isAudioOutputModel(this.config.modelName)) {

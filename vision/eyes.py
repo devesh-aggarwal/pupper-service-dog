@@ -15,15 +15,20 @@ detector (``Eyes``):
 
   1. fetches the raw fisheye frame from the robot server (GET /camera/raw: the lens model is measured on it)
      and crops it to the lens disc, once per frame, ``--detect-hz`` times a second (default 5),
-  2. runs a monocular depth model (Depth Anything V2 Small, ONNX, on the CPU) on the newest frame, at most
-     ``--hz`` times a second (on the Pi it takes about a second), and posts a free-space summary to POST /vision/freespace: for five vertical strips of the lower half of the
+  2. runs a monocular depth model on the newest frame, at most ``--hz`` times a second, and posts a
+     free-space summary to POST /vision/freespace: for five vertical strips of the lower half of the
      frame, how close the nearest surface is. lab/vision.py turns that into "blocked" and stops
-     find's walking. This is class-agnostic: a chair leg, a cable, a shoe all count,
-     With the sidewalk segmenter (``Surface``, SegFormer-B0 on Cityscapes), each strip also says how much
-     of the ground just ahead of the feet is sidewalk (``sidewalk_frac``) or road (``road_frac``):
-     navigation walks only on sidewalk it sees (lab/nav_agent.py),
-     The segmenter runs on every ``--surface-every``-th depth frame (default 2); the others reuse its
-     last answer when that is at most SURFACE_REUSE_S older,
+     find's walking. This is class-agnostic: a chair leg, a cable, a shoe all count. The model
+     (``--depth-on``): SC-Depth v3 on the Hailo-8 (``HailoDepth``, ~10 frames a second, shared with the
+     detector) when the chip and its HEF are there, else Depth Anything V2 Small on the CPU (about one
+     frame a second on the Pi: at walking pace that is a metre between looks).
+     With the segmenter (``Surface``, SegFormer-B0 on Cityscapes), each strip also says how much of the
+     ground ahead is grass: ``grass_near_frac`` for the ground 0.3-1 m ahead of the feet, ``grass_frac``
+     for 1-3 m (and sidewalk_frac / road_frac). Navigation never walks onto grass (lab/nav_agent.py); every
+     other surface is fine. Grass is a pixel the segmenter calls terrain or vegetation **and** that is green:
+     Cityscapes' "terrain" is grass and soil alike, and campus has dirt and decomposed-granite paths. The
+     segmenter has its own loop (``--surface-hz``), so it never slows the depth posts; each post carries
+     its latest answer when that is at most SURFACE_REUSE_S older than the depth frame,
   3. runs the COCO object detector on every frame step 1 fetches (the Hailo-8: ~12 ms) and posts its boxes to
      POST /vision/detections,
   4. asks the robot what find's walk-up wants (GET /vision/wanted) and, when there is something, asks
@@ -38,7 +43,7 @@ Gemma is a vision model asked through Google's API with the Gemini key (gemini-3
 default; ``--no-gemma`` turns it off). Depth needs the ONNX file (see
 fetch_depth_model() or --depth-model), the segmenter its own (--fetch-surface-model, about 15 MB).
 Without the depth model this still does 3-5; without Gemma it still does 1-2; without the segmenter
-the strips carry no sidewalk_frac, and navigation's sidewalk rule stays out of the way.
+the strips carry no grass numbers, and navigation's grass rule stays out of the way.
 
 Install:  python3 -m pip install -r vision/requirements.txt
 """
@@ -292,19 +297,135 @@ class Depth:
         return np.maximum(y, 0.0), None  # relative inverse depth: bigger = closer
 
 
-# ============================================================ the sidewalk segmenter (navigation's sidewalk rule)
+def ellipse_mask(h: int, w: int) -> np.ndarray:
+    """circle_mask for a map that isn't square (the disc crop squeezed to a model's h x w input)."""
+    yy, xx = np.mgrid[0:h, 0:w]
+    return ((xx - (w - 1) / 2.0) / (0.98 * w / 2.0)) ** 2 + ((yy - (h - 1) / 2.0) / (0.98 * h / 2.0)) ** 2 <= 1.0
+
+
+# SC-Depth v3 compiled for the Hailo-8 (Hailo's model zoo, NYU depth): ~10 frames a second on the chip, where
+# Depth Anything takes about a second on the Pi's CPU. Its output is a disparity (bigger = closer), which is
+# all freespace_from_closeness needs (it reads where a vertical surface's base meets the floor, not metres).
+HAILO_DEPTH_HEFS = [Path("/usr/share/hailo-models/scdepthv3_h8.hef"), HERE / "models" / "scdepthv3.hef"]
+HAILO_DEPTH_URL = "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v{version}/hailo8/scdepthv3.hef"
+
+
+class HailoDepth:
+    """SC-Depth v3 on the Hailo-8, through hailort.service (shared with the detector and the robot stack's own
+    person detector, like HailoDetector). Same answers as Depth: (closeness map, None)."""
+
+    metric = False
+
+    def __init__(self, hef: Path):
+        from hailo_platform import FormatType, HailoSchedulingAlgorithm, VDevice
+
+        if not Path(hef).exists():
+            raise FileNotFoundError(f"no HEF at {hef}")
+        params = VDevice.create_params()
+        params.scheduling_algorithm = HailoSchedulingAlgorithm.ROUND_ROBIN
+        params.multi_process_service = True
+        params.group_id = "SHARED"
+        self.device = VDevice(params)
+        self.model = self.device.create_infer_model(str(hef))
+        self.model.input().set_format_type(FormatType.UINT8)
+        self.model.output().set_format_type(FormatType.FLOAT32)
+        self.h, self.w = self.model.input().shape[0], self.model.input().shape[1]
+        self.size = self.w
+        self._ctx = self.model.configure()
+        self.configured = self._ctx.__enter__()
+        self.out_name = self.model.output().name
+        self.out = np.empty(self.model.output().shape, dtype=np.float32)
+        self.lock = threading.Lock()
+        self.closed = False
+        atexit.register(self.close)  # as HailoDetector: leaving without letting go crashed hailort.service
+
+    def close(self) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            try:
+                self._ctx.__exit__(None, None, None)
+                self.device.release()
+            except Exception as e:
+                log.warning("closing the Hailo depth model: %s", e)
+
+    def closeness(self, image) -> tuple[np.ndarray, None]:
+        from PIL import Image
+
+        x = np.array(image.convert("RGB").resize((self.w, self.h), Image.BILINEAR), dtype=np.uint8)
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("the Hailo depth model is closed")
+            b = self.configured.create_bindings(output_buffers={self.out_name: self.out})
+            b.input().set_buffer(x)
+            self.configured.run([b], 5000)
+            y = np.squeeze(np.array(b.output().get_buffer(), dtype=np.float32))
+        if y.min() < 0.0 or y.max() > 1.0:  # the raw logits: the model's own sigmoid makes the disparity
+            y = 1.0 / (1.0 + np.exp(-y))
+        return y, None
+
+
+def hailo_depth_hef() -> Path | None:
+    return next((p for p in HAILO_DEPTH_HEFS if p.exists()), None)
+
+
+def fetch_hailo_depth_model(version: str, path: Path = HAILO_DEPTH_HEFS[1]) -> Path:
+    """Download SC-Depth v3 for the Hailo-8 (about 4 MB) from Hailo's model zoo; version: HailoRT's (2.14.0)."""
+    if path.exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    url = HAILO_DEPTH_URL.format(version=version)
+    print(f"downloading {url} -> {path} ...", file=sys.stderr)
+    tmp = path.with_suffix(".part")
+    urllib.request.urlretrieve(url, tmp)
+    tmp.rename(path)
+    return path
+
+
+def make_depth(choice: str, model: Path, *, metric: bool, threads: int, size: int):
+    """The depth model: SC-Depth v3 on the Hailo-8 ('auto' or 'hailo'), else Depth Anything on the CPU
+    ('auto' or 'cpu'). None when neither works, with the reason in the log."""
+    if choice in ("auto", "hailo"):
+        hef = hailo_depth_hef()
+        try:
+            if hef is None:
+                raise FileNotFoundError("no scdepthv3 HEF (run with --fetch-hailo-depth-model)")
+            d = HailoDepth(hef)
+            log.info("depth model: SC-Depth v3 on the Hailo-8 (%s, %dx%d)", hef.name, d.w, d.h)
+            return d
+        except Exception as e:
+            log.warning("Hailo depth unavailable (%s)%s", e, "; using Depth Anything on the CPU" if choice == "auto" else "")
+            if choice == "hailo":
+                return None
+    if not model.exists():
+        log.warning("no depth model at %s: run with --fetch-depth-model (about 99 MB); depth is off", model)
+        return None
+    d = Depth(model, metric=metric, threads=threads, size=size)
+    log.info("depth model %s (%s, %d px, CPU)", model.name, "metric" if metric else "relative", d.size)
+    return d
+
+
+# ============================================================ the segmenter (navigation's grass rule)
 DEFAULT_SURFACE_MODEL = HERE / "models" / "segformer_b0_cityscapes.onnx"
 # SegFormer-B0 fine-tuned on Cityscapes (NVIDIA), exported to ONNX by Xenova (~15 MB). Cityscapes keeps road,
 # sidewalk and terrain (grass, dirt) apart, which is the split the rule needs. 256 px on a laptop: ~15 ms.
 SURFACE_MODEL_URL = ("https://huggingface.co/Xenova/segformer-b0-finetuned-cityscapes-512-1024/resolve/main/"
                      "onnx/model.onnx")
 SURFACE_INPUT = 256
-ROAD, SIDEWALK = 0, 1  # Cityscapes' train ids
+ROAD, SIDEWALK, VEGETATION, TERRAIN = 0, 1, 8, 9  # Cityscapes' train ids
 # Things standing on the ground (person, rider, car ... bicycle, pole, traffic light and sign): they hide
 # the ground, so they are left out of a strip's count (obstacles are the depth sense's and the detector's job).
 SURFACE_OBJECTS = [5, 6, 7, 11, 12, 13, 14, 15, 16, 17, 18]
-GROUND_NEAR_M, GROUND_FAR_M = 0.5, 3.0  # the ground each strip is judged on: this far ahead of the camera
+GROUND_NEAR_M, GROUND_FAR_M = 0.5, 3.0  # the ground sidewalk_frac / road_frac are judged on
+GRASS_FEET_M = (0.3, 1.0)  # grass_near_frac: the ground the next step or two lands on
+GRASS_AHEAD_M = (1.0, 3.0)  # grass_frac: the ground a couple of seconds ahead at a walk
 MIN_GROUND_SEEN = 0.2  # a strip whose band is less than this much ground (a crowd in the way) posts no surface
+# Green, for "is this terrain grass or a dirt path": green the brightest channel (above red, well above blue),
+# with some colour in it (not grey concrete in shade) and not black. Dry brown grass won't count.
+GREEN_OVER_BLUE = 1.08
+GREEN_MIN_SAT = 0.12
+GREEN_MIN_VALUE = 0.08
 
 
 class Surface:
@@ -329,36 +450,61 @@ class Surface:
         return np.argmax(logits[0], axis=0).astype(np.int16)
 
 
-def ground_rows(n: int, cam_height_m: float) -> tuple[int, int]:
-    """The rows of an n-row disc crop where the ground GROUND_NEAR_M .. GROUND_FAR_M ahead is, for a level
-    camera cam_height_m up: ground d away is atan(h / d) below the horizon, and on the equidistant fisheye
+def ground_rows(n: int, cam_height_m: float, near_m: float = GROUND_NEAR_M, far_m: float = GROUND_FAR_M) -> tuple[int, int]:
+    """The rows of an n-row disc crop where the ground near_m .. far_m ahead is, for a level camera
+    cam_height_m up: ground d away is atan(h / d) below the horizon, and on the equidistant fisheye
     elevation is linear in the row (the same model as nearest_surface_deg)."""
     def row(d: float) -> int:
         return int(round(n * (0.5 + np.degrees(np.arctan2(cam_height_m, d)) / 180.0)))
 
-    top, bottom = row(GROUND_FAR_M), row(GROUND_NEAR_M)
+    top, bottom = row(far_m), row(near_m)
     return top, max(bottom, top + 1)
 
 
+def green_mask(rgb: np.ndarray) -> np.ndarray:
+    """Which pixels of an (n, w, 3) uint8 image are green (grass, not soil, gravel or concrete)."""
+    x = rgb.astype(np.float32) / 255.0
+    r, g, b = x[..., 0], x[..., 1], x[..., 2]
+    mx, mn = x.max(axis=-1), x.min(axis=-1)
+    sat = (mx - mn) / np.maximum(mx, 1e-6)
+    return (g >= r) & (g >= GREEN_OVER_BLUE * b) & (sat >= GREEN_MIN_SAT) & (mx >= GREEN_MIN_VALUE)
+
+
 def surface_strips(labels: np.ndarray, mask: np.ndarray | None = None, hfov_deg: float = HFOV_DEG,
-                   cam_height_m: float = CAM_HEIGHT_STANDING_M) -> dict[str, dict]:
+                   cam_height_m: float = CAM_HEIGHT_STANDING_M, rgb: np.ndarray | None = None) -> dict[str, dict]:
     """For each strip: sidewalk_frac and road_frac, the shares of its ground band labelled so (things
-    standing on it left out), or nothing for a strip that sees too little ground."""
+    standing on it left out), and grass_near_frac / grass_frac, the share of the ground 0.3-1 m / 1-3 m
+    ahead that is grass. rgb: the crop at the labels' size, for the green check (without it, terrain
+    counts as grass). A strip that sees too little ground has no entry (or lacks that band's number)."""
     n, w = labels.shape
     valid = np.ones_like(labels, dtype=bool) if mask is None else mask
     if valid.shape != labels.shape:  # the mask was made for another size: scale it
         yy = (np.arange(n) * valid.shape[0] // n)[:, None]
         xx = (np.arange(w) * valid.shape[1] // w)[None, :]
         valid = valid[yy, xx]
-    top, bottom = ground_rows(n, cam_height_m)
+    if rgb is not None and rgb.shape[:2] == labels.shape:
+        grass = np.isin(labels, (VEGETATION, TERRAIN)) & green_mask(rgb)
+    else:
+        grass = labels == TERRAIN
+    bands = {"sidewalk": ground_rows(n, cam_height_m), "grass_near_frac": ground_rows(n, cam_height_m, *GRASS_FEET_M),
+             "grass_frac": ground_rows(n, cam_height_m, *GRASS_AHEAD_M)}
     out = {}
     for name, x0, x1 in zip(STRIPS, (e := strip_edges(w, hfov_deg))[:-1], e[1:]):
-        lab = labels[top:bottom, x0:x1][valid[top:bottom, x0:x1]]
-        ground = lab[~np.isin(lab, SURFACE_OBJECTS)]
-        if lab.size == 0 or ground.size < MIN_GROUND_SEEN * lab.size:
-            continue
-        out[name] = {"sidewalk_frac": round(float(np.mean(ground == SIDEWALK)), 2),
-                     "road_frac": round(float(np.mean(ground == ROAD)), 2)}
+        st = {}
+        for key, (top, bottom) in bands.items():
+            v = valid[top:bottom, x0:x1]
+            lab = labels[top:bottom, x0:x1][v]
+            ground = ~np.isin(lab, SURFACE_OBJECTS)
+            if lab.size == 0 or ground.sum() < MIN_GROUND_SEEN * lab.size:
+                continue
+            if key == "sidewalk":
+                g = lab[ground]
+                st["sidewalk_frac"] = round(float(np.mean(g == SIDEWALK)), 2)
+                st["road_frac"] = round(float(np.mean(g == ROAD)), 2)
+            else:
+                st[key] = round(float(np.mean(grass[top:bottom, x0:x1][v][ground])), 2)
+        if st:
+            out[name] = st
     return out
 
 
@@ -805,8 +951,8 @@ def next_period(status: dict, hz: float) -> float | None:
 
 
 DETECT_HZ = 5.0  # the camera loop (fetch, crop, detector) while the robot needs eyes: the Hailo takes ~12 ms a frame
-SURFACE_EVERY = 2  # the segmenter runs on every Nth depth frame; the others reuse its last answer ...
-SURFACE_REUSE_S = 1.5  # ... only if that answer's frame is at most this much older (else it runs anyway)
+SURFACE_HZ = 2.0  # the segmenter's own loop runs at most this often ...
+SURFACE_REUSE_S = 1.5  # ... and a depth post carries its answer only if that frame is at most this far from its own
 
 
 @dataclass
@@ -851,15 +997,17 @@ class Eyes:
                     posts). On the Hailo the detector takes ~12 ms, so the named-obstacle stop sees a person
                     within about 1/detect_hz s, instead of waiting behind the depth model.
       depth_loop    takes the newest frame the camera loop has (never one it has done already), at most at hz:
-                    depth (the CPU's slowest job, ~1 s on the Pi) and the sidewalk segmenter (every
-                    surface_every-th depth frame), then posts the strips, aged from that frame.
+                    depth (the Hailo: ~0.1 s; the CPU model: ~1 s on the Pi), then posts the strips, aged from
+                    that frame, with the segmenter's latest answer if it is from about the same time.
+      surface_loop  the segmenter (grass), on the newest frame, at most surface_hz: its own thread, so it
+                    never slows the depth posts.
       gemma_loop    the wanted thing (find) and scene descriptions, through Google's API, on the newest frame.
     """
 
     def __init__(self, robot: RobotLink | None, depth: Depth | None, gemma: Gemma | None, *, hz: float,
                  describe_every: float, advertise: str, hfov_deg: float = HFOV_DEG, wb: bool = True,
                  detector: "Detector | None" = None, source: str = "", always: bool = False,
-                 surface: Surface | None = None, detect_hz: float = DETECT_HZ, surface_every: int = SURFACE_EVERY):
+                 surface: Surface | None = None, detect_hz: float = DETECT_HZ, surface_hz: float = SURFACE_HZ):
         self.robot, self.depth, self.gemma, self.detector, self.surface = robot, depth, gemma, detector, surface
         self.source = source or socket.gethostname()
         self.always = always  # no gating: full rate whatever the robot is doing (for testing)
@@ -869,7 +1017,7 @@ class Eyes:
         self.hz, self.describe_every, self.advertise, self.hfov_deg, self.wb = hz, describe_every, advertise, hfov_deg, wb
         # Without a detector the camera loop has nothing fast to feed: it fetches only as often as depth runs.
         self.detect_hz = detect_hz if detector else hz
-        self.surface_every = max(1, int(surface_every))
+        self.surface_hz = max(0.1, float(surface_hz))
         self.frame: Frame | None = None  # the newest frame
         self.lock = threading.Lock()
         self.new_frame = threading.Condition(self.lock)
@@ -877,10 +1025,10 @@ class Eyes:
         self.wanted: str | None = None
         self.summary: list[dict] = []
         self.circle: tuple[float, float, float] = (0.5, 0.5, 0.5)  # the fisheye's disc, found from the frames
-        self.mask = circle_mask(depth.size if depth else DEPTH_INPUT)
+        self.mask = circle_mask(depth.size if depth else DEPTH_INPUT)  # the segmenter's (scaled to its size)
+        self.masks: dict[tuple[int, int], np.ndarray] = {}  # the depth map's, by its shape
         self.cam_height_m = CAM_HEIGHT_STANDING_M  # the robot says which (standing or lying) with each reply
         self.surface_last: tuple[float, dict] | None = None  # (frame taken, strips) of the segmenter's last answer
-        self.surface_skipped = 0
         self.rates = {"camera": Rate(), "detect": Rate(), "depth": Rate(), "surface": Rate()}
         self.stats = {"frames": 0, "frame_ms": 0.0, "detect_ms": 0.0, "depth_ms": 0.0, "gemma_ms": 0.0, "surface_ms": 0.0}
 
@@ -998,13 +1146,17 @@ class Eyes:
 
     def depth_frame(self, f: Frame) -> None:
         try:
-            mask = self.mask if self.circle[2] < 0.5 else None
             t0 = time.time()
             closeness, metric = self.depth.closeness(f.crop)
+            mask = None
+            if self.circle[2] < 0.5:
+                mask = self.masks.get(closeness.shape)
+                if mask is None:
+                    mask = self.masks[closeness.shape] = ellipse_mask(*closeness.shape)
             summary = freespace_from_closeness(closeness, metric, self.hfov_deg, mask, self.cam_height_m, f.geom, f.size)
             self.stats["depth_ms"] = (time.time() - t0) * 1000
             if self.surface:
-                surf = self.surface_for(f, mask)
+                surf = self.surface_near(f)
                 for st in summary:
                     st.update(surf.get(st["name"], {}))
             self.summary = summary
@@ -1019,26 +1171,48 @@ class Eyes:
         except Exception as e:  # a bad frame must not kill the eyes
             log.warning("depth failed: %s", e)
 
-    def surface_for(self, f: Frame, mask) -> dict:
-        """The segmenter's strips for this frame: run it on every surface_every-th depth frame, else reuse its
-        last answer if that is from a frame at most SURFACE_REUSE_S older (the ground ahead changes slowly at a
-        walk, but not while turning: an old answer is never reused for long)."""
-        last = self.surface_last
-        if (last is not None and self.surface_skipped < self.surface_every - 1
-                and 0.0 <= f.taken - last[0] <= SURFACE_REUSE_S):
-            self.surface_skipped += 1
-            return last[1]
+    def surface_once(self, f: Frame) -> dict:
+        """The segmenter on one frame: its strips (grass, sidewalk, road), kept as surface_last."""
         t1 = time.time()
         try:
-            surf = surface_strips(self.surface.labels(f.crop), mask, self.hfov_deg, self.cam_height_m)
+            labels = self.surface.labels(f.crop)
+            from PIL import Image
+
+            rgb = np.asarray(f.crop.convert("RGB").resize((labels.shape[1], labels.shape[0]), Image.BILINEAR), dtype=np.uint8)
+            surf = surface_strips(labels, self.mask if self.circle[2] < 0.5 else None, self.hfov_deg, self.cam_height_m, rgb)
         except Exception as e:  # the segmenter failing must not take the depth sense with it
             log.warning("segmenter failed: %s", e)
             self.surface_last = None
             return {}
-        self.surface_last, self.surface_skipped = (f.taken, surf), 0
+        self.surface_last = (f.taken, surf)
         self.stats["surface_ms"] = (time.time() - t1) * 1000
         self.rates["surface"].tick(time.time())
         return surf
+
+    def surface_near(self, f: Frame) -> dict:
+        """The segmenter's latest strips if its frame is within SURFACE_REUSE_S of this one (the ground ahead
+        changes slowly at a walk, but not while turning), else nothing (no grass data: the rule stands aside)."""
+        last = self.surface_last
+        if last is None or abs(f.taken - last[0]) > SURFACE_REUSE_S:
+            return {}
+        return last[1]
+
+    # ---- segmenter loop: the newest frame, at most surface_hz
+    def surface_loop(self) -> None:
+        if not self.surface or not self.depth:  # (its strips ride on the depth posts)
+            return
+        done = 0
+        while not self.stop.is_set():
+            with self.new_frame:
+                while not self.stop.is_set() and (self.frame is None or self.frame.seq == done):
+                    self.new_frame.wait(POLL_S)
+                f = self.frame
+            if self.stop.is_set() or f is None:
+                break
+            done = f.seq
+            t0 = time.time()
+            self.surface_once(f)
+            self.nap(t0 + 1.0 / self.surface_hz - time.time())
 
     # ---- Gemma loop: track the wanted thing, else describe now and then
     def gemma_loop(self) -> None:
@@ -1212,24 +1386,28 @@ def main() -> None:
     ap.add_argument("--robot", default="http://localhost:8000", help="the robot server (through the SSH tunnel)")
     ap.add_argument("--image", help="one image instead of the robot: print the depth summary and exit")
     ap.add_argument("--look", help="with --image: a question for Gemma about it")
-    ap.add_argument("--hz", type=float, default=5.0, help="depth frames per second at most while the robot needs eyes (idle: one every 5 s)")
+    ap.add_argument("--hz", type=float, default=10.0, help="depth frames per second at most while the robot needs eyes (idle: one every 5 s; the CPU model manages about 1)")
     ap.add_argument("--detect-hz", type=float, default=DETECT_HZ,
                     help="camera frames (and object detector runs) per second while the robot needs eyes; its own loop, not held up by depth")
-    ap.add_argument("--surface-every", type=int, default=SURFACE_EVERY,
-                    help=f"run the sidewalk segmenter on every Nth depth frame; the others reuse its answer if it is at most {SURFACE_REUSE_S:g} s older")
+    ap.add_argument("--surface-hz", type=float, default=SURFACE_HZ,
+                    help="the segmenter's own loop (grass) runs at most this often")
     ap.add_argument("--always", action="store_true", help="full rate always: no idling, no standing down for another eyes service")
     ap.add_argument("--source", default="", help="this service's name in the robot's bookkeeping (default: the hostname)")
     ap.add_argument("--port", type=int, default=8100, help="where /look is served")
     ap.add_argument("--advertise", default="http://127.0.0.1:8100",
                     help="the url the robot uses to reach /look (127.0.0.1 works on the Pi, or through ssh -R 8100:localhost:8100)")
+    ap.add_argument("--depth-on", choices=["auto", "hailo", "cpu"], default="auto",
+                    help="auto: SC-Depth v3 on the Hailo-8 if its HEF is there, else Depth Anything on the CPU")
+    ap.add_argument("--fetch-hailo-depth-model", metavar="HAILORT_VERSION",
+                    help="download the Hailo depth HEF for this HailoRT version (e.g. 2.14.0) if it is missing")
     ap.add_argument("--depth-model", type=Path, default=DEFAULT_DEPTH_MODEL)
     ap.add_argument("--fetch-depth-model", action="store_true", help="download the depth model if it is missing")
     ap.add_argument("--metric", action="store_true", help="the depth model outputs metres (a metric-indoor export)")
     ap.add_argument("--depth-size", type=int, default=DEPTH_INPUT, help="the depth model's input in pixels (a multiple of 14; the Pi: 168)")
     ap.add_argument("--no-depth", action="store_true")
-    ap.add_argument("--surface-model", type=Path, default=DEFAULT_SURFACE_MODEL, help="the sidewalk segmenter (navigation)")
-    ap.add_argument("--fetch-surface-model", action="store_true", help="download the sidewalk segmenter if it is missing (about 15 MB)")
-    ap.add_argument("--no-surface", action="store_true", help="no sidewalk segmenter: navigation's sidewalk rule stays off")
+    ap.add_argument("--surface-model", type=Path, default=DEFAULT_SURFACE_MODEL, help="the segmenter (navigation's grass rule)")
+    ap.add_argument("--fetch-surface-model", action="store_true", help="download the segmenter if it is missing (about 15 MB)")
+    ap.add_argument("--no-surface", action="store_true", help="no segmenter: navigation's grass rule stays off")
     ap.add_argument("--detector-model", type=Path, default=DEFAULT_DETECTOR_MODEL)
     ap.add_argument("--fetch-detector-model", action="store_true", help="download the COCO detector model if it is missing (about 4 MB)")
     ap.add_argument("--no-detector", action="store_true")
@@ -1254,13 +1432,14 @@ def main() -> None:
 
     depth = None
     if not a.no_depth:
-        if a.fetch_depth_model:
+        if a.fetch_hailo_depth_model and a.depth_on != "cpu":
+            try:
+                fetch_hailo_depth_model(a.fetch_hailo_depth_model)
+            except Exception as e:
+                log.warning("couldn't download the Hailo depth HEF: %s", e)
+        if a.fetch_depth_model and a.depth_on != "hailo":
             fetch_depth_model(a.depth_model)
-        if a.depth_model.exists():
-            depth = Depth(a.depth_model, metric=a.metric, threads=a.threads, size=a.depth_size)
-            log.info("depth model %s (%s, %d px)", a.depth_model.name, "metric" if a.metric else "relative", depth.size)
-        else:
-            log.warning("no depth model at %s: run with --fetch-depth-model (about 99 MB); depth is off", a.depth_model)
+        depth = make_depth(a.depth_on, a.depth_model, metric=a.metric, threads=a.threads, size=a.depth_size)
     surface = None
     if not a.no_surface:
         try:
@@ -1326,15 +1505,17 @@ def main() -> None:
             print(f"  ({ms:.0f} ms; blocked when the base's Lab 5 row >= 0.68 of the image; the stop row is 0.794: lab/fisheye_geom.py)")
         if surface:
             t0 = time.time()
-            surf = surface_strips(surface.labels(crop), circle_mask(surface.size // 4) if circle[2] < 0.5 else None,
-                                  a.hfov, a.cam_height)
+            labels = surface.labels(crop)
+            rgb = np.asarray(crop.convert("RGB").resize((labels.shape[1], labels.shape[0])), dtype=np.uint8)
+            surf = surface_strips(labels, circle_mask(labels.shape[0]) if circle[2] < 0.5 else None, a.hfov, a.cam_height, rgb)
             ms = (time.time() - t0) * 1000
             for name in STRIPS:
                 st = surf.get(name)
                 print(f"  {name:>13}: " + ("too little ground in view" if st is None else
-                      f"sidewalk {st['sidewalk_frac']:.0%}, road {st['road_frac']:.0%}"
-                      f" ({'walkable' if st['sidewalk_frac'] >= 0.5 else 'not sidewalk'})"))
-            print(f"  ({ms:.0f} ms; navigation walks a strip at sidewalk >= 50%: lab/vision.py SIDEWALK_MIN)")
+                      f"grass at the feet {st.get('grass_near_frac', float('nan')):.0%}, 1-3 m ahead"
+                      f" {st.get('grass_frac', float('nan')):.0%}; sidewalk {st.get('sidewalk_frac', float('nan')):.0%},"
+                      f" road {st.get('road_frac', float('nan')):.0%}"))
+            print(f"  ({ms:.0f} ms; navigation keeps off a strip at grass >= 40%: lab/vision.py GRASS_MIN)")
         if gemma and a.look:
             print("  Gemma:", gemma.answer(jpeg, a.look))
         elif gemma:
@@ -1343,11 +1524,12 @@ def main() -> None:
 
     eyes = Eyes(RobotLink(a.robot), depth, gemma, hz=a.hz, describe_every=a.describe_every, advertise=a.advertise,
                 hfov_deg=a.hfov, wb=not a.no_white_balance, detector=detector, source=a.source, always=a.always,
-                surface=surface, detect_hz=a.detect_hz, surface_every=a.surface_every)
+                surface=surface, detect_hz=a.detect_hz, surface_hz=a.surface_hz)
     eyes.serve(a.port)
     log.info("serving /look on port %d (robot reaches it at %s); frames from %s", a.port, a.advertise, a.robot)
     threading.Thread(target=eyes.gemma_loop, daemon=True, name="gemma").start()
     threading.Thread(target=eyes.depth_loop, daemon=True, name="depth").start()
+    threading.Thread(target=eyes.surface_loop, daemon=True, name="surface").start()
     try:
         eyes.camera_loop()  # the main thread: SIGTERM's exit lands here, and the Hailo is let go
     except KeyboardInterrupt:

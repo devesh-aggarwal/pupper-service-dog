@@ -78,11 +78,18 @@ By voice (or text, with `lab/chat.py`):
 **Only when called "Pupper"** (`lab/attention.py`). Gemini Live hears everyone near Pupper, and acted on
 bystanders' talk (an overheard "take two steps forward" walked it; "why is it dead?" stopped a route). Now a
 tool call runs only if someone said "Pupper" in the last 30 s (follow-ups like "yes, go" count), as the
-transcript writes it too: Popper, Puffer, Bopper, Copper, Papa, Pup. The robot server enforces it on every
+transcript writes it too: Popper, Puffer, Bopper, Copper, Papa, Pup, Hopper, Pepper, Ppper, and "Upper" starting a
+sentence. The robot server enforces it on every
 tool call (`POST /tools/<name>`, from the transcripts at `POST /heard`; the log says "IGNORED: not addressed
 as Pupper"), and the web app doesn't play Gemini's voice or captions for a turn nobody addressed to Pupper.
 Always allowed, whoever speaks: `stop`, `call_for_help`, `emergency_response`, `robot_status`, and answering a
-question Pupper itself asked (a road on a route). Messages from Pupper's own body are always spoken.
+question Pupper itself asked (a road on a route), but only with a person's words from the last 10 s.
+**Pupper's own voice** comes back through the microphone and Gemini transcribes it like anyone's (in the field it
+heard itself say "It is safe to proceed" and tried to approve its own road crossing with it): the web app sends a
+transcript heard mostly while Pupper was talking, or that repeats what it said in the last 20 s, as `own`, and
+the server never takes that as anyone's answer or as "Pupper". While Pupper waits on its own question, a plain
+go-ahead from a person ("go", "yes, it's clear", "keep going"; nothing with "no", "wait" or "stop" in it) answers
+it after 3 s if Gemini doesn't. Messages from Pupper's own body are always spoken.
 `PUPPER_WAKE_WORD=off` turns the server's rule off. Tests: `python3 lab/test.py attention`.
 
 ## What's where
@@ -446,18 +453,29 @@ through Google's API with the Gemini key; `PUPPER_EYES_GEMMA=off` for detector a
 `PUPPER_EYES=off` to skip it; log `/tmp/gemini-pupper/eyes.log`). `run_pupper.sh` installs its
 packages the first time.
 
-**Its loops.** Three threads, so the slow depth model never holds up the fast detector:
+**Its loops.** Four threads, so a slow model never holds up a fast one:
 
 | Loop | What it does | Rate on the Pi (`robot/start.sh`) |
 | --- | --- | --- |
 | camera | fetches a frame, crops it to the lens disc **once** (everything else reads that crop), runs the object detector and posts the boxes | `--detect-hz 5` (the Hailo takes ~12 ms): a person stepping in front is seen within about 0.2 s |
-| depth | depth (Depth Anything V2 Small on the CPU, about a second at `--depth-size 224`) on the newest frame (never one it has done), and the sidewalk segmenter on every other depth frame (`--surface-every 2`; the frames between reuse its answer only if it is at most 1.5 s older, `SURFACE_REUSE_S`) | at most `--hz 1`; slower if the model is |
+| depth | depth on the newest frame (never one it has done): SC-Depth v3 on the Hailo-8 when its HEF is there (`--depth-on auto`), else Depth Anything V2 Small on the CPU (about a second at `--depth-size 224`). Each post carries the segmenter's latest answer if its frame is within 1.5 s (`SURFACE_REUSE_S`) | at most `--hz 10`: ~10 on the Hailo, ~1 on the CPU |
+| surface | the segmenter (SegFormer-B0, Cityscapes) for navigation's grass rule, on the newest frame: its own loop, so it never slows the depth posts | `--surface-hz 2` |
 | gemma | the thing `find` wants, through Google's API, on the newest frame; nothing (no request, no JPEG) while nothing is wanted | about one a second while searching |
 
 Each post carries the age of the frame it came from, so a slow depth post never looks fresh. While idle, every
 loop drops to one frame every 5 s. `curl localhost:8100/health` (on the Pi; reads only) shows each loop's real
 rate and time: `camera_hz`, `detect_hz`, `depth_hz`, `surface_hz`, and `frame_ms`, `detect_ms`, `depth_ms`,
 `surface_ms`. Tests: `python3 lab/test.py eyes` (fake models with real delays; needs numpy and Pillow).
+
+**Depth on the Hailo-8.** At walking pace a depth frame a second old is a metre walked since that look, and the
+field test's depth ran at about 1 Hz (`--hz 1` and the CPU model). `HailoDepth` runs SC-Depth v3 from Hailo's model
+zoo (`scdepthv3.hef`, about 4 MB, trained on NYU indoor scenes; its disparity is all the floor-base rule needs)
+through `hailort.service`, shared like the detector. `robot/start.sh` fetches the HEF for the installed HailoRT
+once (HailoRT 4.N goes with model zoo 2.(N-6): `--fetch-hailo-depth-model 2.14.0` for HailoRT 4.20) into
+`vision/models/`, or uses `/usr/share/hailo-models/scdepthv3_h8.hef` if the Pi has it. If the chip or the HEF
+isn't there it falls back to Depth Anything on the CPU (`PUPPER_DEPTH_ON=cpu robot/start.sh` forces that; the
+log says which: "depth model: SC-Depth v3 on the Hailo-8"). Not yet checked outdoors on the robot: compare
+`python3 vision/eyes.py --image frame.jpg --depth-on hailo` with `--depth-on cpu` on a few saved frames.
 
 **The detector runs on the Hailo-8** (the AI accelerator on the Pi's PCIe slot) when it can:
 YOLOv8s (`/usr/share/hailo-models/yolov8s_h8.hef`, from the Pi's `hailo-all` package) takes about
@@ -563,14 +581,15 @@ and try it first on a short path with no street to cross.
 | Layer | What it does |
 | --- | --- |
 | Navigator agent | Gemini with function calling (`PUPPER_NAV_MODEL`, default `gemini-3.5-flash-lite`, the Gemini key), deciding between moves and whenever the layer below reports: `follow_route` (walk the current step), `detour` (a few metres to one side), `reroute` (a new Google route from here), `look` (a question about the camera's view), `surroundings`, `wait`, `say`, `ask_person`, `finish`. It never sends a speed. Without Gemini, or when a call fails, `RuleBrain` decides by fixed rules (detour each side, then reroute, then ask); `PUPPER_NAV_BRAIN=rules` uses only the rules |
-| Local planner | 20 Hz, no LLM: steers toward the subgoal (6 m ahead on the route's line, or a detour point) through what is open, by the depth strips and the detector's boxes (`choose_heading`): straight when the way is open, else the open direction nearest the goal with room for its body, keeping to one side while going around something. Reports `stuck` when nothing is open for 8 s or it gets no closer for 15 s |
-| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; a crossing gate: a step that crosses something ("Cross ...") or turns onto a named road ("onto Serra St", "onto Samuel Morris Way") needs the person's OK first ("toward ..." and paths, malls and axes don't); and a battery guard: `navigate` refuses below 30%, warns when the route is probably longer than the battery lasts (about 2% a minute of walking, plus a 15% reserve), and a walk stops and asks the person below 20%; and the sidewalk rule (below) |
+| Local planner | 20 Hz, no LLM: steers toward the subgoal (along the route, or a detour point) through what is open, by the depth strips and the detector's boxes (`choose_heading`): straight when the way is open, else the open direction nearest the goal with room for its body, keeping to one side while going around something. It walks like a person (below): about 1 m/s, slowing for what is close in the way it goes, curving around things while walking. Reports `stuck` when nothing is open for 15 s or it gets no closer for 15 s; the first two times it steps aside by itself (no decision) |
+| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; a crossing gate: a step that crosses something ("Cross ...") or turns onto a named road ("onto Serra St", "onto Samuel Morris Way") needs the person's OK first ("toward ..." and paths, malls and axes don't); and a battery guard: `navigate` refuses below 30%, warns when the route is probably longer than the battery lasts (about 2% a minute of walking, plus a 15% reserve), and a walk stops and asks the person below 20%; the grass rule (below); and "arrived" only where the route ends (`finish(arrived)` is refused more than 15 m from it by GPS: `not_there_yet`; in the field Gemini said "arrived" too early) |
 
 Outgoing calls (Gemini, Google's routes, Gemma) try IPv4 before IPv6 (`prefer_ipv4` in `robot/server.py` and `vision/eyes.py`): on a phone's hotspot the Pi gets IPv6 addresses that go nowhere, and the navigator's first Gemini call hung for a minute. GPS sentences can be GGA or RMC (GPS2IP can be set to send only RMC; RMC has no accuracy, so the rough-GPS checks don't apply to it).
 
 Between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s) the position is dead reckoned from the speeds
 sent and the compass, and pulled toward each new fix. One navigation is one queued job: `stop` and the
-e-stop end it. When the agent asks the person something, the job ends and the plan waits; `navigation(action=
+e-stop end it. When the agent asks the person something, the job ends and the plan waits (nobody answers: it
+asks once more after 20 s); `navigation(action=
 "continue", reply="...")` carries their answer back (and approves a road step), `skip` moves past a step they
 carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collapse watch is held off while it
 walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
@@ -583,21 +602,41 @@ roughly in the step's direction, curving with the path, preferring the way with 
 it back toward the route when it is more than 8 m off (`CORRECT_M`; within that it is within GPS's own error),
 and stops it at 25 m (`OFF_COURSE_M`). It hands back to the agent when the turn is close (`decision_zone_m`, a
 quarter of the step, 15-30 m), at the end of a straight-on step, when the path leads well away from the route
-(`path_diverges`), or when it is off course. For now the agent then walks the last metres to the corner with
-`follow_route`; looking for the turn with the camera (`inspect_junction`, `take_turn`) comes next. A step goes
-where Pupper faces: with sidewalk only to one side, it turns in place toward it before stepping.
+(`path_diverges`), or when it is off course. A step goes where Pupper faces: with something close straight ahead
+it turns in place toward the way on before stepping. At the destination it counts as arrived when level with it
+(within 3 m) and within GPS's error (8 m) of it; farther to one side, it walks to it.
+
+**Walking pace, without stop-and-go** (the 2026-12-01 field test: it crawled at 0.25-0.4 m/s, 393 m took 21
+minutes, and it stopped, turned, second-guessed itself and stopped again, with 37 Gemini decisions on one
+route). Now: about **1.0 m/s** (`NAV_SPEED`, a little under a person's ~1.3 m/s; "slower" / "faster" step through
+0.5, 0.65, 0.8, 0.9, 1.0). The speed follows the clear space in the way it goes and straight ahead (full at 2 m,
+down to `CRAWL_SPEED` near something), never faster than it could stop in with the depth sense's last look
+(clear space / (that frame's age + 0.5 s): about 0.8 m/s with the CPU model's 1.5 s old frames; 0.6 m/s with no
+depth at all), slower in a sharp curve, and it speeds up gently (1 m/s a second). It steers by the planner's
+choice smoothed (a noisy depth frame flipping the best way doesn't jerk it), and turns in place only for a change
+of more than 70 deg (it was 35). One depth frame saying "something low is in the way" doesn't stop a step: two in
+a row do ("right at my feet" stops at once). The legs don't stop between one walking tool and the next, and the
+obvious next steps need no decision: stuck -> step 2 m aside toward the more open side, then back to walking (twice
+before the navigator is asked); only grass ahead -> step toward the side with less grass. Pupper stands still only
+while the navigator really decides (a reroute, a road, a missed turn, something that stays in the way).
 
 **Finding the turn by what it sees** (`approach_turn`, `inspect_junction`, `take_turn`, `continue_past`). Near a
 turn (`follow_path`'s decision zone) Pupper walks on slowly watching the turn's side: the depth strip that looks
 across at it (60 deg) reads a wall, hedge or building line beside the path (under 3 m), and a path going off shows
-as a gap in it (over 3.5 m for 0.4 m of walking). At an opening, or at the GPS corner when there is no wall to see
-a gap in, it looks properly: the camera is asked (Gemini, JSON) which ways there are, what they are (a path, or a
-driveway, which isn't), whether there is a road crossing and any street sign; for a sharp turn it first turns 45
-deg toward it to look. It takes the turn only when a path is on the expected side **and** GPS puts the turn within
+as a gap in it (over 3.5 m for 0.4 m of walking); side ranges may be up to 4 s old (with 1 Hz depth the
+junctions in the field never got any). Within 12 m of the turn by GPS it also asks the camera about the junction
+every 3 s **while walking** (Gemini, JSON: which ways there are, what they are (a path, or a driveway, which
+isn't), where each starts (right beside, within 5 m, further on), whether there is a road crossing and any
+street sign), so a path the camera says starts right beside it is an opening too, and the inspection usually
+has an answer at hand (at most 4 s old) instead of standing still for one. At an opening, or at the GPS corner
+when there is no wall to see a gap in, it looks properly; for a sharp turn with no fresh answer it first turns 45
+deg toward it to look. A path that starts further on isn't this turn yet. It takes the turn only when a path is on the expected side **and** GPS puts the turn within
 8 m (`TURN_GPS_M`): vision and depth say whether there is a turn, GPS whether it is this one. "Not this one"
 walks on 5 m and looks again (3 times at most); more than 15 m past the corner is a missed turn (it reroutes). A
 crossing or a road: it asks first. Without the camera, depth and GPS together decide. `take_turn` walks up to the
-middle of the gap, turns by the compass, checks the way is open, and **resets its position at the corner**,
+middle of the gap (3 m on if the camera said the path starts within 5 m; 2 m on at a corner only GPS found: in the
+field it turned a few metres short, onto grass), turns by the compass, checks the way is open, and **resets its
+position at the corner**,
 learning how far GPS reads off so later fixes don't drag it back (`Pose.relocate`). The obvious steps happen
 without a Gemini decision; the navigator is asked when it is unclear (and `RuleBrain` has the same rules).
 
@@ -614,33 +653,43 @@ for word, and work without Gemini; Gemini is told not to repeat them. Verbosity:
 turns, arrival, detours, things close by, and "Still on Lomita Mall, about 100 steps to go" every 50 m or a
 minute on a long stretch), `normal` (no reminders), `quiet` (turns, roads and arrival only).
 
-**Voice controls** (`navigation`'s actions, also while walking): "slower" / "faster" (0.25, 0.32, 0.4, 0.5 m/s;
-the planner reads it every tick), "talk less" / "more detail" (`quieter` / `more_detail`), and "where are we?"
+**Voice controls** (`navigation`'s actions, also while walking): "slower" / "faster" (0.5, 0.65, 0.8, 0.9, 1.0 m/s;
+the planner reads it every tick), "the grass is fine" (`grass_ok`: walks on grass until the next turn), "talk
+less" / "more detail" (`quieter` / `more_detail`), and "where are we?"
 (`status`: "We're on Lomita Mall, heading north. In about 40 steps we turn right onto Panama Mall. About 70
 steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robot/start.sh` doesn't).
 
-**Turning the sidewalk model off.** `PUPPER_SIDEWALK=off robot/start.sh` starts the eyes service without the sidewalk segmenter (`--no-surface`) and turns navigation's sidewalk rule off (`PUPPER_SIDEWALK_ONLY=off`): walks then keep to the route by GPS and steer around obstacles, but don't know sidewalk from grass.
-
 **Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
 (its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
-local planner still steers by the depth sense either way, but nothing unnamed (a pole, a bollard, a curb)
-makes it stop. Walk beside it, or start with `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` (more false stops).
+local planner still steers and sets its speed by the depth sense either way, but nothing unnamed (a pole, a
+bollard, a curb) makes it stop. Walk beside it, or start with `PUPPER_DEPTH_OBSTACLES=on robot/start.sh`.
 
-**Sidewalk only.** Pupper walks only on sidewalk it can see. The eyes service's segmenter (SegFormer-B0 trained
-on Cityscapes, `Surface` in `vision/eyes.py`, about 15 MB, fetched once by `robot/start.sh`) labels each frame,
-and every depth strip also carries `sidewalk_frac`: the share of the ground 0.5-3 m ahead in that strip that is
-sidewalk (people, bikes and poles standing on it are left out). A strip under 50% sidewalk
-(`vision.SIDEWALK_MIN`) is closed to the local planner, so it steers back onto the sidewalk when GPS pulls it
-toward a lawn or the street. The supervisor never takes a forward step into a strip that isn't sidewalk. When
-none is visible ahead for 5 s, or the rule alone keeps it from getting closer, `follow_route` / `detour` stop
-with `no_sidewalk`: `RuleBrain` turns toward the side with more sidewalk once, then asks the person to guide it
-back. The rule is lifted on a road step the person has approved, so crossings still work. It stays out of the
-way when there is no surface data (no segmenter, or the depth model is off: the segmenter rides on its posts),
-with one warning in the log. `PUPPER_SIDEWALK_ONLY=off robot/start.sh` turns it off, for a campus path the
-model doesn't call sidewalk. To see what it sees, `GET /debug` shows `walkable` per strip and
-`verdict.sidewalk_ahead`, or run `python3 vision/eyes.py --image frame.jpg` on a saved frame. The model was
-trained on dashcam video and our camera is a fisheye 22 cm off the ground, so check it at a sidewalk's edge
-before you trust it.
+**Never on grass** (the grass rule; every other surface is fine: concrete, brick, asphalt, plaza tile, gravel, dirt
+and decomposed-granite paths, wooden bridges). In the field Pupper walked off a path into a ditch and turned onto
+a lawn at a corner. The eyes service's segmenter (SegFormer-B0 trained on Cityscapes, `Surface` in
+`vision/eyes.py`, about 15 MB, fetched once by `robot/start.sh`) labels each frame, and each depth strip carries
+`grass_near_frac` (the ground 0.3-1 m ahead of the feet) and `grass_frac` (1-3 m ahead). A pixel is grass when the
+model calls it terrain or vegetation **and** it is green: Cityscapes' "terrain" is grass and soil alike, and
+campus has dirt paths. Grass at the feet closes that way to the planner (never walked into); grass 1-3 m ahead is
+a soft wall (still open, but it prefers ways without it), so it curves away from a lawn while still walking; and
+the supervisor never steps forward with grass right in front of its feet (it turns toward the way on instead).
+Only grass ahead for 5 s, or grass alone keeping it from getting closer: `grass_ahead`. It steps toward the side
+with less grass (twice by itself, once more by `RuleBrain`), then reroutes, then asks: "There's only grass ahead,
+and I don't walk on grass. Can you guide me back onto the path, or say the grass is fine?" "The grass is fine"
+(`navigation(action="grass_ok")`, or a reply saying so) lifts the rule until the next turn; it is also lifted on
+an approved road step (a crossing). No grass data (no segmenter, or its answer older than 1.5 s): the rule
+stands aside. `PUPPER_GRASS=off robot/start.sh` skips the segmenter and the rule. Dry brown grass won't count as
+grass (the colour check). To see what it sees: `python3 vision/eyes.py --image frame.jpg` prints each strip's
+grass at the feet and ahead. The old sidewalk-only rule (walk only where the model sees sidewalk, which also kept
+Pupper off brick and plazas) is off unless `PUPPER_SIDEWALK_ONLY=on`.
+
+**The field log.** `robot/start.sh` sets `PUPPER_NAV_LOG_DIR=~/pupper-logs` (it survives a reboot; `/tmp` doesn't):
+`nav-YYYYMMDD.jsonl` gets a line a second while walking (the speed and turn sent, heading, GPS and its age, how old
+the depth frame is, the depth ranges, the grass numbers, and *why* it slowed or stopped: "something 1.1 m ahead",
+"depth 1.4 s old", "grass at my feet", "turning toward the way", ...), one per navigator call with its result and
+whether it was decided (`auto`, `RuleBrain`, `GeminiBrain`), and every junction decision with the camera's answer
+and the side ranges; `frames/` gets a camera frame every 2 s while walking (3000 a day at most), for tuning the
+grass and junction thresholds on real campus pictures.
 
 **Stairs.** Google's walking routes can't avoid stairs ("Turn right / Take the stairs" came up on the first
 real route on campus). `navigate` says up front which steps take them; Pupper never walks one: the agent
@@ -671,7 +720,10 @@ or `curl -X POST localhost:8000/gps/facing_north`. `GET /gps` shows `north_yaw_d
 `NORTH_YAW_DEG`). Clockwise still lowers the yaw (the IMU's mounting), so one offset is all it needs.
 
 **The Google Maps key.** Not the Gemini key: a Google Cloud project with billing on and the Routes API
-enabled (Google's monthly free usage covers testing). Put the key in
+enabled (Google's monthly free usage covers testing), and the **Places API (New)** for names the Routes API can't
+route to as an address: campus buildings like "Shriram Center" and "Huang Engineering Quad" got "no walking
+route" in the field. Such a name is looked up as a place within about 3 km of Pupper (`find_place` in
+`lab/navigation.py`) and routed to by its position; Gemini is told which place it found. Put the key in
 `~/.config/gemini-pupper/maps_api_key` on the Pupper (or `$GOOGLE_MAPS_API_KEY`), never in the repo.
 Read Google Maps Platform's Service Specific Terms before relying on it: older versions of the terms
 forbade using directions for autonomous vehicle control.
@@ -679,6 +731,9 @@ forbade using directions for autonomous vehicle control.
 **Checks:** `python3 lab/test.py nav` walks routes in a simulated world: the fake robot moves by the speeds it
 sends, and the IMU, the GPS and the depth strips (from obstacles placed in the world) report back. It covers
 walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS, every narration cue in order and at the right distance, the voice controls,
+walking pace with no stop on an open route, the speed cap for old depth frames, one noisy depth frame, a curving
+path between lawns and a path that ends at one ("the grass is fine"), the automatic sidesteps, "arrived" 50 m
+short, the camera seeing the turn while walking, the place lookup, the re-asked road question,
 a scripted Gemini (each result goes back as a functionResponse), Gemini being unreachable, and stop.
 
 ## Guide mode

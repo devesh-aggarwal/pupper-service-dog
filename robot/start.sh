@@ -30,10 +30,20 @@ ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/in
 # Walks stop only for things the detector names (a person, a chair): the depth sense saw obstacles on
 # clear floor (lab/vision.py, USE_DEPTH). PUPPER_DEPTH_OBSTACLES=on robot/start.sh brings it back.
 export PUPPER_DEPTH_OBSTACLES=${PUPPER_DEPTH_OBSTACLES:-off}
-# Navigation's sidewalk segmenter: PUPPER_SIDEWALK=off skips it (the eyes service doesn't load it, and
-# navigation's sidewalk rule is off: PUPPER_SIDEWALK_ONLY=off).
+# Navigation's segmenter, for the grass rule (it never walks onto grass; every other surface is fine).
+# PUPPER_GRASS=off skips it (the eyes service doesn't load it, and the rule is off). The old sidewalk-only
+# rule (walk only where it sees sidewalk) stays off unless PUPPER_SIDEWALK_ONLY=on.
 SURFACE="--fetch-surface-model"
-if [ "${PUPPER_SIDEWALK:-on}" = "off" ]; then SURFACE="--no-surface"; export PUPPER_SIDEWALK_ONLY=off; fi
+if [ "${PUPPER_GRASS:-on}" = "off" ] || [ "${PUPPER_SIDEWALK:-on}" = "off" ]; then SURFACE="--no-surface"; export PUPPER_GRASS=off; fi
+export PUPPER_SIDEWALK_ONLY=${PUPPER_SIDEWALK_ONLY:-off}
+# Navigation's field log (one JSON line a second while walking, every navigator call, junction decisions, a camera
+# frame every 2 s): in ~/pupper-logs, which survives a reboot (/tmp doesn't).
+export PUPPER_NAV_LOG_DIR=${PUPPER_NAV_LOG_DIR:-$HOME/pupper-logs}
+# Depth on the Hailo-8 (SC-Depth v3, ~10 frames a second) when it can be fetched for this HailoRT, else Depth
+# Anything on the CPU (about 1 a second). HailoRT 4.N goes with Hailo's model zoo 2.(N-6): 4.20 -> 2.14.
+DEPTH_ON="--depth-on ${PUPPER_DEPTH_ON:-auto}"
+HRT=$(hailortcli --version 2>/dev/null | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1)
+if [ -n "$HRT" ]; then DEPTH_ON="$DEPTH_ON --fetch-hailo-depth-model 2.$(( $(echo $HRT | cut -d. -f2) - 6 )).0"; fi
 
 [ -f "$REPO/web/dist/index.html" ] || { echo "Missing $REPO/web/dist: run robot/setup.sh first (it builds the web app)"; exit 1; }
 if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then
@@ -58,13 +68,13 @@ setsid nohup bash -c "$ROS; cd $HERE && exec python3 -u $HERE/server.py" > $LOG/
 for i in $(seq 1 30); do curl -s -o /dev/null localhost:8000/health && break; sleep 1; done
 curl -s -o /dev/null localhost:8000/health || { echo "robot server did not start; see $LOG/server.log"; exit 1; }
 
-# Blind mode's eyes service, on the Pi: the object detector (5 Hz, its own loop) and the depth sense (vision/eyes.py),
-# about 1 Hz, and navigation's sidewalk segmenter (about 15 MB, fetched once). Without it find only turns. Gemma (for things the detector can't name) goes through Google's API with the Gemini
+# Blind mode's eyes service, on the Pi: the object detector (5 Hz, its own loop), the depth sense (vision/eyes.py;
+# up to 10 Hz on the Hailo, about 1 Hz on the CPU) and navigation's segmenter (grass; about 15 MB, fetched once, 2 Hz). Without it find only turns. Gemma (for things the detector can't name) goes through Google's API with the Gemini
 # key; PUPPER_EYES_GEMMA=off for detector and depth only. PUPPER_EYES=off skips this. Log: $LOG/eyes.log.
 pkill -f "[v]ision/eyes.py" 2>/dev/null
 GEMMA="--no-gemma"; [ "${PUPPER_EYES_GEMMA:-on}" != "off" ] && [ -s "$KEY_FILE" ] && GEMMA="--gemma-api-key-file $KEY_FILE"
 if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL" 2>/dev/null; then
-  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --detect-hz 5 --surface-every 2 --depth-size 224 --fetch-depth-model --fetch-detector-model $SURFACE \
+  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 10 --detect-hz 5 --surface-hz 2 --depth-size 224 $DEPTH_ON --fetch-depth-model --fetch-detector-model $SURFACE \
     > $LOG/eyes.log 2>&1 < /dev/null &
   for i in $(seq 1 20); do curl -s -o /dev/null localhost:8100/health && break; sleep 1; done
   curl -s -o /dev/null localhost:8100/health && echo "      eyes: detector + depth on the Pi (log $LOG/eyes.log)" \
