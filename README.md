@@ -69,6 +69,11 @@ By voice (or text, with `lab/chat.py`):
   and walks it, by GPS and the IMU's compass: a local planner steers around things in the way, and when
   it is stuck the agent looks, detours, reroutes or asks. It walks only on sidewalk it can see, and asks
   the person before any road (they see traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
+- **Guide mode** (`guide`, `guiding`, `lab/guide_mode.py`): indoors, for a blind person holding Pupper's short
+  rigid handle: "take me to the chair". Pupper looks (turning around if it must, saying so first), then leads
+  them there slowly, with room for the person, never under a table, saying "Turning left" before each turn, and
+  stops just short of it: "We're at the chair. It's straight ahead, about 2 steps in front of you." It can't
+  feel the handle yet. **Desk-tested only so far.** See [Guide mode](#guide-mode).
 
 **Only when called "Pupper"** (`lab/attention.py`). Gemini Live hears everyone near Pupper, and acted on
 bystanders' talk (an overheard "take two steps forward" walked it; "why is it dead?" stopped a route). Now a
@@ -99,13 +104,14 @@ question Pupper itself asked (a road on a route). Messages from Pupper's own bod
 │   ├── collapse_watch.py  someone collapses in view: walk up, ask, alarm; call_for_help, go_get_help
 │   ├── reminders.py     remind: red screen, beep and said out loud when due
 │   ├── navigation.py    navigate, navigation: Google walking directions, GPS + IMU compass, a step at a time
+│   ├── guide_mode.py    guide, guiding: lead a person holding the handle to a thing in the room
 │   ├── test.py          python3 lab/test.py      (tests on a fake robot: the lab's and every mode's)
 │   └── chat.py          python3 lab/chat.py      (talk to Gemini in text)
 ├── tricks/              one folder per trick (policy.json + trick.yaml)
 │   └── sit_stay_shake/  our Lab 6 policy; covers sit and stand_sit_shake_sit_stand, so it hides them
 ├── robot/               the Robot API, robot server, launch files, setup/start/stop scripts
 │                        (test_tools.py: the lab's tests; test_deaf_mode.py, test_blind_mode.py,
-│                        test_collapse.py: the modes'; debug.html: the debug page)
+│                        test_collapse.py, test_navigation.py, test_guide.py: the modes'; debug.html: the debug page)
 ├── hearing/             the sound detector deaf mode uses: the meter, YAMNet, calibration
 ├── vision/              eyes.py: blind mode's eyes service (object detector, depth, Gemma through Google's API), beside the robot server;
 │                        gemini_vision.py: collapse watch's camera check
@@ -255,6 +261,7 @@ python3 lab/test.py deaf       # deaf mode (robot/test_deaf_mode.py)
 python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one group: blind find
 python3 lab/test.py collapse   # collapse watch (robot/test_collapse.py)
 python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world with obstacles, GPS, routes, a scripted Gemini)
+python3 lab/test.py guide      # guide mode (robot/test_guide.py: a simulated room, and the person on the handle behind Pupper)
 python3 lab/test.py eyes       # the eyes service's loops (robot/test_eyes.py: fake models; needs numpy and Pillow)
 python3 hearing/test_signal.py # the sound detector's signal chain (needs numpy and scipy)
 python3 lab/chat.py            # your prompt and tools, on a fake robot: nothing moves
@@ -659,6 +666,46 @@ forbade using directions for autonomous vehicle control.
 sends, and the IMU, the GPS and the depth strips (from obstacles placed in the world) report back. It covers
 walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS, every narration cue in order and at the right distance, the voice controls,
 a scripted Gemini (each result goes back as a functionResponse), Gemini being unreachable, and stop.
+
+## Guide mode
+
+`lab/guide_mode.py`: the `guide` and `guiding` tools. For a blind person holding Pupper's **short rigid handle**
+(a stiff handle, like a guide dog's harness, not a floppy leash: turns reach their hand directly). "Take me to
+the chair", "lead me to the door". Blind mode's `find` walks up to a thing alone and beeps; `guide` walks
+there with the person behind it.
+
+**What it does.** It looks for the thing (the detector, else Gemma), and if it isn't in view says "I don't see
+the chair yet. Turning to look around. Stay with me." and turns a full circle in 60-degree steps. It never
+roams with someone holding on: not found after the circle, it says so. Found, it leads at 0.25 m/s (`guiding`
+slower/faster: 0.2, 0.25, 0.3), tracking the thing as `find`'s walk-up does (boxes moved on by the motion since
+their frame). It stops 0.5 m short of it (`ARRIVE_M`; the person is about 0.8 m behind, `HANDLE_M`) and says
+where it is from the person's side: "We're at the chair. It's straight ahead, about 2 steps in front of you,
+just past me." The cues are said at once in the web app's own voice (navigation's `nav_say` events);
+Gemini doesn't repeat them.
+
+**Room for the person.** The local planner is navigation's (`nav_agent.choose_heading`), asked for more room:
+a direction must be open 1.2 m with 0.8 m in its neighbours (`CLEAR_M`, `SIDE_M`; a robot alone needs 1.0 and
+0.5). The person walks Pupper's path a handle-length late and cuts corners; in the desk tests' corners the wider
+clearance keeps them 15-45 cm off what Pupper went around, where a robot's clearance let them brush it.
+Turns in place are slow (30 deg/s) and announced ("Turning left.", then a 1 s pause); curves while walking are
+at most 20 deg/s. When nothing has room on both sides, it turns toward the most open side to look past it.
+
+**Never under a table.** The camera is 22 cm up and the depth sense sees only where things meet the floor, so
+between a table's legs looks clear. A table, bed, couch, bench, chair or toilet the detector sees within about
+1.4 m closes its whole width, plus 15 degrees each side, to the planner and to the step-forward check
+(`OVERHANG`), unless it is where we're going. Tables the detector doesn't name (a desk, a shelf, an open
+cabinet door) are not covered.
+
+**What it can't do yet.** It can't feel the handle: it doesn't know if the person let go, stopped or stumbled,
+so "stop" (or the gamepad e-stop) is the only way to stop it; a dead-man button or a load cell in the handle
+mount is the next step. It can't see drops (stairs, a step down). It can't go to places out of view ("the
+kitchen") or take them back. Dead reckoning drifts, and nothing indoors corrects it. At most 7 m and 120 s per
+guide.
+
+**Before using it on the robot.** Not yet tried on the Pupper. Start with a sighted tester, eyes open, holding
+the handle, a chair 2 m away on clear floor, someone else with a hand on the e-stop. Then one thing in the way,
+then a corner, then a table between. Check that a tug on the handle doesn't trip the tilt e-stop. Only then a
+blindfolded tester, with a spotter. Tests: `python3 lab/test.py guide`.
 
 ## Safety
 
