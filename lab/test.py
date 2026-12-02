@@ -8,6 +8,8 @@
     python3 lab/test.py deaf       # deaf mode (lab/deaf_mode.py)
     python3 lab/test.py blind      # blind mode (lab/blind_mode.py); or one group: blind find (vision, walk, find, beacon, debug, declarations)
     python3 lab/test.py collapse   # collapse watch (lab/collapse_watch.py)
+    python3 lab/test.py nav        # navigation (lab/nav_agent.py, lab/navigation.py)
+    python3 lab/test.py guide      # guide mode (lab/guide_mode.py); or one group: guide lead (lead, overhang, controls)
 
 The lab's tests are in robot/test_tools.py, deaf mode's in robot/test_deaf_mode.py, blind mode's in
 robot/test_blind_mode.py, collapse watch's in robot/test_collapse.py.
@@ -33,6 +35,8 @@ if args == ["collapse"]:
     sys.exit(run("test_collapse.py"))
 if args == ["nav"]:
     sys.exit(run("test_navigation.py"))
+if args[:1] == ["guide"]:
+    sys.exit(run("test_guide.py", *args[1:]))
 if args:
     sys.exit(run("test_tools.py", *args))
 lab = run("test_tools.py")
@@ -44,4 +48,6 @@ print("=" * 60)
 collapse = run("test_collapse.py")
 print("=" * 60)
 navigation = run("test_navigation.py")
-sys.exit(lab or deaf or blind or collapse or navigation)
+print("=" * 60)
+guiding = run("test_guide.py")
+sys.exit(lab or deaf or blind or collapse or navigation or guiding)
