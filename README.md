@@ -587,6 +587,20 @@ quarter of the step, 15-30 m), at the end of a straight-on step, when the path l
 `follow_route`; looking for the turn with the camera (`inspect_junction`, `take_turn`) comes next. A step goes
 where Pupper faces: with sidewalk only to one side, it turns in place toward it before stepping.
 
+**Finding the turn by what it sees** (`approach_turn`, `inspect_junction`, `take_turn`, `continue_past`). Near a
+turn (`follow_path`'s decision zone) Pupper walks on slowly watching the turn's side: the depth strip that looks
+across at it (60 deg) reads a wall, hedge or building line beside the path (under 3 m), and a path going off shows
+as a gap in it (over 3.5 m for 0.4 m of walking). At an opening, or at the GPS corner when there is no wall to see
+a gap in, it looks properly: the camera is asked (Gemini, JSON) which ways there are, what they are (a path, or a
+driveway, which isn't), whether there is a road crossing and any street sign; for a sharp turn it first turns 45
+deg toward it to look. It takes the turn only when a path is on the expected side **and** GPS puts the turn within
+8 m (`TURN_GPS_M`): vision and depth say whether there is a turn, GPS whether it is this one. "Not this one"
+walks on 5 m and looks again (3 times at most); more than 15 m past the corner is a missed turn (it reroutes). A
+crossing or a road: it asks first. Without the camera, depth and GPS together decide. `take_turn` walks up to the
+middle of the gap, turns by the compass, checks the way is open, and **resets its position at the corner**,
+learning how far GPS reads off so later fixes don't drag it back (`Pose.relocate`). The obvious steps happen
+without a Gemini decision; the navigator is asked when it is unclear (and `RuleBrain` has the same rules).
+
 **Turn-by-turn narration** (`lab/nav_narration.py`). While it walks, Pupper tells the person what is coming,
 in their steps (about 0.75 m each, rounded): "Let's go. Head north on Lomita Mall. Then in about 80 steps, turn
 left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there so you can check for

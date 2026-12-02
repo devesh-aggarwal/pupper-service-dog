@@ -495,7 +495,10 @@ async def agent_tests() -> None:
         agent.SIDEWALK_ONLY = True
 
     # 9b. The route is stopped while Gemini is still deciding: the run ends quietly, nothing runs on a cleared route.
+    cleared_at = {}
+
     def slow_then_walk(body):
+        cleared_at["n"] = len(rig.robot.twists())
         nav.ROUTE.clear()  # "cancel that navigation" arrives during the call
         return {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "get_status", "args": {}}}]}}]}
 
@@ -505,8 +508,9 @@ async def agent_tests() -> None:
     await rig.call("navigate", destination="the bookstore")
     w.advance()
     crashed = [r for r in rig.outcomes(start) if "raised" in r or "failed" in r.lower()]
-    check("stopped while the navigator was still deciding: it ends quietly, no crash, no walking",
-          not crashed and all(m.linear.x == 0 for _, m in rig.robot.twists()) and not nav.ROUTE,
+    after = rig.robot.twists()[cleared_at.get("n", 0):]
+    check("stopped while the navigator was still deciding: it ends quietly, no crash, no walking after the stop",
+          not crashed and "n" in cleared_at and all(m.linear.x == 0 for _, m in after) and not nav.ROUTE,
           str(rig.outcomes(start)[-3:]))
     rig.close()
 
@@ -799,17 +803,17 @@ async def human_nav_tests() -> None:
     # 4. Before a turn, follow_path hands over at the decision zone (here 15 m out), and the turn is made.
     rig, w = fresh(route(("north", 50, "Head north on Lomita Mall"), ("west", 20, "Turn left onto the path")), heading=0.0)
     calls = []
-    orig = agent.RuleBrain.decide
+    orig = agent.drive
 
-    async def spying(self, last):
-        if last is not None:
-            calls.append((last.get("outcome"), round(w.y, 1), last.get("metres_to_turn")))
-        return await orig(self, last)
+    async def spying(*a, **k):
+        out = await orig(*a, **k)
+        calls.append((out.get("outcome"), round(w.y, 1), out.get("metres_to_turn")))
+        return out
 
-    agent.RuleBrain.decide = spying
+    agent.drive = spying
     await rig.call("navigate", destination="the cafe")
     w.advance()
-    agent.RuleBrain.decide = orig
+    agent.drive = orig
     turn = next((c for c in calls if c[0] == "approaching_turn"), None)
     check("follow_path stops at the decision zone before a turn (about 15 m out)", turn is not None
           and 50 - 15 - 3 <= turn[1] <= 50 - 15 + 3 and turn[2] is not None and 12 <= turn[2] <= 16, str(calls[:4]))
@@ -856,6 +860,237 @@ async def compass_tests() -> None:
     rig.close()
 
 
+async def no_pause_tests() -> None:
+    print("Navigation: no stop-and-go (the battery read, waiting on the navigator)")
+    import threading
+    import time as _time
+
+    # 1. The battery read takes a while (a script on the Pi): the walk keeps going meanwhile.
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+    reading = threading.Event()
+    sent_while = []
+    send = rig.ts.send_speed
+
+    def spy(vx, vy, wz):
+        send(vx, vy, wz)
+        if reading.is_set() and vx > 0:
+            sent_while.append(vx)
+
+    rig.ts.send_speed = spy
+
+    def slow_battery():
+        reading.set()
+        _time.sleep(0.3)
+        reading.clear()
+        return 80.0
+
+    agent.BATTERY = slow_battery
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    agent.BATTERY = lambda: 80.0
+    check("a slow battery read (0.3 s): walking commands keep coming while it is read (no halt every 10 s)",
+          len(sent_while) > 3 and w.y > 30 - agent.ARRIVE_M - 1.0, f"{len(sent_while)} commands during reads, at {w.y:.1f}")
+    rig.close()
+
+    # 2. No standing still for a decision when none is needed: at the start, and after a segment that just timed out.
+    posts = []
+    twists_at_first_post = {}
+
+    def post(body):
+        posts.append(1)
+        twists_at_first_post.setdefault("n", len([m for _, m in rig.robot.twists() if m.linear.x > 0]))
+        return {"candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "finish", "args": {"arrived": True, "summary": "here"}}}]}}]}
+
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0)
+    agent.make_brain = lambda: agent.GeminiBrain("test-key", post=post)
+    old_segment = agent.SEGMENT_S
+    agent.SEGMENT_S = 20.0  # shorter than the walk: one segment times out on the way
+    await rig.call("navigate", destination="the bookstore")
+    w.advance()
+    agent.SEGMENT_S = old_segment
+    check("it walks straight away (no Gemini call first), through a segment timeout (no call), and asks Gemini only"
+          " at the end", len(posts) == 1 and twists_at_first_post.get("n", 0) > 100 and w.y > 30 - agent.ARRIVE_M - 1.0,
+          f"{len(posts)} Gemini calls, {twists_at_first_post.get('n')} steps walked before the first, at {w.y:.1f}")
+    rig.close()
+
+    # 3. After the person says more than a plain go-ahead, the navigator reads it before walking.
+    rig, w = fresh(route(("north", 20, "Head north"), ("west", 20, "Turn left onto Serra St")), heading=0.0)
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    decided = []
+    orig = agent.RuleBrain.decide
+
+    async def spying(self, last):
+        decided.append(len([m for _, m in rig.robot.twists() if m.linear.x > 0]))
+        return await orig(self, last)
+
+    agent.RuleBrain.decide = spying
+    before = len([m for _, m in rig.robot.twists() if m.linear.x > 0])
+    await rig.call("navigation", action="continue", reply="the crossing is closed, find another way")
+    agent.RuleBrain.decide = orig
+    check("a reply with more in it than 'go': the navigator decides before any step", decided and decided[0] == before,
+          f"steps before the first decision: {decided[:1]} (had {before})")
+    rig.close()
+
+
+def town(length: float, junctions: list[dict], *, turn_y: float | None = None) -> list[tuple[float, float, float]]:
+    """Walls lining a north-going sidewalk (x in -1..1) with gaps where side paths go off; each side path has
+    its own walls (a corridor 3 m wide), so the depth sense sees a real opening. A junction: {"y", "side": -1 left
+    / +1 right}. turn_y: where the route turns (left): its corridor runs on west past the end."""
+    walls = []
+    gaps = {-1: [j["y"] for j in junctions if j["side"] < 0], 1: [j["y"] for j in junctions if j["side"] > 0]}
+    for side, x in ((-1, -2.2), (1, 2.2)):
+        y = -3.0
+        while y <= length + 25:
+            if not any(abs(y - g) <= 1.5 for g in gaps[side]):
+                walls.append((x, y, 0.3))
+            y += 0.4
+    for j in junctions:
+        for wy in (j["y"] - 1.6, j["y"] + 1.6):
+            x = 2.2 * j["side"]
+            while abs(x) <= 40:
+                walls.append((x, wy, 0.3))
+                x += 0.4 * j["side"]
+    return walls
+
+
+def fake_vision(w, junctions: list[dict], unavailable: bool = False):
+    """inspect_junction's camera question, answered from the world: the side paths within a few metres."""
+    async def ask(robot, expected, onto):
+        if unavailable:
+            return None
+        paths = [{"direction": "ahead", "kind": "sidewalk", "confidence": 0.9}]
+        crossing = False
+        for j in junctions:
+            if abs(w.y - j["y"]) <= 3.5 and not j.get("hidden"):
+                paths.append({"direction": "left" if j["side"] < 0 else "right", "kind": j.get("kind", "path"),
+                              "confidence": j.get("conf", 0.85)})
+                crossing = crossing or bool(j.get("crossing"))
+        return {"at_intersection": len(paths) > 1, "paths": paths, "crossing_ahead": crossing, "street_signs": []}
+    return ask
+
+
+async def junction_tests() -> None:
+    print("Navigation: finding the turn by what it sees (junctions)")
+    orig_ask = agent.ASK_JUNCTION
+    relocated = []
+    orig_relocate = agent.Pose.relocate
+
+    def spy_relocate(self, x, y, weight=agent.RELOCATE_WEIGHT):
+        moved = orig_relocate(self, x, y, weight)
+        relocated.append(moved)
+        return moved
+
+    agent.Pose.relocate = spy_relocate
+
+    def turned_into(w, y0, before):
+        """Did it go west into the side corridor at y0 (and not into another)?"""
+        west = [(x, y) for x, y in w.path[before:] if x < -3.0]
+        return bool(west) and all(abs(y - y0) <= 1.5 for x, y in west)
+
+    # 1. A T-junction on the left; GPS 5 m behind and 4 m east of the truth: it turns at the real opening.
+    js = [{"y": 30.0, "side": -1}]
+    rig, w = fresh(route(("north", 30, "Head north on Lomita Mall"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js), gps_offset=(4.0, -5.0))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    relocated.clear()
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    check("a left turn with GPS 5 m behind and 4 m off: it turns at the real opening, into the side path",
+          turned_into(w, 30.0, 0) and w.clearance > 0.0, f"at ({w.x:.1f}, {w.y:.1f}), clearance {w.clearance:.2f}")
+    check("... gets to the end of the side path", w.x < -14.0 and not nav.ROUTE, f"at ({w.x:.1f}, {w.y:.1f}), route {bool(nav.ROUTE)}")
+    check("... and the corner reset its position (by over 2 m)", relocated and max(relocated) > 2.0, str(relocated))
+    rig.close()
+
+    # 2. A driveway 10 m before the real turn: the camera says it is a driveway; it walks on and turns at the path.
+    js = [{"y": 20.0, "side": -1, "kind": "driveway"}, {"y": 30.0, "side": -1}]
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    into_driveway = [(x, y) for x, y in w.path if x < -3.0 and abs(y - 20.0) <= 1.5]
+    check("a driveway first: it doesn't turn into it, and turns at the real path", not into_driveway
+          and turned_into(w, 30.0, 0) and w.x < -14.0, f"{len(into_driveway)} points in the driveway, at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 3. Two side paths 12 m apart; the route turns at the second: GPS tells them apart.
+    js = [{"y": 18.0, "side": -1}, {"y": 30.0, "side": -1}]
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    check("two side paths 12 m apart: it passes the first and turns at the second", turned_into(w, 30.0, 0)
+          and not [(x, y) for x, y in w.path if x < -3.0 and abs(y - 18.0) <= 1.5], f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 4. The turn isn't there (the path is walled off): it never walks into the wall, and asks.
+    js = []
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    check("no path where the turn should be: it never goes into the wall, and asks the person",
+          min(x for x, y in w.path) > -2.0 and asked(before), f"min x {min(x for x, y in w.path):.1f}, asked {asked(before)}")
+    rig.close()
+
+    # 5. The camera can't be asked (a timeout): depth and GPS together still find the turn.
+    js = [{"y": 30.0, "side": -1}]
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js, unavailable=True)
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    check("the camera unavailable: depth (the opening) and GPS still make the turn", turned_into(w, 30.0, 0) and w.x < -14.0,
+          f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 6. A road crossing at the junction: it asks first, and only turns once the person says it is safe.
+    js = [{"y": 30.0, "side": -1, "crossing": True}]
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    q = asked(before)
+    stopped_at = w.x
+    check("a crossing at the junction: it asks before turning (and hasn't gone in)", q and stopped_at > -3.0,
+          f"{q} at x {stopped_at:.1f}")
+    await rig.call("navigation", action="continue", reply="it's safe")
+    w.advance()
+    check("... and once they say it's safe, it goes on and gets there", w.x < -14.0 and not nav.ROUTE,
+          f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 6b. A right turn, with GPS 5 m ahead of the truth: it still turns at the real opening.
+    js = [{"y": 30.0, "side": 1}]
+    rig, w = fresh(route(("north", 30, "Head north"), ("east", 20, "Turn right onto the path")), heading=0.0,
+                   obstacles=town(30, js), gps_offset=(0.0, 5.0))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    east = [(x, y) for x, y in w.path if x > 3.0]
+    check("a right turn with GPS 5 m ahead: it turns at the real opening, into the side path",
+          east and all(abs(y - 30.0) <= 1.5 for x, y in east) and w.x > 14.0 and w.clearance > 0.0,
+          f"at ({w.x:.1f}, {w.y:.1f}), clearance {w.clearance:.2f}")
+    rig.close()
+
+    # 7. The navigator as Gemini is told about the junction tools.
+    rig = Rig()
+    names = {t["name"] for t in agent.AGENT_TOOLS}
+    check("Gemini gets approach_turn, inspect_junction, take_turn and continue_past",
+          {"approach_turn", "inspect_junction", "take_turn", "continue_past"} <= names, str(sorted(names)))
+    rig.close()
+
+    agent.ASK_JUNCTION = orig_ask
+    agent.Pose.relocate = orig_relocate
+
+
 async def main() -> int:
     await unit_tests()
     await tool_tests()
@@ -863,6 +1098,8 @@ async def main() -> int:
     await narration_tests()
     await human_nav_tests()
     await compass_tests()
+    await no_pause_tests()
+    await junction_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 

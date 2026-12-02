@@ -66,6 +66,24 @@ CORRECT_MAX_DEG = 20.0  # ... by at most this much (under CORRECT_M, GPS is with
 OFF_COURSE_M = 25.0  # follow_path: farther than this from the line: stop and say so
 DIVERGE_DEG = 60.0  # follow_path: walking more than this off the intended direction ...
 DIVERGE_M = 10.0  # ... for this far: the path goes somewhere else; stop and say so
+# ---- junctions: finding the turn by what it sees (approach_turn, inspect_junction, take_turn, continue_past)
+WALL_M = 3.0  # approach_turn: a side strip this close is a wall, hedge or building line beside the path ...
+GAP_M = 3.5  # ... and one this open, after a wall, is an opening (a path going off that way) ...
+GAP_RUN_M = 0.4  # ... when it stays open for this far of walking (a 3 m path is open in the strip for under 1 m:
+#                   the strip is the nearest of three rays across 24 deg; measured in the desk tests' streets)
+SIDE_RANGE_CAP_M = 10.0  # side ranges are read uncapped (the planner's are capped at 2 m) up to this
+CORNER_M = 3.0  # within this of the step's end by GPS, with no opening seen: look anyway (at_gps_corner)
+MISSED_M = 15.0  # this far past the step's end without a turn: missed it
+TURN_GPS_M = 8.0  # inspect_junction: a path on the expected side counts as the turn only this close to it by GPS
+CONFIDENT = 0.6  # ... and the vision model's confidence in it at least this
+CONTINUE_M = 5.0  # "not this one": walk on this far, then look again ...
+JUNCTION_TRIES = 3  # ... at most this many times per turn
+CONTINUE_MAX_M = 15.0  # continue_past walks at most this far
+TURN_TOL_DEG = 10.0  # take_turn: turned when facing within this of the new step's direction
+TURN_MAX_S = 10.0  # ... or gives up after this long
+LOOK_AROUND_DEG = 45.0  # inspect_junction: for a turn sharper than 60 deg, turn this far toward it to look
+RELOCATE_WEIGHT = 0.7  # take_turn: how far a confirmed corner pulls the position (and the GPS-error estimate)
+PATH_KINDS = {"sidewalk", "path", "crosswalk"}  # what the vision model calls a way to walk (not road, driveway, stairs)
 SPEED_LEVELS = [0.25, 0.32, 0.4, 0.5]  # "slower" / "faster" step through these (above ~0.5 the policy runs)
 LOOKAHEAD_M = 6.0  # following the route: aim this far along its line (more than GPS's few metres of noise)
 ARRIVE_M = 5.0  # within this of a waypoint (about GPS's accuracy): reached
@@ -77,7 +95,7 @@ STEER_GAIN = 1.5  # deg/s of turn per degree off, while walking
 MAX_STEER_DEG_S = 30.0  # the sharpest curve while walking
 STUCK_S = 8.0  # nothing open (or the supervisor's stop) this long: report stuck
 PROGRESS_M, PROGRESS_S = 0.5, 15.0  # not this much closer to the subgoal in this long: report stuck
-SEGMENT_S = 60.0  # one follow_route call drives at most this long, then the agent looks again
+SEGMENT_S = 120.0  # one follow_path / follow_route call walks at most this long, then the agent looks again
 GPS_BLEND = 0.35  # how far a new fix pulls the dead-reckoned position toward itself
 
 # ---- the supervisor
@@ -129,6 +147,26 @@ class Pose:
         self.x, self.y = nav.to_xy(fix["lat"], fix["lon"], nav.ROUTE["origin"])
         self.fix_time = fix["time"]
         self.last = robot.now()
+        self.bias = (0.0, 0.0)  # how far GPS reads off the truth (east, north), learnt at confirmed corners
+
+    def gps_xy(self) -> tuple[float, float] | None:
+        """The latest fix in route metres, less the GPS-error estimate."""
+        if nav.GPS["lat"] is None:
+            return None
+        fx, fy = nav.to_xy(nav.GPS["lat"], nav.GPS["lon"], nav.ROUTE["origin"])
+        return fx - self.bias[0], fy - self.bias[1]
+
+    def relocate(self, x: float, y: float, weight: float = RELOCATE_WEIGHT) -> float:
+        """At a confirmed landmark (a corner Pupper turned at): we are about at (x, y). Pull the position there,
+        and learn how far GPS reads off, so later fixes don't drag it back. The correction, metres."""
+        moved = math.hypot(x - self.x, y - self.y) * weight
+        self.x += weight * (x - self.x)
+        self.y += weight * (y - self.y)
+        raw = self.gps_xy()
+        if raw is not None:
+            gx, gy = raw[0] + self.bias[0], raw[1] + self.bias[1]  # the fix as it came
+            self.bias = (self.bias[0] + weight * (gx - self.bias[0] - x), self.bias[1] + weight * (gy - self.bias[1] - y))
+        return moved
 
     def update(self, vx: float, heading: float | None) -> None:
         now = self.robot.now()
@@ -139,7 +177,7 @@ class Pose:
             self.y += vx * dt * math.cos(h)
         if nav.GPS["lat"] is not None and nav.GPS["time"] != self.fix_time:
             self.fix_time = nav.GPS["time"]
-            fx, fy = nav.to_xy(nav.GPS["lat"], nav.GPS["lon"], nav.ROUTE["origin"])
+            fx, fy = self.gps_xy()
             self.x += GPS_BLEND * (fx - self.x)
             self.y += GPS_BLEND * (fy - self.y)
 
@@ -194,6 +232,26 @@ def sidewalk_toward(choice: float) -> bool | None:
     return None if name not in fr else fr[name] >= vision.SIDEWALK_MIN
 
 
+def side_ranges() -> dict[float, float] | None:
+    """How far each strip is open, metres, by bearing (+ right), uncapped up to SIDE_RANGE_CAP_M (the planner's
+    ranges stop at 2 m, too short to tell a wall beside the path from an opening): for finding side paths.
+    None without a fresh depth summary."""
+    strips = vision.fresh_freespace()
+    if strips is None:
+        return None
+    out = {}
+    for n, b in SECTORS:
+        st = next((x for x in strips if x["name"] == n), None)
+        if st is None:
+            continue
+        if st.get("closest_m") is not None:
+            out[b] = min(SIDE_RANGE_CAP_M, st["closest_m"])
+        elif st.get("nearness") is not None:  # Lab 5's row of the nearest base: metres for a level camera 0.22 m up
+            lat = st["nearness"] * 180.0 - 90.0
+            out[b] = SIDE_RANGE_CAP_M if lat < 1.0 else min(SIDE_RANGE_CAP_M, 0.22 / math.tan(math.radians(lat)))
+    return out or None
+
+
 def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.0,
                    prefer: dict[float, float] | None = None, *, clear: float = CLEAR_M,
                    side_m: float = SIDE_M) -> float | None:
@@ -243,6 +301,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     vx = 0.0
     side = 0.0  # going around something: +1 on the right, -1 on the left
     battery_at = -1e9  # when the battery was last read
+    battery_read = None  # the read in progress (a background thread), or None
     best_dist, progress_at = float("inf"), robot.now()  # the watchdog: closer by PROGRESS_M every PROGRESS_S
     no_sidewalk_since = None
     held_at = -1e9  # when the sidewalk rule last changed what the planner or the supervisor did
@@ -256,9 +315,18 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         pose.update(vx, head)
         if head is None:
             return {"outcome": "no_compass", "detail": "the compass (IMU) stopped reporting"}
-        if robot.now() - battery_at >= BATTERY_EVERY_S:  # the supervisor: never walk on a nearly flat battery
+        # The supervisor: never walk on a nearly flat battery. The read (a script, 0.5-2 s on the Pi) runs in
+        # the background: waiting for it here sent no speed for that long, and cmd_vel_mux stops the legs after
+        # 0.5 s without one, so Pupper halted every BATTERY_EVERY_S (walk, stop, walk).
+        if battery_read is None and robot.now() - battery_at >= BATTERY_EVERY_S:
             battery_at = robot.now()
-            pct = await asyncio.to_thread(BATTERY)
+            battery_read = asyncio.ensure_future(asyncio.to_thread(BATTERY))
+        if battery_read is not None and battery_read.done():
+            try:
+                pct = battery_read.result()
+            except Exception:
+                pct = None
+            battery_read = None
             if pct is not None and pct < STOP_PCT:
                 robot.send_speed(0, 0, 0)
                 return {"outcome": "battery_low", "detail": f"my battery is at {pct:.0f}% (I stop below"
@@ -398,6 +466,20 @@ AGENT_TOOLS = [
      " Returns when the turn is close (approaching_turn), at the end of a straight-on step, after about a minute,"
      " or when the path goes elsewhere (path_diverges), you are off course, or stuck.",
      "parameters": {"type": "OBJECT", "properties": {"slow": {"type": "BOOLEAN", "description": "walk slowly (crowded)"}}}},
+    {"name": "approach_turn", "description": "Close to a turn (after follow_path says approaching_turn): walk on"
+     " slowly watching the turn's side for an opening (a path going off). Returns opening_seen, at_gps_corner (no"
+     " opening, but GPS says this is the corner), missed_turn (well past it), or a problem.",
+     "parameters": {"type": "OBJECT", "properties": {}}},
+    {"name": "inspect_junction", "description": "Look properly at a possible turn: the camera (asked what ways there"
+     " are), the depth sense and GPS. Returns decision: turn (a path on the expected side, close by GPS),"
+     " not_this_one (keep going), or missed; plus crossing_ahead and any street sign.",
+     "parameters": {"type": "OBJECT", "properties": {}}},
+    {"name": "take_turn", "description": "Turn onto the next step here (after inspect_junction says turn): resets your"
+     " position at the corner, turns by the compass, checks the way is open. A road or a crossing: asks first.",
+     "parameters": {"type": "OBJECT", "properties": {}}},
+    {"name": "continue_past", "description": "Not this turn: walk on along the step this many metres (at most 15),"
+     " then approach_turn again.", "parameters": {"type": "OBJECT", "properties": {"metres": {"type": "NUMBER"}},
+                                                  "required": ["metres"]}},
     {"name": "follow_route", "description": "Walk the current step of the route toward its end (the local planner steers"
      " around small obstacles). Returns when the step's end is reached, after about a minute, or when stuck.",
      "parameters": {"type": "OBJECT", "properties": {"slow": {"type": "BOOLEAN", "description": "walk slowly (crowded)"}}}},
@@ -422,10 +504,14 @@ AGENT_TOOLS = [
 AGENT_PROMPT = """You are the navigator inside Pupper, a small robot dog guiding a person (often blind or low vision)
 to a place outdoors. You decide; a local planner walks; a safety layer can refuse.
 
+- Keep Pupper walking: don't spend calls on say or get_status before walking (your body says the route and the
+  turns itself); call them only when something needs it.
 - Google's route is your plan, not a line to trace. Call follow_path to walk the current step: it follows the
-  sidewalk you see in the step's direction. When it says approaching_turn, call follow_route to walk the last
-  metres to the corner (it ends the step there). path_diverges or off_course: look, then reroute or ask_person.
-- follow_route walks a step straight along Google's line to its end; use it for the last metres to a turn. The local planner already steers around
+  sidewalk you see in the step's direction. path_diverges or off_course: look, then reroute or ask_person.
+- Turns, like a person: approaching_turn -> approach_turn (watch for the opening) -> inspect_junction -> take_turn
+  when it says turn; not_this_one -> continue_past a few metres, then approach_turn again; missed_turn or
+  no_path_that_way -> reroute, or ask_person. The obvious ones happen on their own: you are asked when it is unclear.
+- follow_route walks a step straight along Google's line to its end: only as a last resort. The local planner already steers around
   small things; you only act when it reports a problem.
 - When follow_route says "stuck": call surroundings and/or look to see why, then choose: wait (people passing),
   detour a few metres to the open side and then follow_route again, reroute (the way is truly blocked), or ask_person.
@@ -456,8 +542,23 @@ class RuleBrain:
         out = last.get("outcome", "")
         if out == "arrived":
             return "finish", {"arrived": True, "summary": "arrived"}
-        if out == "approaching_turn":
-            return "follow_route", {}  # the last metres to the corner (milestone 2: look for the turn instead)
+        if out == "approaching_turn" or out == "continued":
+            return "approach_turn", {}
+        if out in ("opening_seen", "at_gps_corner"):
+            return "inspect_junction", {}
+        if out == "turned":
+            return "follow_path", {}
+        if out == "inspected":
+            if last.get("decision") == "turn":
+                return "take_turn", {}
+            if last.get("reroutes_left", REROUTES_MAX) > 0 and last.get("decision") == "missed":
+                return "reroute", {}
+            return "ask_person", {"question": f"I'm looking for the turn ({last.get('next_instruction', '')}) and"
+                                              " can't find it. Is there a path going that way here?"}
+        if out in ("missed_turn", "no_path_that_way"):
+            if last.get("reroutes_left", 0) > 0:
+                return "reroute", {}
+            return "ask_person", {"question": "I can't find the way to turn here. Can you point me the right way?"}
         if out in ("reached", "segment_done", "rerouted", "waited", "said"):
             if out == "reached":
                 self.detours = self.no_sidewalk = 0
@@ -609,6 +710,63 @@ async def ask_camera(robot: Robot, question: str) -> str:
 
 ASK_CAMERA = ask_camera  # the desk tests put a fake here
 
+JUNCTION_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "at_intersection": {"type": "BOOLEAN"},
+        "paths": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+            "direction": {"type": "STRING", "enum": ["left", "slight_left", "ahead", "slight_right", "right", "behind"]},
+            "kind": {"type": "STRING", "enum": ["sidewalk", "path", "crosswalk", "road", "driveway", "stairs", "other"]},
+            "confidence": {"type": "NUMBER"}}, "required": ["direction", "kind", "confidence"]}},
+        "crossing_ahead": {"type": "BOOLEAN"},
+        "street_signs": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "notes": {"type": "STRING"}},
+    "required": ["at_intersection", "paths", "crossing_ahead"]}
+
+
+async def ask_junction(robot: Robot, expected: str, onto: str) -> dict | None:
+    """The camera's view and the turn we expect, to Gemini, as JSON (JUNCTION_SCHEMA): the walkable ways it can
+    see, whether there is a road crossing, and any street signs. None when it can't be asked or answer."""
+    jpeg = collapse_watch.latest_frame(robot)
+    if not jpeg:
+        return None
+    undistort = getattr(robot, "gemini_view", None)
+    if undistort is not None:
+        jpeg = await asyncio.to_thread(undistort, jpeg) or jpeg
+    try:
+        sys_path_vision()
+        from gemini_vision import api_key, shrink
+    except ImportError:
+        return None
+    key = api_key()
+    if not key:
+        return None
+    question = (f"This is the wide (about 220 degree) view from a small robot dog's camera, about 20 cm above the"
+                f" ground, outdoors; the left of the image is the robot's left. The robot is guiding a person and"
+                f" expects to turn {expected.replace('_', ' ')}{' onto ' + onto if onto else ''} about here. List every way"
+                f" a person could walk from here (direction relative to the robot, what it is, how sure you are),"
+                f" whether there is a road crossing just ahead, and any street sign you can read. A driveway or a"
+                f" parking lot entrance is not a path.")
+    body = {"contents": [{"role": "user", "parts": [
+        {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(shrink(jpeg)).decode()}}, {"text": question}]}],
+        "generationConfig": {"responseMimeType": "application/json", "responseSchema": JUNCTION_SCHEMA}}
+
+    def post() -> dict:
+        req = urllib.request.Request(GEMINI_URL.format(model=VISION_MODEL), data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "x-goog-api-key": key})
+        with urllib.request.urlopen(req, timeout=6.0) as r:
+            d = json.loads(r.read().decode())
+        return json.loads("".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"]))
+
+    try:
+        return await asyncio.to_thread(post)
+    except Exception as e:
+        log.warning("couldn't ask about the junction: %s", type(e).__name__)
+        return None
+
+
+ASK_JUNCTION = ask_junction  # the desk tests put a fake here
+
 
 def battery_pct() -> float | None:
     """The battery's charge, percent, from the robot's own script; None where there is none (a laptop)."""
@@ -639,6 +797,113 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
 
     def step_line(i: int) -> nav.Line:
         return nav.Line([nav.to_xy(la, lo, R["origin"]) for la, lo in R["steps"][i]["points"]])
+
+    def walker(i: int):
+        """Step i as follow_path walks it: its line, and where we are on it, which way to go."""
+        line = step_line(i)
+
+        def where() -> tuple[float, float, float]:
+            return nav_intent.signed_offset(line, pose.x, pose.y)
+
+        def direction() -> float:
+            _, off, seg_bearing = where()
+            over = abs(off) - CORRECT_M
+            if over <= 0:
+                return seg_bearing
+            return (seg_bearing - math.copysign(min(CORRECT_MAX_DEG, 2.0 * over), off)) % 360.0
+
+        def goal():
+            b = math.radians(direction())
+            return pose.x + FOLLOW_AHEAD_M * math.sin(b), pose.y + FOLLOW_AHEAD_M * math.cos(b)
+
+        def past_end() -> float:
+            """Metres past the step's end along its last stretch (negative: still before it)."""
+            (x0, y0), (x1, y1) = line.pts[-2], line.pts[-1]
+            seg = math.hypot(x1 - x0, y1 - y0) or 1.0
+            return ((pose.x - x1) * (x1 - x0) + (pose.y - y1) * (y1 - y0)) / seg
+
+        return line, where, direction, goal, past_end
+
+    def turn_side(i: int) -> float:
+        """-1 for a turn to the left at the end of step i, +1 to the right, 0 straight on."""
+        if i + 1 >= len(R["steps"]):
+            return 0.0
+        here = nav_intent.intents(R["steps"])[i]
+        nxt = nav_intent.intents(R["steps"])[i + 1]
+        d = nav.wrap(nxt.bearing_start - here.bearing)
+        return 0.0 if abs(d) < 25.0 else math.copysign(1.0, d)
+
+    async def turn_to(bearing: float, max_s: float = TURN_MAX_S) -> bool:
+        """Turn in place (always allowed) until facing within TURN_TOL_DEG of a compass bearing."""
+        speeds = robot.speeds()
+        end = robot.now() + max_s
+        while robot.now() < end:
+            if robot.fallen or not still_ours():
+                break
+            head = nav.heading_deg(robot)
+            pose.update(0.0, head)
+            if head is None:
+                break
+            err = nav.wrap(bearing - head)
+            if abs(err) <= TURN_TOL_DEG:
+                robot.send_speed(0, 0, 0)
+                return True
+            robot.send_speed(0.0, 0.0, -math.copysign(speeds.turn if abs(err) > 30 else speeds.turn / 2, err))
+            collapse_watch.hold_off(robot, 3.0)
+            await robot.sleep(1.0 / LLM_CMD_RATE)
+        robot.send_speed(0, 0, 0)
+        return False
+
+    async def walk_forward(metres: float) -> float:
+        """Walk straight on this far by distance (speed x time), slowly, stopping for anything in the way. Moves the
+        position estimate by dead reckoning as it goes. The metres walked."""
+        done = 0.0
+        while done < metres - 1e-6:
+            if robot.fallen or not still_ours():
+                break
+            head = nav.heading_deg(robot)
+            pose.update(SLOW_SPEED if done else 0.0, head)
+            if vision.path_blocked(SLOW_SPEED, 0.0):
+                break
+            robot.send_speed(SLOW_SPEED, 0.0, 0.0)
+            collapse_watch.hold_off(robot, 3.0)
+            await robot.sleep(1.0 / LLM_CMD_RATE)
+            done += SLOW_SPEED / LLM_CMD_RATE
+        robot.send_speed(0, 0, 0)
+        return done
+
+    def gps_to_turn(i: int) -> float:
+        """Metres to the step's end by the position estimate (negative: past it)."""
+        return -walker(i)[4]()
+
+    def junction_chain(last: dict) -> tuple[str, dict] | None:
+        """The next call when it needs no decision (each would stand still for a Gemini call): keep walking a step
+        that only timed out, approach a turn, inspect an opening, take a turn the inspection is sure of, walk on
+        past "not this one" (a few times), and walk the step after a turn. None: the brain decides."""
+        out, tool = last.get("outcome"), last.get("tool")
+        narrator = AGENT.get("narrator")
+        if out == "segment_done" and tool in ("follow_path", "approach_turn"):
+            return tool, {}
+        if out == "approaching_turn":
+            return "approach_turn", {}
+        if out in ("opening_seen", "at_gps_corner"):
+            return "inspect_junction", {}
+        if out == "inspected":
+            if last.get("decision") == "turn":
+                if narrator is not None:
+                    narrator.say("I think this is our turn.", "turn")
+                return "take_turn", {}
+            if last.get("decision") == "not_this_one" and R.get("junction_tries", 0) < JUNCTION_TRIES:
+                R["junction_tries"] = R.get("junction_tries", 0) + 1
+                if narrator is not None:
+                    narrator.say("Not this one; going on a little.", "info")
+                return "continue_past", {"metres": CONTINUE_M}
+            return None
+        if out == "continued":
+            return "approach_turn", {}
+        if out == "turned":
+            return "follow_path", {}
+        return None
 
     async def tool_call(name: str, args: dict) -> tuple[dict, str | None]:
         """Run one of the agent's tools: (result for the agent, a reason to end this run or None)."""
@@ -796,6 +1061,168 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             if out["outcome"] in ("off_course", "path_diverges"):
                 out["reroutes_left"] = REROUTES_MAX - R["reroutes"]
             return out, ("ended" if out["outcome"] in ("ended", "fell") else None)
+        if name in ("approach_turn", "continue_past"):
+            if i >= len(R["steps"]) - 1:
+                return {"outcome": "error", "detail": f"{name} is for a step that ends in a turn"}, None
+            st = R["steps"][i]
+            line, where, direction, goal, past_end = walker(i)
+            side = turn_side(i)
+            narrator = AGENT.get("narrator")
+            metres = max(0.5, min(CONTINUE_MAX_M, float(args.get("metres", CONTINUE_M)))) if name == "continue_past" else None
+            start_xy = (pose.x, pose.y)
+            seen = {"wall": False, "gap_from": None, "lateral": None}
+            check_corner = R.get("corner_checked") != i
+
+            def until(head: float):
+                past = past_end()
+                if past > MISSED_M:
+                    return {"outcome": "missed_turn", "detail": f"{past:.0f} m past where the turn should be, by GPS"}
+                if metres is not None:
+                    if math.hypot(pose.x - start_xy[0], pose.y - start_xy[1]) >= metres:
+                        return {"outcome": "continued", "metres_to_turn": round(-past, 1)}
+                    return None
+                sr = side_ranges()
+                outer = sr.get(60.0 * side) if sr and side else None  # the strip that looks across at the side
+                if outer is not None:
+                    if outer <= WALL_M:  # a wall, hedge or building line beside the path
+                        seen["wall"], seen["gap_from"] = True, None
+                        seen["lateral"] = outer * math.sin(math.radians(60.0))
+                    elif seen["wall"] and outer >= GAP_M:  # ... and now a gap in it
+                        if seen["gap_from"] is None:
+                            seen["gap_from"] = (pose.x, pose.y)
+                        elif math.hypot(pose.x - seen["gap_from"][0], pose.y - seen["gap_from"][1]) >= GAP_RUN_M:
+                            R["opening"] = {"step": i, "at": seen["gap_from"], "lateral": seen["lateral"] or 2.0}
+                            return {"outcome": "opening_seen", "side": "left" if side < 0 else "right",
+                                    "metres_to_turn": round(-past, 1)}
+                    else:
+                        seen["gap_from"] = None
+                # In the open (no wall to see a gap in), the GPS corner is the best guess: look there.
+                if check_corner and abs(past) <= CORNER_M and not seen["wall"]:
+                    R["corner_checked"] = i  # once per turn: look here even without an opening seen
+                    return {"outcome": "at_gps_corner", "metres_to_turn": round(-past, 1)}
+                return None
+
+            after = sum(x["distance_m"] for x in R["steps"][i + 1:])
+
+            def tick() -> None:  # the turn-by-turn cues go on while it approaches ("in about 15 steps, turn left")
+                if narrator is not None:
+                    left = max(0.0, -past_end())
+                    narrator.tick(R["steps"], i, left, left + after)
+
+            out = await drive(robot, pose, goal, max_s=SEGMENT_S, tol=0.0, line=line, still_ours=still_ours,
+                              speed=lambda: min(SLOW_SPEED, R.get("speed", NAV_SPEED)), until=until, on_tick=tick,
+                              to_go=lambda: max(0.0, MISSED_M - past_end()) if metres is None
+                              else max(0.0, metres - math.hypot(pose.x - start_xy[0], pose.y - start_xy[1])),
+                              sidewalk_only=SIDEWALK_ONLY and not needs_ok(st))
+            if out["outcome"] == "missed_turn" and narrator is not None:
+                narrator.say("I think I missed the turn. Finding the way.", "turn")
+            if out["outcome"] in ("stuck", "missed_turn"):
+                out["reroutes_left"] = REROUTES_MAX - R["reroutes"]
+            return out, ("ended" if out["outcome"] in ("ended", "fell") else None)
+        if name == "inspect_junction":
+            if i >= len(R["steps"]) - 1:
+                return {"outcome": "error", "detail": "inspect_junction is for a step that ends in a turn"}, None
+            intent = nav_intent.intents(R["steps"])[i]
+            nxt = R["steps"][i + 1]
+            side = turn_side(i)
+            expected = intent.turn
+            head0 = nav.heading_deg(robot)
+            if head0 is None:
+                return {"outcome": "no_compass", "detail": "the compass (IMU) isn't reporting"}, None
+            sharp = abs(nav.wrap(nav_intent.intents(R["steps"])[i + 1].bearing_start - head0)) > 60.0
+            looked = []
+            if sharp and side:  # the strips only see +-60 deg: turn toward the turn to look, then back
+                await turn_to((head0 + side * LOOK_AROUND_DEG) % 360.0, 6.0)
+            sr = side_ranges() or {}
+            answer = await ASK_JUNCTION(robot, expected, intent.onto_street)
+            if sharp and side:
+                await turn_to(head0, 6.0)
+            depth_open = None
+            if side and sr:
+                bearings = [b for b in sr if b * side > 0] if not sharp else [b for b in sr if abs(b) <= 30.0]
+                depth_open = bool(bearings) and max(sr[b] for b in bearings) >= GAP_M
+            vision_side = None
+            sign_match = None
+            crossing = False
+            if answer is not None:
+                looked.append("vision")
+                want = {"left": {"left", "slight_left"}, "right": {"right", "slight_right"}}
+                dirs = want["left"] if side < 0 else want["right"] if side > 0 else {"ahead"}
+                best = max((float(p.get("confidence", 0)) for p in answer.get("paths", [])
+                            if p.get("direction") in dirs and p.get("kind") in PATH_KINDS), default=0.0)
+                vision_side = best
+                crossing = bool(answer.get("crossing_ahead"))
+                signs = " ".join(answer.get("street_signs") or []).lower()
+                if signs and intent.onto_street:
+                    sign_match = intent.onto_street.lower().split()[0] in signs
+            if depth_open is not None:
+                looked.append("depth")
+            dist = gps_to_turn(i)
+            looked.append("gps")
+            if vision_side is not None:
+                on_side = vision_side >= CONFIDENT or (sign_match is True and vision_side >= 0.3)
+                confidence = vision_side
+            else:  # no answer from the vision model: depth and GPS together
+                on_side = bool(depth_open) and dist <= 12.0
+                confidence = 0.5 if on_side else 0.2
+            if on_side and dist <= TURN_GPS_M:
+                decision = "turn"
+            elif dist < -MISSED_M:
+                decision = "missed"
+            else:
+                decision = "not_this_one"  # no way there yet, or GPS says the turn is further on
+            if crossing:
+                R["crossing_seen"] = i
+            out = {"outcome": "inspected", "decision": decision, "expected_turn": expected,
+                   "path_on_expected_side": on_side, "confidence": round(confidence, 2), "evidence": looked,
+                   "metres_to_turn_by_gps": round(dist, 1), "crossing_ahead": crossing, "sign_matches": sign_match,
+                   "next_instruction": nxt["instruction"], "tries": R.get("junction_tries", 0)}
+            log.info("junction at step %d: %s (vision %s, depth open %s, gps %.1f m)", i + 1, decision, vision_side,
+                     depth_open, dist)
+            return out, None
+        if name == "take_turn":
+            if i >= len(R["steps"]) - 1:
+                return {"outcome": "error", "detail": "no turn left on this route"}, None
+            line = step_line(i)
+            corner = line.pts[-1]
+            moved = pose.relocate(*corner)  # we are at the corner: reset the position there
+            nxt_i = i + 1
+            nxt = R["steps"][nxt_i]
+            R["waypoint"] = nxt_i
+            R["junction_tries"] = 0
+            narrator = AGENT.get("narrator")
+            if nav.has_stairs(nxt):
+                return {"outcome": "stairs", "instruction": nxt["instruction"], "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
+            if (needs_ok(nxt) and nxt_i not in R["approved"]) or R.get("crossing_seen") == i:
+                return {"outcome": "needs_person_ok", "instruction": nxt["instruction"],
+                        "detail": "a road or a crossing: ask the person whether it is safe first"}, None
+            target = nav_intent.intents(R["steps"])[nxt_i].bearing_start
+            op = R.pop("opening", None)
+            if op is not None and op.get("step") == i:
+                # The gap was first seen ahead on the side (the 60-degree strip): its middle is about
+                # lateral * tan(30) + half a path's width further on, less the GAP_RUN_M walked to confirm it.
+                # Walk that straight on, by distance (not by the GPS-blended position: biased GPS dragged a
+                # position-based walk backwards, seen in the desk tests), then turn.
+                ahead = min(4.0, op["lateral"] * math.tan(math.radians(30.0)) + 1.0) - GAP_RUN_M
+                if ahead > 0.1:
+                    await walk_forward(ahead)
+            if not await turn_to(target):
+                return {"outcome": "stuck", "detail": "couldn't turn to the new direction",
+                        "reroutes_left": REROUTES_MAX - R["reroutes"]}, ("ended" if not still_ours() else None)
+            for offset in (0.0, -30.0, 30.0):  # the way must be open: straight on, else a little either side
+                if offset:
+                    await turn_to((target + offset) % 360.0, 4.0)
+                if local_ranges().get(0.0, 0.0) >= 1.5:
+                    break
+            else:
+                await turn_to(target, 4.0)
+                return {"outcome": "no_path_that_way", "detail": "after turning, nothing is open ahead",
+                        "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
+            if narrator is not None:
+                narrator.on_waypoint(nxt)
+            log.info("turned onto step %d; position reset by %.1f m at the corner", nxt_i + 1, moved)
+            return {"outcome": "turned", "step": nxt_i + 1, "instruction": nxt["instruction"],
+                    "position_corrected_m": round(moved, 1)}, None
         if name == "detour":
             try:
                 b = max(-120.0, min(120.0, float(args.get("bearing_deg", 0.0))))
@@ -886,6 +1313,22 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
     for turn in range(TURNS_MAX):
         if not still_ours():
             return Result(False, "the navigation was ended")
+        # No decision needed (it would stand still for a Gemini call, 1-3 s or more): walk the step at the start
+        # of a run (the route's first cue is already said), and keep walking after a segment that just ran out of
+        # time with nothing new. The brain hears the result with its next decision.
+        # (Not after the person said something: their words go to the brain first.)
+        nxt_call = None
+        if last is None and R.pop("auto_start", False) and R["waypoint"] < len(R["steps"]):
+            nxt_call = ("follow_path", {})
+        elif last is not None:
+            nxt_call = junction_chain(last)
+        if nxt_call is not None and robot.now() - start <= JOB_MAX_S:
+            log.info("navigator: %s %s (no decision needed)", nxt_call[0], json.dumps(nxt_call[1]))
+            last, end = await tool_call(*nxt_call)
+            last["tool"] = nxt_call[0]
+            if end == "ended":
+                return Result(False, last.get("detail", "ended"))
+            continue
         if robot.now() - start > JOB_MAX_S:
             last = {"outcome": "time", "detail": f"this run took over {JOB_MAX_S:.0f} s"}
             name, args = "ask_person", {"question": "We've been going a long time. Should I keep going?"}
@@ -905,6 +1348,7 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
         log.info("navigator: %s %s", name, json.dumps(args)[:160])
         robot.send_speed(0, 0, 0)
         last, end = await tool_call(name, args)
+        last["tool"] = name
         if end == "asked":
             if isinstance(brain, GeminiBrain):
                 brain.contents.append({"role": "user", "parts": [{"functionResponse": {"name": name, "response": last}}]})
@@ -1004,7 +1448,7 @@ async def navigate(robot: Robot, destination: str) -> Result:
     _route_ids += 1
     nav.ROUTE.update(destination=dest, steps=route["steps"], waypoint=0, id=_route_ids, running=False, question="",
                      origin=(fix["lat"], fix["lon"]), distance_m=route["distance_m"], approved=[], reroutes=0,
-                     pending_ok=None, speed=AGENT.get("speed", NAV_SPEED))
+                     pending_ok=None, speed=AGENT.get("speed", NAV_SPEED), auto_start=True)
     AGENT.update(brain=make_brain(), history=[],
                  narrator=nav_narration.Narrator(robot, needs_ok, AGENT.get("level", nav_narration.DEFAULT_LEVEL)))
     AGENT.pop("fallback", None)
@@ -1127,6 +1571,9 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
             opening = lambda n: n.on_waypoint(nav.ROUTE["steps"][k])  # noqa: E731  "turn left now onto Serra Street"
         if isinstance(brain, GeminiBrain):
             brain.tell(f"The person answered: {words or 'continue'}")
+        plain = not words or re.fullmatch(r"(?i)\W*(yes|yeah|ok(ay)?|go( on| ahead)?|continue|it'?s (safe|clear)( to cross)?|"
+                                          r"safe|clear|all clear|you can go|let'?s go)\W*(,?\s*(go|now|please))?\W*", words)
+        R["auto_start"] = bool(plain)  # a plain go-ahead: walk at once; anything else: the brain reads it first
         return await start_run(robot, "Going on" + (f" (the person said: {words})" if words else "") + ".", opening)
     return Result(False, f"unknown action '{action}'; it is one of continue, skip, status, slower, faster, quieter,"
                          " more_detail, stop")
