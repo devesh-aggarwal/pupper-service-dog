@@ -469,10 +469,15 @@ loop drops to one frame every 5 s. `curl localhost:8100/health` (on the Pi; read
 rate and time: `camera_hz`, `detect_hz`, `depth_hz`, `surface_hz`, and `frame_ms`, `detect_ms`, `depth_ms`,
 `surface_ms`. Tests: `python3 lab/test.py eyes` (fake models with real delays; needs numpy and Pillow).
 
-**Depth on the Hailo-8: not the default.** `HailoDepth` runs SC-Depth v3 from Hailo's model zoo (`scdepthv3.hef`,
-trained on NYU indoor scenes) through `hailort.service`, about 70 ms a frame. On its one outdoor run (2026-12-01)
-it read everything as 0.3-0.5 m away (Pupper walked 5% of the time), and afterwards wouldn't load ("Invalid HEF"),
-so `robot/start.sh` uses Depth Anything on the CPU (about 1 frame a second). `PUPPER_DEPTH_ON=hailo robot/start.sh`
+**Depth on the Hailo: not usable yet, so not the default.** Pupper's chip is a **Hailo-8L**
+(`hailortcli fw-control identify`), so the Hailo-8 build of SC-Depth v3 didn't load ("Invalid HEF"); the 8L build
+(`scdepthv3_h8l.hef`, fetched for the right chip now) loads, but on saved field frames both of the model zoo's depth
+models (SC-Depth v3 and FastDepth, trained on NYU indoor scenes through a normal lens) give a nearly flat map on
+Pupper's 220-degree fisheye outdoors: FastDepth put the floor at the feet 1.35 m away and the horizon 1.57 m. The
+floor-base rule reads that as a wall in every direction (on 2026-12-01 Pupper walked 5% of the time with it). So
+`robot/start.sh` uses Depth Anything on the CPU (about 1 frame a second). `python3 vision/compare_depth.py frame.jpg ...`
+compares the models on saved frames; fast, real depth needs a sensor that measures it (a LiDAR or
+time-of-flight sensor) or a fisheye-suited model compiled for the 8L. `PUPPER_DEPTH_ON=hailo robot/start.sh`
 tries it (fetching the HEF for the installed HailoRT: HailoRT 4.N goes with model zoo 2.(N-6)); check it first with
 `python3 vision/eyes.py --image frame.jpg --depth-on hailo` against `--depth-on cpu` on saved field frames. With
 depth on the CPU, the segmenter runs in the depth loop after every 2nd depth frame, never beside it: running both
@@ -612,7 +617,9 @@ minutes, and it stopped, turned, second-guessed itself and stopped again, with 3
 route). Now: **0.5 m/s** by default (`NAV_SPEED`; "slower" / "faster" step through 0.3, 0.4, 0.5, 0.65, 0.8, 1.0).
 It was 1.0 for one field test, where Pupper walked into a planter wall with stale depth and broke the camera
 lens; see "It never walks blind" below. The speed follows the clear space in the way it goes and straight ahead
-(full at 2 m, nothing below 0.6 m: it turns instead of stepping), never faster than it could stop in with the
+(full at 2 m, nothing below 0.6 m: it turns instead of stepping), counting what it has walked since the depth frame
+was taken (a wall seen 1.5 m off a second ago at 0.5 m/s is 1.0 m off now; a crawl at most if it has turned more than
+25 deg since, as the strips point elsewhere then), never faster than it could stop in with the
 depth sense's last look (clear space less 0.6 m, over that frame's age + 0.5 s), a crawl at most on a look over 2 s
 old, slower in a sharp curve, and it speeds up gently (1 m/s a second). It steers by the planner's choice smoothed
 (a noisy depth frame flipping the best way doesn't jerk it), and turns in place only for a change of more than 70

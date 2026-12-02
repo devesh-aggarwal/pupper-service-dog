@@ -306,8 +306,14 @@ def ellipse_mask(h: int, w: int) -> np.ndarray:
 # SC-Depth v3 compiled for the Hailo-8 (Hailo's model zoo, NYU depth): ~10 frames a second on the chip, where
 # Depth Anything takes about a second on the Pi's CPU. Its output is a disparity (bigger = closer), which is
 # all freespace_from_closeness needs (it reads where a vertical surface's base meets the floor, not metres).
-HAILO_DEPTH_HEFS = [Path("/usr/share/hailo-models/scdepthv3_h8.hef"), HERE / "models" / "scdepthv3.hef"]
-HAILO_DEPTH_URL = "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v{version}/hailo8/scdepthv3.hef"
+# Not usable on Pupper yet (checked 2026-12-02 on saved field frames): Pupper's chip is a Hailo-8L, so the Hailo-8 build
+# wouldn't load ("Invalid HEF"); the 8L build loads, but on the 220-degree fisheye outdoors (at night) both zoo depth
+# models (SC-Depth v3, FastDepth: trained on NYU indoor scenes through a normal lens) give a nearly flat map (FastDepth
+# put the floor at the feet 1.35 m away and the horizon 1.57 m), which the floor-base rule reads as a wall every way.
+# robot/start.sh uses Depth Anything on the CPU; --depth-on hailo is for trying other models.
+HAILO_DEPTH_HEFS = [HERE / "models" / "scdepthv3_h8l.hef", Path("/usr/share/hailo-models/scdepthv3_h8l.hef"),
+                    HERE / "models" / "scdepthv3.hef", Path("/usr/share/hailo-models/scdepthv3_h8.hef")]
+HAILO_DEPTH_URL = "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/ModelZoo/Compiled/v{version}/{arch}/scdepthv3.hef"
 
 
 class HailoDepth:
@@ -370,12 +376,26 @@ def hailo_depth_hef() -> Path | None:
     return next((p for p in HAILO_DEPTH_HEFS if p.exists()), None)
 
 
-def fetch_hailo_depth_model(version: str, path: Path = HAILO_DEPTH_HEFS[1]) -> Path:
-    """Download SC-Depth v3 for the Hailo-8 (about 4 MB) from Hailo's model zoo; version: HailoRT's (2.14.0)."""
+def hailo_arch() -> str:
+    """The Hailo chip's architecture for the model zoo's folders: 'hailo8l' (Pupper's) or 'hailo8'."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["hailortcli", "fw-control", "identify"], capture_output=True, timeout=10).stdout
+        return "hailo8l" if b"HAILO8L" in out else "hailo8"
+    except (OSError, subprocess.SubprocessError):
+        return "hailo8l"
+
+
+def fetch_hailo_depth_model(version: str, path: Path | None = None) -> Path:
+    """Download SC-Depth v3 for this chip (Hailo-8L: scdepthv3_h8l.hef) from Hailo's model zoo; version: the zoo's
+    for the installed HailoRT (HailoRT 4.20 -> 2.14.0). A Hailo-8 build doesn't load on a Hailo-8L."""
+    arch = hailo_arch()
+    path = path or (HAILO_DEPTH_HEFS[0] if arch == "hailo8l" else HAILO_DEPTH_HEFS[2])
     if path.exists():
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    url = HAILO_DEPTH_URL.format(version=version)
+    url = HAILO_DEPTH_URL.format(version=version, arch=arch)
     print(f"downloading {url} -> {path} ...", file=sys.stderr)
     tmp = path.with_suffix(".part")
     urllib.request.urlretrieve(url, tmp)

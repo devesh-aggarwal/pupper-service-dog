@@ -1255,6 +1255,25 @@ async def seamless_tests() -> None:
     rig.close()
     agent.AGENT["speed"] = agent.NAV_SPEED
 
+    # 3d. Depth every 2 s (fresh frames, never "stale"), a wall ahead, asked for 1 m/s: between frames it counts what
+    # it walked since the last one, so it slows as it uses up the space it last saw clear (without that it walked at
+    # full speed between frames; the close-stop on the next fresh frame was all that kept it off the wall).
+    r = agent.walked_since({0.0: 1.5, 30.0: 2.0, 60.0: 2.0, -30.0: 0.9, -60.0: 2.0}, 0.5)
+    check("walked_since: 0.5 m walked takes 0.5 m off straight ahead, 0.43 m at 30 deg, 0.25 m at 60 deg",
+          abs(r[0.0] - 1.0) < 1e-6 and abs(r[30.0] - (2.0 - 0.5 * math.cos(math.radians(30)))) < 1e-6
+          and abs(r[60.0] - 1.75) < 1e-6 and abs(r[-30.0] - (0.9 - 0.5 * math.cos(math.radians(30)))) < 1e-6, str(r))
+    agent.AGENT["speed"] = 1.0
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, obstacles=wall(6.0, -30.0, 30.0),
+                   depth_every=2.0, depth_age=0.0)
+    await rig.call("navigate", destination="Coupa Cafe")
+    w.advance()
+    top = max(vx for _, vx in w.sent)
+    check("depth every 2 s, wall ahead, 1 m/s asked: it slows as it uses up the space it last saw clear (not full speed"
+          " on an old view), and keeps clear of the wall", top < 0.9 and w.clearance > 0.3,
+          f"top {top:.2f} m/s, clearance {w.clearance:.2f} m")
+    rig.close()
+    agent.AGENT["speed"] = agent.NAV_SPEED
+
     # 3c. The depth sense stops answering mid-walk: it stops stepping at once, then says it can't see and asks.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0, depth_every=1e9)  # one post, at the start
     before = deaf_mode.EVENTS.last_id

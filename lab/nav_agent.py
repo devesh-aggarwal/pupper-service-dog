@@ -118,6 +118,8 @@ REACT_S = 0.5  # ... and never faster than what is clear, less the margin, over 
 DEPTH_SLOW_AGE_S = 2.0  # a depth frame older than this: crawl at most (CRAWL_SPEED) ...
 DEPTH_STALE_S = 2.5  # ... older than this (vision.FREESPACE_FRESH_S), or none: no step forward, only turning in place
 BLIND_S = 5.0  # no usable depth this long: stop and report no_depth (the navigator waits, then asks the person)
+TURNED_SINCE_DEG = 25.0  # turned more than this since the depth frame was taken: its strips point elsewhere now, so
+#                          crawl at most until a new one comes
 ACCEL = 1.0  # m/s per second, speeding up (slowing down is at once)
 STUCK_S = 15.0  # nothing open (or the supervisor's stop) this long: report stuck
 PROGRESS_M, PROGRESS_S = 0.5, 15.0  # not this much closer to the subgoal in this long: report stuck
@@ -373,6 +375,15 @@ def grass_toward(grass: dict | None, choice: float) -> bool:
     return (grass.get(name) or {}).get("feet", 0.0) >= vision.GRASS_MIN
 
 
+def walked_since(ranges: dict[float, float], metres: float) -> dict[float, float]:
+    """The depth strips as they are now, not when their frame was taken: Pupper has walked `metres` straight on since,
+    so a thing that far ahead is that much nearer (straight ahead fully, a strip b degrees off by cos b). An open
+    strip shrinks too: "nothing within 2 m" a metre ago is only "nothing within 1 m" now."""
+    if metres <= 0:
+        return ranges
+    return {b: max(0.0, r - metres * max(0.0, math.cos(math.radians(b)))) for b, r in ranges.items()}
+
+
 def side_ranges(max_age_s: float = 4.0) -> dict[float, float] | None:
     """How far each strip is open, metres, by bearing (+ right), uncapped up to SIDE_RANGE_CAP_M (the planner's
     ranges stop at 2 m, too short to tell a wall beside the path from an opening): for finding side paths.
@@ -460,6 +471,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     grass_held_at = -1e9  # when the grass rule last changed the way it walks, or stopped a step
     blind_since = None  # no usable depth since then
     logged_at = -1e9
+    moved: list[tuple[float, float, float]] = []  # (when, metres walked that tick, heading): to age the depth frame
     while robot.now() - start < max_s:
         if robot.fallen:
             return {"outcome": "fell", "detail": FELL_MESSAGE}
@@ -538,7 +550,14 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             await robot.sleep(dt)
             continue
         blind_since = None
-        ranges = local_ranges()
+        # Age the depth frame by what Pupper did since it was taken: subtract the metres walked since then, and if it
+        # has turned since, the strips point elsewhere now (crawl at most until a new frame comes).
+        now = robot.now()
+        moved = [m for m in moved if now - m[0] <= max(age, 0.0) + 1.0]
+        since = [m for m in moved if m[0] >= now - max(age, 0.0)]
+        gone = sum(m[1] for m in since)
+        turned = max((abs(nav.wrap(head - m[2])) for m in since), default=0.0)
+        ranges = walked_since(local_ranges(), gone)
         seen = vision.sidewalk_seen() if sidewalk_only else None
         if sidewalk_only and seen is None and not NO_SURFACE_WARNED["done"]:
             NO_SURFACE_WARNED["done"] = True  # once until surface data comes back
@@ -599,6 +618,8 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
                 v, slowed = cap, f"depth {age:.1f} s old"
             if age > DEPTH_SLOW_AGE_S and v > CRAWL_SPEED:
                 v, slowed = CRAWL_SPEED, f"depth {age:.1f} s old: crawling"
+            if turned > TURNED_SINCE_DEG and v > CRAWL_SPEED:
+                v, slowed = CRAWL_SPEED, f"turned {turned:.0f} deg since the depth frame: crawling"
             if abs(steer) > 20.0:
                 c = max(0.5, math.cos(math.radians(steer)))
                 if v * c < v:
@@ -651,6 +672,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         vx = want
         robot.send_speed(vx, 0.0, wz)
         walked += vx * dt
+        moved.append((robot.now(), vx * dt, head))
         if NAV_LOG.on and robot.now() - logged_at >= 1.0:
             logged_at = robot.now()
             NAV_LOG.tick(robot, pose, vx=vx, wz=wz, head=head, goal_rel=rel, choice=choice, ranges=ranges,
