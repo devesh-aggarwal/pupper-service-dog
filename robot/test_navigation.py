@@ -12,6 +12,7 @@ place of Google's Routes API.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -397,7 +398,8 @@ async def agent_tests() -> None:
           and w.clearance > 0.1, f"at ({w.x:.1f}, {w.y:.1f}), clearance {w.clearance:.2f}")
     rig.close()
 
-    # 4. A road: it stops and asks; only the person's go-ahead lets it on.
+    # 4. A road it can't check for traffic itself (no camera here): it stops and asks; only the person's go-ahead
+    #    lets it on. (With a camera it checks and crosses by itself: crossing_tests.)
     rig, w = fresh(route(("north", 20, "Head north"), ("west", 20, "Turn left onto Serra St")), heading=0.0)
     before = deaf_mode.EVENTS.last_id
     await rig.call("navigate", destination="the stadium")
@@ -747,18 +749,22 @@ async def narration_tests() -> None:
     nav.ROUTE.clear()
     rig.close()
 
-    # A road: the body says to check for traffic at the stop; Gemini is told not to ask again.
+    # A road it can't check itself (no camera here): the body says so and asks the person to check for traffic
+    # at the stop; Gemini is told not to ask again.
     rig, w = fresh(route(("north", 20, "Head north"), ("west", 20, "Turn left onto Serra St")), heading=0.0)
     before = deaf_mode.EVENTS.last_id
     await rig.call("navigate", destination="the stadium")
     w.advance()
     words = said(before)
-    check("before a road it says it will stop so they can check for traffic", any("check for traffic" in t and "Serra Street"
-          in t for t in words[:-1]), str(words))
+    check("before a road it says it will stop there and check for traffic", any("I'll stop there and check for traffic" in t
+          and "Serra Street" in t for t in words[:-1]), str(words))
+    check("at the road: 'We're at Serra Street. Wait here while I check for traffic.'",
+          "We're at Serra Street. Wait here while I check for traffic." in words[:-1], str(words))
+    check("... and when it can't tell: 'I can't make sure the road is clear. Check for traffic, and tell me...'",
+          words and words[-1].startswith("I can't make sure the road is clear. Check for traffic, and tell me when"),
+          str(words[-1:]))
     check("nobody answers the road question: it is asked once more after 20 s (and only once)",
-          sum(t.startswith("We're at Serra Street.") for t in words) == 2, str(words))
-    check("at the road: 'We're at Serra Street. Check for traffic...'", words and words[-1].startswith("We're at Serra Street."
-          " Check for traffic"), str(words[-1:]))
+          sum(t.startswith("I can't make sure the road is clear.") for t in words) == 2, str(words))
     asks = [e for e in deaf_mode.EVENTS.since(before) if e["text"].startswith("asking:")]
     check("... and Gemini is told not to repeat the question", asks and "Don't repeat" in asks[-1]["for_gemini"])
     before = deaf_mode.EVENTS.last_id
@@ -1308,6 +1314,336 @@ async def seamless_tests() -> None:
     agent.make_brain = _make_brain
 
 
+def forward(rig: Rig) -> int:
+    """How many forward walking commands the robot has been sent."""
+    return len([m for _, m in rig.robot.twists() if m.linear.x > 0])
+
+
+CLEAR = {"road_visible": True, "moving_vehicles": False, "coming_from": "none", "dont_walk_signal": False,
+         "clear_to_cross": True, "confidence": 0.9, "why": "an empty road both ways"}
+CARS = {"road_visible": True, "moving_vehicles": True, "coming_from": "left", "dont_walk_signal": False,
+        "clear_to_cross": False, "confidence": 0.9, "why": "a car coming from the left"}
+UNSURE = {"road_visible": False, "moving_vehicles": False, "coming_from": "none", "dont_walk_signal": False,
+          "clear_to_cross": False, "confidence": 0.3, "why": "a parked van hides the road"}
+
+
+def traffic(rig: Rig, w: World, answers: list, on_look=None):
+    """A fake look at the road (nav_agent.ASK_TRAFFIC): the answers in turn (the last one for ever), noting at
+    each look where the robot was, which way it faced and how many forward commands it had been sent."""
+    looks: list[dict] = []
+
+    async def look(robot, pause):
+        w.advance()
+        looks.append({"x": w.x, "y": w.y, "heading": w.heading, "forward": forward(rig), "at": rig.clock.now})
+        if on_look is not None:
+            on_look(len(looks))
+        if not await pause(agent.CROSS_FRAME_GAP_S):
+            return None
+        a = answers[min(len(looks) - 1, len(answers) - 1)]
+        return None if a is None else {**a, "taken": robot.now()}
+
+    agent.ASK_TRAFFIC = look
+    return looks
+
+
+async def crossing_tests() -> None:
+    print("Navigation: crossing a road (Pupper checks for traffic itself)")
+    orig_ask = agent.ASK_TRAFFIC
+    road = route(("north", 20, "Head north"), ("west", 12, "Turn left onto Serra St"))
+    n = agent.CLEAR_LOOKS
+
+    # The verdict: clear only when every field says so, surely enough, and the answer is fresh.
+    v = agent.traffic_verdict
+    check("a look is clear only when the road is seen both ways, nothing moves, no don't-walk signal, and it is sure",
+          v(CLEAR)[0] == "clear" and v(CARS)[0] == "traffic" and v({**CLEAR, "dont_walk_signal": True})[0] == "traffic"
+          and v(UNSURE)[0] == "unsure" and v({**CLEAR, "confidence": 0.5})[0] == "unsure"
+          and v({**CLEAR, "road_visible": False})[0] == "unsure",
+          str([v(a)[0] for a in (CLEAR, CARS, UNSURE)]))
+    no_field = {k: x for k, x in CLEAR.items() if k != "moving_vehicles"}
+    check("no answer, a missing field, or an answer that came late: unsure, never clear",
+          v(None)[0] == "unsure" and v({})[0] == "unsure" and v(no_field)[0] == "unsure"
+          and v({**CLEAR, "taken": 100.0}, 100.0 + agent.LOOK_FRESH_S + 1)[0] == "unsure"
+          and v({**CLEAR, "taken": 100.0}, 101.0)[0] == "clear")
+
+    # A look is two different frames: a camera that stopped sending new ones is no look at all.
+    class Cam:
+        def __init__(self, frames):
+            self.frames = list(frames)
+
+        def get_nowait(self):
+            return type("Img", (), {"data": self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]})()
+
+        def put_nowait(self, msg):
+            pass
+
+    async def no_pause(seconds):
+        return True
+
+    two = await agent.traffic_frames(type("R", (), {"latest_image": Cam([b"one", b"two"])})(), no_pause)
+    same = await agent.traffic_frames(type("R", (), {"latest_image": Cam([b"one"])})(), no_pause)
+    none = await agent.traffic_frames(type("R", (), {})(), no_pause)
+    check("a look needs two different camera frames (a stalled camera, or none: no look)",
+          two == (b"one", b"two") and same is None and none is None, f"{two}, {same}, {none}")
+
+    # The real look (ask_traffic), with Gemini's reply faked: both frames go, with the schema, and the answer
+    # carries when its second frame was taken.
+    sent = []
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps(CLEAR)}]}}]}).encode()
+
+    def urlopen(req, timeout=None):
+        sent.append(json.loads(req.data.decode()))
+        return Reply()
+
+    orig_urlopen, orig_key = agent.urllib.request.urlopen, os.environ.get("GEMINI_API_KEY")
+    agent.urllib.request.urlopen, os.environ["GEMINI_API_KEY"] = urlopen, "test-key"
+    try:
+        cam = type("R", (), {"latest_image": Cam([b"one", b"two"]), "now": lambda self: 50.0})()
+        answer = await agent.ask_traffic(cam, no_pause)
+    finally:
+        agent.urllib.request.urlopen = orig_urlopen
+        os.environ.pop("GEMINI_API_KEY") if orig_key is None else os.environ.update(GEMINI_API_KEY=orig_key)
+    parts = sent[0]["contents"][0]["parts"] if sent else []
+    check("the look sends both frames and the question, asks for the schema, and notes when it was taken",
+          len([x for x in parts if "inlineData" in x]) == 2 and "second taken" in parts[-1].get("text", "")
+          and sent[0]["generationConfig"]["responseSchema"] == agent.TRAFFIC_SCHEMA and answer is not None
+          and answer["taken"] == 50.0 and agent.traffic_verdict(answer, 51.0)[0] == "clear", f"{answer}")
+
+    # 1. A clear road: it stops, faces the road, looks, says so and crosses, without asking anyone.
+    rig, w = fresh(road, heading=0.0)
+    looks = traffic(rig, w, [CLEAR])
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    words = said(before)
+    check("a clear road: it crosses by itself and arrives, asking nobody", w.at(-12, 20) <= agent.ARRIVE_M + 1.0
+          and not nav.ROUTE and not asked(before), f"at ({w.x:.1f}, {w.y:.1f}), asked {asked(before)}")
+    check(f"... after exactly {n} clear looks in a row, standing still at the road the whole time", len(looks) == n
+          and looks[0]["forward"] == looks[-1]["forward"] and all(abs(k["y"] - 20) <= agent.ARRIVE_M + 1.0
+                                                                    and k["x"] > -1.0 for k in looks),
+          str([(round(k["x"], 1), round(k["y"], 1), k["forward"]) for k in looks]))
+    check("... facing the road as it came up to it (north: Serra St runs across its view, both ways in sight)",
+          all(abs(nav.wrap(k["heading"] - 0.0)) <= 15.0 for k in looks), str([round(k["heading"]) for k in looks]))
+    waits = [k for k, t in enumerate(words) if t == "We're at Serra Street. Wait here while I check for traffic."]
+    goes = [k for k, t in enumerate(words) if t == "It's clear. Crossing now."]
+    check("... it says 'Wait here while I check for traffic', then 'It's clear. Crossing now.'",
+          len(waits) == 1 and len(goes) == 1 and waits[0] < goes[0], str(words))
+    rig.close()
+
+    # 2. Traffic, then a gap: it warns the person, doesn't move while there is traffic, and goes by itself after.
+    rig, w = fresh(road, heading=0.0)
+    looks = traffic(rig, w, [CARS] * 4 + [CLEAR])
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    words = said(before)
+    check("traffic: it says so and tells the person not to cross", "Traffic from the left. Don't cross yet. Wait here."
+          in words, str(words))
+    check("... takes no step while there is traffic, nor until the clear looks are in", len(looks) == 4 + n
+          and looks[0]["forward"] == looks[-1]["forward"], str([k["forward"] for k in looks]))
+    check("... and when the traffic has gone it crosses by itself, with no go-ahead from the person",
+          w.at(-12, 20) <= agent.ARRIVE_M + 1.0 and not nav.ROUTE and not asked(before)
+          and words.index("It's clear. Crossing now.") > words.index("Traffic from the left. Don't cross yet. Wait here."),
+          f"at ({w.x:.1f}, {w.y:.1f}), asked {asked(before)}, said {words}")
+    rig.close()
+
+    # 3. A car comes while it is counting clear looks: the count starts over.
+    rig, w = fresh(road, heading=0.0)
+    looks = traffic(rig, w, [CLEAR] * (n - 1) + [CARS] + [CLEAR])
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    check(f"a car after {n - 1} clear looks: it needs {n} more in a row", len(looks) == 2 * n
+          and looks[0]["forward"] == looks[-1]["forward"] and not nav.ROUTE, f"{len(looks)} looks")
+    rig.close()
+
+    # 3b. A step that turns and then crosses: it turns to face across the road before it looks.
+    rig, w = fresh(route(("north", 20, "Head north"), ("west", 12, "Turn left and cross Serra St")), heading=0.0)
+    looks = traffic(rig, w, [CLEAR])
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    check("a step that turns, then crosses: it faces across the road (west) to look, without stepping",
+          len(looks) == n and all(abs(nav.wrap(k["heading"] - 270.0)) <= agent.TURN_TOL_DEG for k in looks)
+          and looks[0]["forward"] == looks[-1]["forward"] and w.at(-12, 20) <= agent.ARRIVE_M + 1.0,
+          str([round(k["heading"]) for k in looks]))
+    rig.close()
+
+    # 4. Traffic that never stops: it keeps waiting (reminding the person), then asks whether to keep waiting.
+    #    The person's "it's safe" doesn't send it into traffic it can see: it looks again.
+    rig, w = fresh(road, heading=0.0)
+    answers = [CARS]
+    looks = traffic(rig, w, answers)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    q, words = asked(before), said(before)
+    waited = looks[-1]["at"] - looks[0]["at"]
+    check("traffic that never stops: it never steps into the road", forward(rig) == looks[0]["forward"]
+          and w.x > -1.0, f"{forward(rig)} vs {looks[0]['forward']}, x {w.x:.1f}")
+    check(f"... reminds the person to keep waiting, and after about {agent.CROSS_WAIT_MAX_S:.0f} s asks whether to"
+          " keep waiting (not whether it is safe)", "Still traffic from the left. Keep waiting." in words and q
+          and "keep waiting" in q[-1] and "traffic" in q[-1] and nav.ROUTE.get("pending_ok") is None
+          and agent.CROSS_WAIT_MAX_S - 5 <= waited <= agent.CROSS_WAIT_MAX_S + 5 and not nav.ROUTE.get("running"),
+          f"waited {waited:.0f} s, asked {q}, said {words[-3:]}")
+    seen, at = len(looks), forward(rig)
+    await rig.call("navigation", action="continue", reply="it's safe, go")
+    w.advance()
+    check("... 'it's safe, go' while Pupper still sees traffic: it looks again, and doesn't step into the road",
+          len(looks) > seen and forward(rig) == at and w.x > -1.0 and len(asked(before)) == 2,
+          f"{len(looks) - seen} more looks, {forward(rig) - at} steps, x {w.x:.1f}, asked {len(asked(before))} times")
+    answers[:] = [CLEAR]
+    await rig.call("navigation", action="continue", reply="keep waiting")
+    w.advance()
+    check("... and once the traffic has gone, it crosses", w.at(-12, 20) <= agent.ARRIVE_M + 1.0 and not nav.ROUTE,
+          f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 5. It can't tell (the road is hidden, or no answer): after a few looks it asks the person, as before.
+    for name, answer in (("the road is hidden", UNSURE), ("the camera can't be asked", None)):
+        rig, w = fresh(road, heading=0.0)
+        looks = traffic(rig, w, [answer])
+        before = deaf_mode.EVENTS.last_id
+        await rig.call("navigate", destination="the stadium")
+        w.advance()
+        q = asked(before)
+        check(f"{name}: no crossing; after {agent.CROSS_FAILS_MAX} looks it asks the person",
+              len(looks) == agent.CROSS_FAILS_MAX and forward(rig) == looks[0]["forward"] and q and "road" in q[-1]
+              and said(before)[-1].startswith("I can't make sure the road is clear"), f"{len(looks)} looks, asked {q}")
+        rig.close()
+
+    # 5b. Then the person's go-ahead opens it, as before. And a look that breaks counts as no look.
+    rig, w = fresh(road, heading=0.0)
+
+    async def broken(robot, pause):
+        raise RuntimeError("the camera view couldn't be made")
+
+    agent.ASK_TRAFFIC = broken
+    before = deaf_mode.EVENTS.last_id
+    start = len(rig.records)
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    crashed = [r for r in rig.outcomes(start) if "raised" in r]
+    check("a look that raises: no crash, no crossing; it asks the person", not crashed and asked(before)
+          and w.x > -1.0 and nav.ROUTE.get("pending_ok") == 1, f"{rig.outcomes(start)[-2:]}, asked {asked(before)}")
+    await rig.call("navigation", action="continue", reply="it's safe, go")
+    w.advance()
+    check("... and when Pupper couldn't see, the person's 'it's safe' lets it cross", w.at(-12, 20) <= agent.ARRIVE_M + 1.0
+          and not nav.ROUTE, f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+
+    # 6. "Stop" while it waits at the road: the run ends there.
+    rig, w = fresh(road, heading=0.0)
+    looks = traffic(rig, w, [CARS], on_look=lambda k: nav.ROUTE.clear() if k == 3 else None)
+    start = len(rig.records)
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    crashed = [r for r in rig.outcomes(start) if "raised" in r or "failed" in r.lower()]
+    check("stopped while waiting for traffic: it ends there, no crash, no step", len(looks) == 3 and not crashed
+          and forward(rig) == looks[0]["forward"] and not nav.ROUTE, f"{len(looks)} looks, {rig.outcomes(start)[-2:]}")
+    rig.close()
+
+    # 7. "Is it safe? Go" while it is still watching: it says it is checking itself, and nothing opens the gate.
+    rig, w = fresh(road, heading=0.0)
+    replies = []
+
+    def press(k):
+        if k == 2:
+            replies.append(asyncio.ensure_future(tools.call(rig.ts, "navigation", {"action": "continue", "reply": "go"})))
+
+    looks = traffic(rig, w, [CARS] * 5 + [CLEAR], on_look=press)
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    res = replies[0].result() if replies and replies[0].done() else None
+    check("'go' while it is watching the traffic: it answers that it is checking, and still waits for the gap",
+          res is not None and "checking for traffic" in res.message and len(looks) == 5 + n
+          and looks[0]["forward"] == looks[-1]["forward"] and not nav.ROUTE, f"{res and res.message}, {len(looks)} looks")
+    rig.close()
+
+    # 8. A step straight across ("Cross Serra St"), and a navigator that asks the person first anyway: their "it's
+    #    safe" opens nothing; Pupper still checks for traffic itself.
+    across = route(("north", 20, "Head north"), ("north", 12, "Cross Serra St"))
+    script = [("ask_person", {"question": "Is it safe to cross?"})]
+    posts = []
+
+    def post(body):
+        posts.append(1)
+        name, args = script[min(len(posts) - 1, len(script) - 1)]
+        return {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": name, "args": args}}]}}]}
+
+    rig, w = fresh(across, heading=0.0)
+    agent.make_brain = lambda: agent.GeminiBrain("test-key", post=post)
+    looks = traffic(rig, w, [CARS])
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    check("a navigator that asks before the road: the question is asked, but no look was needed yet",
+          nav.ROUTE.get("question") == "Is it safe to cross?" and nav.ROUTE.get("pending_ok") is None and not looks,
+          f"{nav.ROUTE.get('question')}, pending {nav.ROUTE.get('pending_ok')}, {len(looks)} looks")
+    script[:] = [("finish", {"arrived": False, "summary": "the person will decide"})]
+    at = forward(rig)
+    await rig.call("navigation", action="continue", reply="it's safe")
+    w.advance()
+    check("... and the person's 'it's safe' doesn't open the road: Pupper looks itself, sees traffic, and stays",
+          looks and forward(rig) == at and w.y <= 20 + 1.0, f"{len(looks)} looks, {forward(rig) - at} steps, y {w.y:.1f}")
+    nav.ROUTE.clear()
+    rig.close()
+    agent.make_brain = _make_brain
+
+    rig, w = fresh(across, heading=0.0)
+    looks = traffic(rig, w, [CARS, CARS, CLEAR])
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the stadium")
+    w.advance()
+    check("a step straight across a road: waits for the gap, then crosses and arrives, asking nobody",
+          w.at(0, 32) <= agent.ARRIVE_M + 1.0 and not nav.ROUTE and not asked(before) and len(looks) == 2 + n
+          and looks[0]["forward"] == looks[-1]["forward"], f"at ({w.x:.1f}, {w.y:.1f}), {len(looks)} looks")
+    rig.close()
+
+    # 9. A crossing the camera sees at a junction (the route's words don't say road): checked the same way.
+    orig_junction, orig_relocate = agent.ASK_JUNCTION, agent.Pose.relocate
+    js = [{"y": 30.0, "side": -1, "crossing": True}]
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    looks = traffic(rig, w, [CARS, CLEAR])
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    check("a crossing seen at a junction: it waits for the traffic, then goes on by itself and gets there",
+          len(looks) == 1 + n and looks[0]["forward"] == looks[-1]["forward"] and w.x < -14.0 and not nav.ROUTE
+          and not asked(before) and "We're at a road. Wait here while I check for traffic." in said(before),
+          f"{len(looks)} looks, at ({w.x:.1f}, {w.y:.1f}), asked {asked(before)}")
+    rig.close()
+
+    rig, w = fresh(route(("north", 30, "Head north"), ("west", 20, "Turn left onto the path")), heading=0.0,
+                   obstacles=town(30, js))
+    agent.ASK_JUNCTION = fake_vision(w, js)
+    answers = [CARS]
+    looks = traffic(rig, w, answers)
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="the cafe")
+    w.advance()
+    seen, at = len(looks), forward(rig)
+    await rig.call("navigation", action="continue", reply="go")
+    w.advance()
+    check("... with traffic that doesn't stop: 'go' opens nothing there either; it looks again and stays",
+          len(asked(before)) == 2 and len(looks) > seen and forward(rig) == at and w.x > -3.0,
+          f"asked {len(asked(before))} times, {len(looks) - seen} more looks, {forward(rig) - at} steps, x {w.x:.1f}")
+    answers[:] = [CLEAR]
+    await rig.call("navigation", action="continue", reply="keep waiting")
+    w.advance()
+    check("... and it goes on once it is clear", w.x < -14.0 and not nav.ROUTE, f"at ({w.x:.1f}, {w.y:.1f})")
+    rig.close()
+    agent.ASK_JUNCTION, agent.Pose.relocate = orig_junction, orig_relocate
+    agent.ASK_TRAFFIC = orig_ask
+
+
 async def main() -> int:
     await unit_tests()
     await tool_tests()
@@ -1318,6 +1654,7 @@ async def main() -> int:
     await no_pause_tests()
     await junction_tests()
     await seamless_tests()
+    await crossing_tests()
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
 

@@ -17,14 +17,17 @@ Google's route is the agent's *plan*, not its commands. Three layers drive the r
   SAFETY SUPERVISOR always on, below the agent, in code (the agent can't talk its way past it): the move
                     limits, blind mode's obstacle stop (vision.path_blocked, which follows robot/start.sh's
                     PUPPER_DEPTH_OBSTACLES), falls and the e-stop, lost or rough GPS, a geofence around the
-                    route (GEOFENCE_M), never walking a stairs step, the crossing gate: a step onto or
-                    across a road needs the person's OK first (they see traffic; Pupper can't), the grass
-                    rule: it never steps onto grass the eyes service's segmenter sees (vision.grass_strips;
-                    PUPPER_GRASS=off turns it off; "the grass is fine" lifts it until the next turn), and
-                    "arrived" only near the route's end. Grass at the feet closes that way to the planner,
+                    route (GEOFENCE_M), never walking a stairs step, the crossing gate: before a step onto
+                    or across a road Pupper stops, facing the road, and watches for traffic itself
+                    (crossing_gate: the camera sees both ways at once), tells the person to wait while there
+                    is any, and crosses only after CLEAR_LOOKS clear looks in a row; when it can't see the
+                    road well enough to tell, it asks the person as before. The grass rule: it never steps
+                    onto grass the eyes service's segmenter sees (vision.grass_strips; PUPPER_GRASS=off turns
+                    it off; "the grass is fine" lifts it until the next turn; lifted on a road step that was
+                    checked clear or the person approved). Grass at the feet closes that way to the planner,
                     grass ahead is a soft wall; only grass ahead: "grass_ahead". No surface data (no model,
-                    stale posts): the rule stays out of the way. (The old sidewalk-only rule is still there,
-                    off unless PUPPER_SIDEWALK_ONLY=on.)
+                    stale posts): the rule stays out of the way. And "arrived" only near the route's end.
+                    (The old sidewalk-only rule is still there, off unless PUPPER_SIDEWALK_ONLY=on.)
 
 Where it is between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s): dead reckoning from the
 speeds sent and the IMU's compass, pulled toward each new fix (Pose).
@@ -140,7 +143,18 @@ GRASS_CLOSED_M = 0.6
 GRASS_SOFT_M = 1.2
 GRASS_AHEAD_S = 5.0  # only grass ahead this long: stop and report grass_ahead (the person can say it's fine)
 AUTO_DETOURS = 2  # stuck: this many sidesteps by the rules, with no Gemini call and no stop, before it is asked
-# The road check: a step needs the person's OK when it crosses something, or turns onto a named road.
+# The crossing gate: at a road Pupper watches for traffic itself, and crosses when it is clear (crossing_gate).
+CROSS_FRAME_GAP_S = 0.7  # one look is two camera frames this far apart: moving and parked look alike in one
+CROSS_LOOK_GAP_S = 0.5  # between two looks
+CLEAR_LOOKS = 3  # this many looks in a row must say clear before it crosses ...
+CLEAR_CONFIDENCE = 0.7  # ... each at least this sure ...
+LOOK_FRESH_S = 4.0  # ... and answered within this of its second frame (an older answer is about a road that was)
+CROSS_FAILS_MAX = 3  # looks in a row with no answer, or an unsure one: stop trying and ask the person
+CROSS_WAIT_MAX_S = 120.0  # no gap in the traffic this long: ask the person whether to keep waiting (not to cross)
+TRAFFIC_SAY_S = 10.0  # "still traffic, keep waiting" this often
+TRAFFIC_PX = 768  # the long side sent for a traffic look: the whole undistorted view (700 px wide), where the
+#                   other camera questions shrink to 512 (cross traffic is small, at the far left and right)
+# The road check: a step is a road step when it crosses something, or turns onto a named road.
 # Google names the street every step is on ("Head south on North-South Axis toward Jane Stanford Way"),
 # so matching road words anywhere asked at every step of a campus route (seen on the robot); only
 # "cross ..." and "... onto <a road>" count. Paths, malls and axes are not roads.
@@ -632,7 +646,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
 
 # ============================================================ the supervisor's route rules
 def needs_ok(step: dict) -> bool:
-    """A step across something or onto a road: the person must say it is safe (Pupper can't see traffic)."""
+    """A step across something or onto a road: the crossing gate comes first (Pupper checks for traffic)."""
     words = step["instruction"]
     return bool(CROSS_WORDS.search(words) or ONTO_ROAD.search(words))
 
@@ -677,7 +691,8 @@ AGENT_TOOLS = [
      " not_this_one (keep going), or missed; plus crossing_ahead and any street sign.",
      "parameters": {"type": "OBJECT", "properties": {}}},
     {"name": "take_turn", "description": "Turn onto the next step here (after inspect_junction says turn): resets your"
-     " position at the corner, turns by the compass, checks the way is open. A road or a crossing: asks first.",
+     " position at the corner, turns by the compass, checks the way is open. A road or a crossing: it stops and"
+     " checks for traffic itself first.",
      "parameters": {"type": "OBJECT", "properties": {}}},
     {"name": "continue_past", "description": "Not this turn: walk on along the step this many metres (at most 15),"
      " then approach_turn again.", "parameters": {"type": "OBJECT", "properties": {"metres": {"type": "NUMBER"}},
@@ -695,8 +710,8 @@ AGENT_TOOLS = [
      "parameters": {"type": "OBJECT", "properties": {"seconds": {"type": "NUMBER"}}, "required": ["seconds"]}},
     {"name": "say", "description": "Tell the person something short (what you are doing, what you see).",
      "parameters": {"type": "OBJECT", "properties": {"text": {"type": "STRING"}}, "required": ["text"]}},
-    {"name": "ask_person", "description": "Stop and ask the person something, e.g. whether a street is safe to cross or"
-     " which way to go. You wait for their answer.",
+    {"name": "ask_person", "description": "Stop and ask the person something, e.g. which way to go, or whether a road"
+     " is safe to cross when a result says needs_person_ok. You wait for their answer.",
      "parameters": {"type": "OBJECT", "properties": {"question": {"type": "STRING"}}, "required": ["question"]}},
     {"name": "finish", "description": "End the navigation: arrived, or giving up (say why).",
      "parameters": {"type": "OBJECT", "properties": {"arrived": {"type": "BOOLEAN"}, "summary": {"type": "STRING"}},
@@ -717,8 +732,12 @@ to a place outdoors. You decide; a local planner walks; a safety layer can refus
   small things; you only act when it reports a problem.
 - When follow_route says "stuck": call surroundings and/or look to see why, then choose: wait (people passing),
   detour a few metres to the open side and then follow_route again, reroute (the way is truly blocked), or ask_person.
-- A step marked needs_person_ok goes onto or across a road. You can't see traffic: before it, ask_person whether
-  it is safe, and only go on once they approve (follow_route refuses until they do).
+- A step marked needs_person_ok goes onto or across a road. Just walk it (follow_path): your body stops at the
+  road, watches for traffic itself, tells the person to wait, and crosses when it is clear. Don't ask the person
+  first. Only when a result says needs_person_ok (your body couldn't see the road well enough to tell): ask_person
+  whether it is safe, and go on once they say so. traffic_wait: there was traffic the whole time it waited, and it
+  hasn't crossed: ask_person whether to keep waiting or stop. Their answer doesn't open the road; follow_path
+  waits and looks again.
 - A step with stairs: you can't climb them. Reroute once; if the new route has them too, ask_person to carry you
   past (they will say skip).
 - You never walk on grass (any other surface is fine); the walking tools enforce it. Your body already steps
@@ -779,7 +798,11 @@ class RuleBrain:
                                               " onto the route?"}
         if out == "needs_person_ok":
             return "ask_person", {"question": f"The next step is: {last.get('instruction', '')}. It goes onto or"
-                                              " across a road, and I can't see traffic. Tell me when it is safe."}
+                                              " across a road, and I couldn't make sure it is clear of traffic myself."
+                                              " Tell me when it is safe."}
+        if out == "traffic_wait":
+            return "ask_person", {"question": f"There has been traffic on the road for {CROSS_WAIT_MAX_S / 60.0:g}"
+                                              " minutes, so I haven't crossed. Should I keep waiting, or stop here?"}
         if out == "stairs":
             if not self.rerouted_for_stairs and last.get("reroutes_left", 0) > 0:
                 self.rerouted_for_stairs = True
@@ -988,6 +1011,112 @@ async def ask_junction(robot: Robot, expected: str, onto: str) -> dict | None:
 
 ASK_JUNCTION = ask_junction  # the desk tests put a fake here
 
+TRAFFIC_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "road_visible": {"type": "BOOLEAN"},
+        "moving_vehicles": {"type": "BOOLEAN"},
+        "coming_from": {"type": "STRING", "enum": ["left", "right", "both", "ahead", "none"]},
+        "dont_walk_signal": {"type": "BOOLEAN"},
+        "clear_to_cross": {"type": "BOOLEAN"},
+        "confidence": {"type": "NUMBER"},
+        "why": {"type": "STRING"}},
+    "required": ["road_visible", "moving_vehicles", "coming_from", "dont_walk_signal", "clear_to_cross", "confidence",
+                 "why"]}
+TRAFFIC_QUESTION = (
+    "These are two frames, the second taken {gap:g} s after the first, from the camera of a small robot dog about 20 cm"
+    " above the ground: a very wide view, about 220 degrees from the left edge to the right; the left of the image"
+    " is the robot's left. The robot is guiding a blind person. It stands at the edge of a road it is about to"
+    " cross or step onto. Decide whether it is safe to start now. road_visible: you can see the road, and well"
+    " along it in both of its directions, not hidden by parked vehicles, people or anything else near the camera. moving_vehicles: any car, truck, bus, motorcycle,"
+    " bicycle, scooter or other vehicle moving on the road toward or across the place the robot would cross, from"
+    " either direction, however far away. Compare the two frames: a vehicle that is in a different place, or a different"
+    " size, in the second frame is moving. Parked vehicles, and vehicles standing still at a stop line or a signal,"
+    " are not moving. coming_from: where the moving vehicles are (none if there are none). dont_walk_signal: a"
+    " pedestrian signal for this crossing shows don't walk (a red hand or a red figure). clear_to_cross: true only"
+    " if the road is visible both ways, nothing is moving on it, and no signal says don't walk; if you are unsure"
+    " about any of it, false. confidence: from 0 to 1, how sure you are. why: a few words on what you see.")
+
+
+async def traffic_frames(robot: Robot, pause) -> tuple[bytes, bytes] | None:
+    """Two camera frames CROSS_FRAME_GAP_S apart (``pause(seconds)`` stands still that long; False: it ended).
+    None when there is no frame, or no new one came meanwhile: a stalled camera shows the same empty road forever."""
+    first = collapse_watch.latest_frame(robot)
+    if not first or not await pause(CROSS_FRAME_GAP_S):
+        return None
+    second = collapse_watch.latest_frame(robot)
+    if not second or second == first:
+        return None
+    return first, second
+
+
+async def ask_traffic(robot: Robot, pause) -> dict | None:
+    """One look at the road: two frames to Gemini, the answer as JSON (TRAFFIC_SCHEMA) with ``taken``, when the
+    second frame was taken. None when it can't be asked or doesn't answer; traffic_verdict reads it."""
+    frames = await traffic_frames(robot, pause)
+    if frames is None:
+        return None
+    taken = robot.now()
+    try:
+        sys_path_vision()
+        from gemini_vision import api_key, shrink
+    except ImportError:
+        return None
+    key = api_key()
+    if not key:
+        return None
+    undistort = getattr(robot, "gemini_view", None)
+    parts = []
+    for jpeg in frames:
+        if undistort is not None:
+            jpeg = await asyncio.to_thread(undistort, jpeg) or jpeg
+        parts.append({"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(shrink(jpeg, TRAFFIC_PX)).decode()}})
+    body = {"contents": [{"role": "user", "parts": parts + [{"text": TRAFFIC_QUESTION.format(gap=CROSS_FRAME_GAP_S)}]}],
+            "generationConfig": {"temperature": 0, "responseMimeType": "application/json",
+                                 "responseSchema": TRAFFIC_SCHEMA}}
+
+    def post() -> dict:
+        req = urllib.request.Request(GEMINI_URL.format(model=VISION_MODEL), data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "x-goog-api-key": key})
+        with urllib.request.urlopen(req, timeout=6.0) as r:
+            d = json.loads(r.read().decode())
+        return json.loads("".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"]))
+
+    try:
+        answer = await asyncio.to_thread(post)
+    except Exception as e:
+        log.warning("couldn't ask about the traffic: %s", type(e).__name__)
+        return None
+    if not isinstance(answer, dict):
+        return None
+    answer["taken"] = taken
+    return answer
+
+
+ASK_TRAFFIC = ask_traffic  # the desk tests put a fake here
+
+
+def traffic_verdict(answer: dict | None, now: float | None = None) -> tuple[str, str]:
+    """One look's answer as ("clear" | "traffic" | "unsure", why). Clear only when every field says so, surely
+    enough, and the answer is fresh: no answer, a missing field or a doubt is unsure, and unsure never crosses."""
+    if not isinstance(answer, dict):
+        return "unsure", "I couldn't get a look at the road"
+    why = " ".join(str(answer.get("why") or "").split())[:120]
+    if answer.get("moving_vehicles") is True or answer.get("dont_walk_signal") is True:
+        return "traffic", why or "something is moving on the road"
+    taken = answer.get("taken")
+    if now is not None and isinstance(taken, (int, float)) and now - taken > LOOK_FRESH_S:
+        return "unsure", "the answer about the road came too late"
+    try:
+        sure = float(answer.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        sure = 0.0
+    if (answer.get("clear_to_cross") is True and answer.get("road_visible") is True
+            and answer.get("moving_vehicles") is False and answer.get("dont_walk_signal") is not True
+            and sure >= CLEAR_CONFIDENCE):
+        return "clear", why
+    return "unsure", why or "I can't see the road well enough"
+
 
 def path_toward(answer: dict | None, side: float) -> tuple[float, str | None]:
     """The camera's surest walkable path on a side (-1 left, +1 right, 0 ahead): (confidence, where it starts)."""
@@ -1123,6 +1252,120 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
         """Metres to the step's end by the position estimate (negative: past it)."""
         return -walker(i)[4]()
 
+    async def stand(seconds: float) -> bool:
+        """Stand still this long. False: the navigation ended meanwhile (stop, a new route, a fall)."""
+        end = robot.now() + seconds
+        while True:
+            if robot.fallen or not still_ours():
+                return False
+            robot.send_speed(0, 0, 0)
+            collapse_watch.hold_off(robot, 10.0)
+            if robot.now() >= end:
+                return True
+            await robot.sleep(1.0 / LLM_CMD_RATE)
+
+    async def crossing_gate(k: int) -> tuple[dict, str | None] | None:
+        """The road gate, standing at the road before step k: Pupper checks for traffic itself. It turns in place
+        to face the road (road_bearing), so both of its directions are in the camera's wide view at once, says to
+        wait, and looks (ASK_TRAFFIC) until CLEAR_LOOKS looks in a row are clear. Then it says so and returns
+        None: the caller walks on at once, in the same call (after turning onto the step, if it turns). While
+        there is traffic it says so and keeps waiting; no gap in CROSS_WAIT_MAX_S: traffic_wait, and the person is
+        asked whether to keep waiting (their answer opens nothing: the gate looks again). When it can't tell (no
+        camera, no answer, or unsure, CROSS_FAILS_MAX times running): needs_person_ok, and the person is asked
+        whether it is safe, as before. So the gate opens on a run of clear looks, or on the person's word when
+        Pupper couldn't see; never on their word while Pupper sees traffic."""
+        nonlocal start
+        st = R["steps"][k]
+        narrator = AGENT.get("narrator")
+        R["gate_waiting"] = k  # until it opens, follow_path and follow_route come back here (a crossing the camera
+        #                        saw at a junction is not in the step's words)
+
+        def road_bearing() -> float | None:
+            """The way to face to look at the road. A step that crosses goes across it: the step's own direction.
+            Any other road step (a turn onto a road, a crossing seen ahead at a junction) is met head-on, at
+            the end of the step before: that step's last direction. None: as it stands (the first step)."""
+            if CROSS_WORDS.search(st["instruction"]):
+                return nav_intent.intents(R["steps"])[k].bearing_start
+            if k == 0:
+                return None
+            pts = step_line(k - 1).pts
+            for (x0, y0), (x1, y1) in zip(reversed(pts[:-1]), reversed(pts[1:])):
+                if math.hypot(x1 - x0, y1 - y0) > 0.5:
+                    return nav.bearing_to(x1 - x0, y1 - y0)
+            return None
+
+        def tell(text: str) -> None:
+            if narrator is not None:
+                narrator.say(text, "turn")
+            else:
+                announce("nav", text, f"[navigation, not the person speaking] Say this to the person, briefly: {text}")
+
+        def ended() -> tuple[dict, str]:
+            return {"outcome": "ended", "detail": FELL_MESSAGE if robot.fallen else "the navigation was ended"}, "ended"
+
+        def cant(why: str) -> tuple[dict, None]:
+            R["gate_failed"] = k  # ask_person's question is now about this road: the person's go-ahead opens it
+            log.info("crossing gate at step %d: can't tell (%s); asking the person", k + 1, why)
+            return {"outcome": "needs_person_ok", "instruction": st["instruction"],
+                    "detail": f"I couldn't make sure the road is clear myself ({why}): ask the person whether it is"
+                              " safe, and go on once they say so"}, None
+
+        street = nav_narration.street_of(st) if needs_ok(st) else ""
+        tell(f"We're at {street or 'a road'}. Wait here while I check for traffic.")
+        R["watching_road"] = True
+        try:
+            face = road_bearing()
+            if face is not None and not await turn_to(face):
+                return ended() if robot.fallen or not still_ours() else cant("I couldn't turn to face the road")
+            began = robot.now()
+            clear = fails = looks = 0
+            warned_at = None  # when it last said there is traffic
+            while robot.now() - began <= CROSS_WAIT_MAX_S:
+                if not await stand(CROSS_LOOK_GAP_S if looks else 0.0):
+                    return ended()
+                looks += 1
+                try:
+                    answer = await ASK_TRAFFIC(robot, stand)
+                except Exception as e:  # a look that broke is no look: never a reason to cross, or to crash here
+                    log.warning("the traffic look failed: %s: %s", type(e).__name__, e)
+                    answer = None
+                if robot.fallen or not still_ours():
+                    return ended()
+                verdict, why = traffic_verdict(answer, robot.now())
+                log.info("crossing gate at step %d, look %d: %s (%s)", k + 1, looks, verdict, why)
+                if verdict == "clear":
+                    clear, fails = clear + 1, 0
+                    if clear >= CLEAR_LOOKS:
+                        if needs_ok(st) and k not in R["approved"]:
+                            R["approved"].append(k)
+                        R["gate_failed"] = R["gate_waiting"] = None
+                        start = robot.now()  # the crossing starts this run's time (JOB_MAX_S) afresh, as it did when
+                        #                      the person's go-ahead began a new run: no "keep going?" stop on a road
+                        tell("It's clear. Crossing now.")
+                        return None
+                elif verdict == "traffic":
+                    clear = fails = 0
+                    side = answer.get("coming_from")
+                    where = {"left": " from the left", "right": " from the right", "both": " from both sides"}.get(side, "")
+                    if warned_at is None:
+                        tell(f"Traffic{where}. Don't cross yet. Wait here.")
+                        warned_at = robot.now()
+                    elif robot.now() - warned_at >= TRAFFIC_SAY_S:
+                        tell(f"Still traffic{where}. Keep waiting.")
+                        warned_at = robot.now()
+                else:
+                    clear, fails = 0, fails + 1
+                    if fails >= CROSS_FAILS_MAX:
+                        return cant(why)
+            log.info("crossing gate at step %d: traffic for %.0f s; asking whether to keep waiting", k + 1, CROSS_WAIT_MAX_S)
+            return {"outcome": "traffic_wait", "instruction": st["instruction"],
+                    "detail": f"there has been traffic for {CROSS_WAIT_MAX_S:.0f} s and I haven't crossed: ask the person"
+                              " whether to keep waiting or stop. Their answer doesn't open the road: I look again"}, None
+        finally:
+            robot.send_speed(0, 0, 0)
+            if still_ours():
+                R["watching_road"] = False
+
     def junction_chain(last: dict) -> tuple[str, dict] | None:
         """The next call when it needs no decision (each would stand still for a Gemini call): keep walking a step
         that only timed out, approach a turn, inspect an opening, take a turn the inspection is sure of, walk on
@@ -1202,9 +1445,10 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             st = R["steps"][i]
             if nav.has_stairs(st):
                 return {"outcome": "stairs", "instruction": st["instruction"], "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
-            if needs_ok(st) and i not in R["approved"]:
-                return {"outcome": "needs_person_ok", "instruction": st["instruction"],
-                        "detail": "ask the person whether it is safe; follow_route refuses until they approve"}, None
+            if (needs_ok(st) and i not in R["approved"]) or R.get("gate_waiting") == i:
+                held = await crossing_gate(i)  # a road: check for traffic here, then walk on at once
+                if held is not None:
+                    return held
             line = step_line(i)
             end = line.pts[-1]
 
@@ -1247,9 +1491,10 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             st = R["steps"][i]
             if nav.has_stairs(st):
                 return {"outcome": "stairs", "instruction": st["instruction"], "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
-            if needs_ok(st) and i not in R["approved"]:
-                return {"outcome": "needs_person_ok", "instruction": st["instruction"],
-                        "detail": "ask the person whether it is safe; follow_path refuses until they approve"}, None
+            if (needs_ok(st) and i not in R["approved"]) or R.get("gate_waiting") == i:
+                held = await crossing_gate(i)  # a road: check for traffic here, then walk on at once
+                if held is not None:
+                    return held
             intent = nav_intent.intents(R["steps"])[i]
             line = step_line(i)
             last_step = i == len(R["steps"]) - 1
@@ -1511,8 +1756,15 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             if nav.has_stairs(nxt):
                 return {"outcome": "stairs", "instruction": nxt["instruction"], "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
             if (needs_ok(nxt) and nxt_i not in R["approved"]) or R.get("crossing_seen") == i:
-                return {"outcome": "needs_person_ok", "instruction": nxt["instruction"],
-                        "detail": "a road or a crossing: ask the person whether it is safe first"}, None
+                # A road or a crossing: before any step toward it, face it and check for traffic. Clear:
+                # follow_path walks the new step next (turning onto it first), with no decision in between.
+                held = await crossing_gate(nxt_i)
+                if held is not None:
+                    return held
+                R.pop("opening", None)
+                log.info("turned onto step %d after checking the crossing; position reset by %.1f m", nxt_i + 1, moved)
+                return {"outcome": "turned", "step": nxt_i + 1, "instruction": nxt["instruction"],
+                        "position_corrected_m": round(moved, 1), "crossing": "checked for traffic: clear"}, None
             target = nav_intent.intents(R["steps"])[nxt_i].bearing_start
             op = R.pop("opening", None)
             starts = R.pop("turn_starts", None)
@@ -1585,7 +1837,8 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             except ValueError as e:
                 return {"outcome": "reroute_failed", "detail": str(e)}, None
             R["reroutes"] += 1
-            R.update(steps=new["steps"], waypoint=0, approved=[], distance_m=new["distance_m"])
+            R.update(steps=new["steps"], waypoint=0, approved=[], distance_m=new["distance_m"], gate_failed=None,
+                     gate_waiting=None)
             if AGENT.get("narrator") is not None:
                 AGENT["narrator"].reset_steps()
             log.info("rerouted to %s: %.0f m, %d steps", R["destination"], new["distance_m"], len(new["steps"]))
@@ -1615,13 +1868,16 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
         if name == "ask_person":
             q = str(args.get("question", "What should I do?"))[:300]
             R["question"] = q
-            R["pending_ok"] = i if (i < len(R["steps"]) and needs_ok(R["steps"][i])) else None
+            # A road question (the person's go-ahead opens the gate) only after Pupper's own check couldn't tell:
+            # asked any earlier, their answer opens nothing, and the gate still checks for traffic itself.
+            R["pending_ok"] = i if (i < len(R["steps"]) and R.get("gate_failed") == i) else None
             then = (" When they answer, call navigation with action continue and their answer as reply (or skip, if"
                     " they carried you past stairs; or stop).")
             if R["pending_ok"] is not None and AGENT.get("narrator") is not None:  # a road: the body asks it aloud
                 AGENT["narrator"].on_gate(R["steps"][i])
-                announce("nav", f"asking: {q}", "[navigation, not the person speaking] You reached a road and your body"
-                         " already asked the person aloud to check for traffic and say when it is safe. Don't repeat"
+                announce("nav", f"asking: {q}", "[navigation, not the person speaking] You reached a road, your body"
+                         " couldn't make sure it is clear of traffic, and it already asked the person aloud to check"
+                         " and say when it is safe. Don't repeat"
                          f" the question; wait for their answer.{then} Only continue once they say it is safe.",
                          "QUESTION", q[:120], ORANGE, 30)
             else:
@@ -1799,7 +2055,7 @@ async def navigate(robot: Robot, destination: str) -> Result:
     _route_ids += 1
     nav.ROUTE.update(destination=dest, steps=route["steps"], waypoint=0, id=_route_ids, running=False, question="",
                      origin=(fix["lat"], fix["lon"]), distance_m=route["distance_m"], approved=[], reroutes=0,
-                     pending_ok=None, speed=AGENT.get("speed", NAV_SPEED), auto_start=True)
+                     pending_ok=None, gate_failed=None, gate_waiting=None, speed=AGENT.get("speed", NAV_SPEED), auto_start=True)
     AGENT.update(brain=make_brain(), history=[],
                  narrator=nav_narration.Narrator(robot, needs_ok, AGENT.get("level", nav_narration.DEFAULT_LEVEL)))
     AGENT.pop("fallback", None)
@@ -1818,7 +2074,8 @@ async def navigate(robot: Robot, destination: str) -> Result:
               " stop and give a more exact name.) " if found else "")
              + f"Route to {dest}: {nav.say_distance(route['distance_m'])} in {len(route['steps'])} steps. First: "
              f"{route['steps'][0]['instruction']}. I walk it myself, steering around things in the way, and tell you"
-             " how it goes; I ask the person before any road" + (f" (steps {', '.join(roads)})" if roads else "")
+             " how it goes; at a road I stop, check for traffic myself and cross when it is clear"
+             + (f" (steps {', '.join(roads)})" if roads else "")
              + (f", and step {', '.join(stairs)} takes stairs, which I can't climb" if stairs else "") + "."
              + (f" Warning: my battery is at {battery:.0f}% and this is about {walk_min:.0f} minutes of walking for me;"
                 f" it probably won't last the whole way. I'll stop and tell you if it gets below {STOP_PCT:.0f}%."
@@ -1911,6 +2168,9 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
     if action == "status":
         return Result(True, f"Say this to the person: {where_sentence(robot)}")
     if R.get("running"):
+        if R.get("watching_road"):
+            return Result(True, "I'm at a road, checking for traffic myself: I cross when it is clear, and I tell the"
+                                " person to wait meanwhile. Nothing to do; say stop to end the route")
         return Result(True, "I'm already navigating; you will be told how it goes")
     brain = AGENT["brain"]
     if action == "skip":
@@ -1930,8 +2190,9 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
         opening = None
         if R.get("pending_ok") is not None:  # the person said go: the road step is approved
             k = R["pending_ok"]
-            R["approved"].append(k)
-            R["pending_ok"] = None
+            if k not in R["approved"]:
+                R["approved"].append(k)
+            R["pending_ok"] = R["gate_failed"] = R["gate_waiting"] = None
             opening = lambda n: n.on_waypoint(nav.ROUTE["steps"][k])  # noqa: E731  "turn left now onto Serra Street"
         if re.search(r"(?i)\bgrass\b.*\b(fine|ok(ay)?|alright|safe)\b|\b(walk|go) on the grass\b", words):
             R["grass_ok"] = R["waypoint"]  # "the grass is fine, go on"
@@ -1949,7 +2210,8 @@ async def navigation(robot: Robot, action: str, reply: str = "") -> Result:
     "navigate",
     "Walk the person to a place outdoors: 'take me to Green Library', 'walk me to the bookstore'. You get Google's"
     " walking route and walk it yourself, steering around things in the way and rerouting if it is blocked. You"
-    " are told how it goes, and asked before any road (you can't see traffic). It needs GPS (outdoors), so not"
+    " are told how it goes. At a road your body stops, checks for traffic itself, tells the person to wait, and"
+    " crosses when it is clear; it asks the person only when it can't tell. It needs GPS (outdoors), so not"
     " for finding things in a room (that is find).",
     destination=Param("string", "Where to, as you would type it into Google Maps: 'Green Library, Stanford'."),
 )
@@ -1960,7 +2222,8 @@ async def navigate_tool(robot: Robot, destination: str) -> Result:
 @tool(
     "navigation",
     "The navigation in progress. 'continue': go on after you asked the person something; pass their answer as"
-    " reply (for a road: only once they say it is safe). 'skip': they carried you past a step (stairs). 'status':"
+    " reply (for a road it couldn't see well enough to check: only once they say it is safe). 'skip': they carried you past a"
+    " step (stairs). 'status':"
     " 'where are we?', 'how far is it?': gives a sentence to say. 'slower' / 'faster': walking speed (works while"
     " walking). 'quieter' / 'more_detail': how much you say along the way ('talk less', 'more detail')."
     " 'facing_north': the person says you are facing north now (sets your compass; works with no route)."

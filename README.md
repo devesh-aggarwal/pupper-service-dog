@@ -67,8 +67,10 @@ By voice (or text, with `lab/chat.py`):
 - **Navigation** (`navigate`, `navigation`, `lab/nav_agent.py`, `lab/navigation.py`): outdoors, "take me to
   Green Library". A navigator agent (Gemini, function calling) takes Google Maps' walking route as its plan
   and walks it, by GPS and the IMU's compass: a local planner steers around things in the way, and when
-  it is stuck the agent looks, detours, reroutes or asks. It walks only on sidewalk it can see, and asks
-  the person before any road (they see traffic; Pupper can't). Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
+  it is stuck the agent looks, detours, reroutes or asks. It walks only on sidewalk it can see. At a road it
+  stops, watches for traffic itself (its wide camera sees both ways at once), tells the person to wait while
+  there is any, and crosses when it is clear; when it can't see the road well enough, it asks the person. **Desk-tested only: never
+  yet tried at a real road.** Needs a GPS source and a Google Maps key. See [Navigation](#navigation).
 - **Guide mode** (`guide`, `guiding`, `lab/guide_mode.py`): indoors, for a blind person holding Pupper's short
   rigid handle: "take me to the chair". Pupper looks (turning around if it must, saying so first), then leads
   them there slowly, with room for the person, never under a table, saying "Turning left" before each turn, and
@@ -582,7 +584,7 @@ and try it first on a short path with no street to cross.
 | --- | --- |
 | Navigator agent | Gemini with function calling (`PUPPER_NAV_MODEL`, default `gemini-3.5-flash-lite`, the Gemini key), deciding between moves and whenever the layer below reports: `follow_route` (walk the current step), `detour` (a few metres to one side), `reroute` (a new Google route from here), `look` (a question about the camera's view), `surroundings`, `wait`, `say`, `ask_person`, `finish`. It never sends a speed. Without Gemini, or when a call fails, `RuleBrain` decides by fixed rules (detour each side, then reroute, then ask); `PUPPER_NAV_BRAIN=rules` uses only the rules |
 | Local planner | 20 Hz, no LLM: steers toward the subgoal (along the route, or a detour point) through what is open, by the depth strips and the detector's boxes (`choose_heading`): straight when the way is open, else the open direction nearest the goal with room for its body, keeping to one side while going around something. It walks like a person (below): about 1 m/s, slowing for what is close in the way it goes, curving around things while walking. Reports `stuck` when nothing is open for 15 s or it gets no closer for 15 s; the first two times it steps aside by itself (no decision) |
-| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; a crossing gate: a step that crosses something ("Cross ...") or turns onto a named road ("onto Serra St", "onto Samuel Morris Way") needs the person's OK first ("toward ..." and paths, malls and axes don't); and a battery guard: `navigate` refuses below 30%, warns when the route is probably longer than the battery lasts (about 2% a minute of walking, plus a 15% reserve), and a walk stops and asks the person below 20%; the grass rule (below); and "arrived" only where the route ends (`finish(arrived)` is refused more than 15 m from it by GPS: `not_there_yet`; in the field Gemini said "arrived" too early) |
+| Safety supervisor | In code, below the agent: the move limits; blind mode's obstacle stop on every tick (`vision.path_blocked`, following `PUPPER_DEPTH_OBSTACLES`: when it blocks, Pupper only turns in place); falls and the e-stop; GPS lost 20 s; a geofence 40 m around the route's line; never walking a stairs step; a crossing gate: before a step that crosses something ("Cross ...") or turns onto a named road ("onto Serra St", "onto Samuel Morris Way") Pupper stops and checks for traffic itself, and crosses only when it is clear ("toward ..." and paths, malls and axes aren't roads; see "Crossing a road" below); and a battery guard: `navigate` refuses below 30%, warns when the route is probably longer than the battery lasts (about 2% a minute of walking, plus a 15% reserve), and a walk stops and asks the person below 20%; the grass rule (below); and "arrived" only where the route ends (`finish(arrived)` is refused more than 15 m from it by GPS: `not_there_yet`; in the field Gemini said "arrived" too early) |
 
 Outgoing calls (Gemini, Google's routes, Gemma) try IPv4 before IPv6 (`prefer_ipv4` in `robot/server.py` and `vision/eyes.py`): on a phone's hotspot the Pi gets IPv6 addresses that go nowhere, and the navigator's first Gemini call hung for a minute. GPS sentences can be GGA or RMC (GPS2IP can be set to send only RMC; RMC has no accuracy, so the rough-GPS checks don't apply to it).
 
@@ -590,7 +592,7 @@ Between GPS fixes (an iPhone's GPS2IP sends one every 5-6 s) the position is dea
 sent and the compass, and pulled toward each new fix. One navigation is one queued job: `stop` and the
 e-stop end it. When the agent asks the person something, the job ends and the plan waits (nobody answers: it
 asks once more after 20 s); `navigation(action=
-"continue", reply="...")` carries their answer back (and approves a road step), `skip` moves past a step they
+"continue", reply="...")` carries their answer back (and opens a road Pupper couldn't check itself), `skip` moves past a step they
 carried Pupper over (stairs), `status` says where it is, `stop` ends it. Collapse watch is held off while it
 walks (people sit and lie on lawns). `navigate` refuses without the eyes service, a GPS fix good to 20 m, a
 compass reading or a Maps key, and refuses a route over 2 km (probably the wrong place).
@@ -633,7 +635,7 @@ when there is no wall to see a gap in, it looks properly; for a sharp turn with 
 deg toward it to look. A path that starts further on isn't this turn yet. It takes the turn only when a path is on the expected side **and** GPS puts the turn within
 8 m (`TURN_GPS_M`): vision and depth say whether there is a turn, GPS whether it is this one. "Not this one"
 walks on 5 m and looks again (3 times at most); more than 15 m past the corner is a missed turn (it reroutes). A
-crossing or a road: it asks first. Without the camera, depth and GPS together decide. `take_turn` walks up to the
+crossing or a road: it checks for traffic first (below). Without the camera, depth and GPS together decide. `take_turn` walks up to the
 middle of the gap (3 m on if the camera said the path starts within 5 m; 2 m on at a corner only GPS found: in the
 field it turned a few metres short, onto grass), turns by the compass, checks the way is open, and **resets its
 position at the corner**,
@@ -642,7 +644,7 @@ without a Gemini decision; the navigator is asked when it is unclear (and `RuleB
 
 **Turn-by-turn narration** (`lab/nav_narration.py`). While it walks, Pupper tells the person what is coming,
 in their steps (about 0.75 m each, rounded): "Let's go. Head north on Lomita Mall. Then in about 80 steps, turn
-left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there so you can check for
+left onto the path."; "In about 40 steps, turn left onto Serra Street. I'll stop there and check for
 traffic."; "In about 15 steps..."; "Turn left onto the path now."; "A bench on your right."; "Something's in the
 way. Going around it on the left."; "This way is blocked. Finding another way."; "Arriving in about 40 steps";
 "We've arrived at ...". Street names are said in full ("Serra St" -> "Serra Street"). A thing close by is said
@@ -652,6 +654,51 @@ them in the browser's own voice (`speakWhenQuiet` in `web/services/speak.ts`), o
 for word, and work without Gemini; Gemini is told not to repeat them. Verbosity: `detailed` (the default:
 turns, arrival, detours, things close by, and "Still on Lomita Mall, about 100 steps to go" every 50 m or a
 minute on a long stretch), `normal` (no reminders), `quiet` (turns, roads and arrival only).
+
+**Crossing a road** (`crossing_gate`, `ask_traffic`, `traffic_verdict` in `lab/nav_agent.py`). Which steps are
+road steps is decided as before (the route's words, or a crossing the camera sees at a junction). What is new is
+what happens there: Pupper no longer asks the person whether it is safe; it checks itself, because its wide
+camera sees both ways at once and a blind person can't.
+
+1. It stops, says "We're at Serra Street. Wait here while I check for traffic.", and faces the road, so both of
+   its directions are in the 220 degree view: for a turn onto a road ("onto Serra St") or a crossing seen at a
+   junction it stays as it arrived, head-on to the road; for a step that crosses ("Cross ...", "Turn left and
+   cross ...") it turns in place to face across.
+2. It looks, again and again. One look is two camera frames 0.7 s apart (`CROSS_FRAME_GAP_S`), sent together to
+   Gemini (`PUPPER_VISION_MODEL`, JSON): is the road visible both ways, is anything moving on it (a vehicle in a
+   different place in the second frame is moving; parked ones aren't), from which side, does a pedestrian signal
+   say don't walk, is it clear, and how sure.
+3. Traffic: "Traffic from the left. Don't cross yet. Wait here.", then "Still traffic from the left. Keep waiting." every 10 s.
+   It stands still and keeps looking.
+4. Clear, three looks in a row (`CLEAR_LOOKS`, each at least 0.7 sure and answered within 4 s of its frames):
+   "It's clear. Crossing now.", and it walks on in the same motion, with no decision in between (a step that
+   turns onto the road turns first, a second or two). One look with traffic and the count starts over.
+5. No gap in the traffic for 2 minutes (`CROSS_WAIT_MAX_S`): it asks "Should I keep waiting, or stop here?". The
+   answer never opens the road: on "continue" it looks again. Pupper doesn't cross into traffic it can see
+   because someone said go.
+6. It can't see well enough to tell, three looks in a row (`CROSS_FAILS_MAX`): no camera frame, a camera that
+   sent no new frame, no Gemini key or answer, a road hidden by something parked, an unsure answer. Only then
+   does it do what it did before: "I can't make sure the road is clear. Check for traffic, and tell me when
+   it's safe to cross.", and the person's go-ahead opens the road.
+
+So the gate opens on a run of clear looks, or on the person's word when Pupper couldn't see; this is in the
+code, below the navigator (if the navigator asks the person early, their "it's safe" opens nothing and Pupper
+still looks). "Stop" ends the wait like any walk. While it watches, `navigation(action="continue")` just answers
+that it is checking.
+
+**What this can't do yet. Read before trying it at a road.** It is tested only at the desk, with a fake camera
+answer: no real road, no real traffic, and none of the numbers above are measured. The camera is 20 cm above the
+ground, so a parked car, a kerb or a hedge hides the road (the model is told to say so, which sends it to asking
+the person). A look takes a second or two and sees about 700 pixels across 220 degrees, so a fast car far
+away may not be seen; crossing a two-lane road at 0.4 m/s takes about 20 s, far longer than the gap it checked.
+It doesn't keep watching for traffic once it is crossing (the obstacle stop still stops it for a car in front
+of it). It stops where GPS puts the corner, which can be a few metres short of the kerb, or past it. Its words
+are spoken by the web app once Gemini Live is quiet, so "Don't cross yet" or "Crossing now" can come up to 6 s
+late if Gemini is talking; Pupper itself moves at once. Which way the road lies is taken from the route (it is
+not seen), so on an odd corner Pupper may face along the road; the model is asked whether it sees the road both
+ways, and "no" sends it to asking the person. Until it
+has been tried and tuned on a quiet road, a sighted person must be beside it with a hand on the e-stop, and
+decides for themselves when to cross.
 
 **Voice controls** (`navigation`'s actions, also while walking): "slower" / "faster" (0.5, 0.65, 0.8, 0.9, 1.0 m/s;
 the planner reads it every tick), "the grass is fine" (`grass_ok`: walks on grass until the next turn), "talk
@@ -677,7 +724,7 @@ Only grass ahead for 5 s, or grass alone keeping it from getting closer: `grass_
 with less grass (twice by itself, once more by `RuleBrain`), then reroutes, then asks: "There's only grass ahead,
 and I don't walk on grass. Can you guide me back onto the path, or say the grass is fine?" "The grass is fine"
 (`navigation(action="grass_ok")`, or a reply saying so) lifts the rule until the next turn; it is also lifted on
-an approved road step (a crossing). No grass data (no segmenter, or its answer older than 1.5 s): the rule
+a road step checked clear or approved (a crossing). No grass data (no segmenter, or its answer older than 1.5 s): the rule
 stands aside. `PUPPER_GRASS=off robot/start.sh` skips the segmenter and the rule. Dry brown grass won't count as
 grass (the colour check). To see what it sees: `python3 vision/eyes.py --image frame.jpg` prints each strip's
 grass at the feet and ahead. The old sidewalk-only rule (walk only where the model sees sidewalk, which also kept
@@ -730,7 +777,7 @@ forbade using directions for autonomous vehicle control.
 
 **Checks:** `python3 lab/test.py nav` walks routes in a simulated world: the fake robot moves by the speeds it
 sends, and the IMU, the GPS and the depth strips (from obstacles placed in the world) report back. It covers
-walking around a bin, a wall that needs a reroute, the road gate, stairs, a chair that never moves, lost GPS, every narration cue in order and at the right distance, the voice controls,
+walking around a bin, a wall that needs a reroute, the road gate (a clear road crossed unasked, waiting out traffic and going on by itself, a clear count that starts over when a car comes, traffic that never stops (and "go" not opening it), a road it can't see (and "it's safe" opening that), stop while waiting, a crossing seen at a junction), stairs, a chair that never moves, lost GPS, every narration cue in order and at the right distance, the voice controls,
 walking pace with no stop on an open route, the speed cap for old depth frames, one noisy depth frame, a curving
 path between lawns and a path that ends at one ("the grass is fine"), the automatic sidesteps, "arrived" 50 m
 short, the camera seeing the turn while walking, the place lookup, the re-asked road question,
