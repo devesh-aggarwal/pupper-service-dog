@@ -469,15 +469,19 @@ loop drops to one frame every 5 s. `curl localhost:8100/health` (on the Pi; read
 rate and time: `camera_hz`, `detect_hz`, `depth_hz`, `surface_hz`, and `frame_ms`, `detect_ms`, `depth_ms`,
 `surface_ms`. Tests: `python3 lab/test.py eyes` (fake models with real delays; needs numpy and Pillow).
 
-**Depth on the Hailo-8.** At walking pace a depth frame a second old is a metre walked since that look, and the
-field test's depth ran at about 1 Hz (`--hz 1` and the CPU model). `HailoDepth` runs SC-Depth v3 from Hailo's model
-zoo (`scdepthv3.hef`, about 4 MB, trained on NYU indoor scenes; its disparity is all the floor-base rule needs)
-through `hailort.service`, shared like the detector. `robot/start.sh` fetches the HEF for the installed HailoRT
-once (HailoRT 4.N goes with model zoo 2.(N-6): `--fetch-hailo-depth-model 2.14.0` for HailoRT 4.20) into
-`vision/models/`, or uses `/usr/share/hailo-models/scdepthv3_h8.hef` if the Pi has it. If the chip or the HEF
-isn't there it falls back to Depth Anything on the CPU (`PUPPER_DEPTH_ON=cpu robot/start.sh` forces that; the
-log says which: "depth model: SC-Depth v3 on the Hailo-8"). Not yet checked outdoors on the robot: compare
-`python3 vision/eyes.py --image frame.jpg --depth-on hailo` with `--depth-on cpu` on a few saved frames.
+**Depth on the Hailo: not usable yet, so not the default.** Pupper's chip is a **Hailo-8L**
+(`hailortcli fw-control identify`), so the Hailo-8 build of SC-Depth v3 didn't load ("Invalid HEF"); the 8L build
+(`scdepthv3_h8l.hef`, fetched for the right chip now) loads, but on saved field frames both of the model zoo's depth
+models (SC-Depth v3 and FastDepth, trained on NYU indoor scenes through a normal lens) give a nearly flat map on
+Pupper's 220-degree fisheye outdoors: FastDepth put the floor at the feet 1.35 m away and the horizon 1.57 m. The
+floor-base rule reads that as a wall in every direction (on 2026-12-01 Pupper walked 5% of the time with it). So
+`robot/start.sh` uses Depth Anything on the CPU (about 1 frame a second). `python3 vision/compare_depth.py frame.jpg ...`
+compares the models on saved frames; fast, real depth needs a sensor that measures it (a LiDAR or
+time-of-flight sensor) or a fisheye-suited model compiled for the 8L. `PUPPER_DEPTH_ON=hailo robot/start.sh`
+tries it (fetching the HEF for the installed HailoRT: HailoRT 4.N goes with model zoo 2.(N-6)); check it first with
+`python3 vision/eyes.py --image frame.jpg --depth-on hailo` against `--depth-on cpu` on saved field frames. With
+depth on the CPU, the segmenter runs in the depth loop after every 2nd depth frame, never beside it: running both
+at once on the Pi's CPU made depth 2.6 s old (median), and the walk went blind.
 
 **The detector runs on the Hailo-8** (the AI accelerator on the Pi's PCIe slot) when it can:
 YOLOv8s (`/usr/share/hailo-models/yolov8s_h8.hef`, from the Pi's `hailo-all` package) takes about
@@ -610,14 +614,16 @@ it turns in place toward the way on before stepping. At the destination it count
 
 **Walking pace, without stop-and-go** (the 2026-12-01 field test: it crawled at 0.25-0.4 m/s, 393 m took 21
 minutes, and it stopped, turned, second-guessed itself and stopped again, with 37 Gemini decisions on one
-route). Now: about **1.0 m/s** (`NAV_SPEED`, a little under a person's ~1.3 m/s; "slower" / "faster" step through
-0.5, 0.65, 0.8, 0.9, 1.0). The speed follows the clear space in the way it goes and straight ahead (full at 2 m,
-down to `CRAWL_SPEED` near something), never faster than it could stop in with the depth sense's last look
-(clear space / (that frame's age + 0.5 s): about 0.8 m/s with the CPU model's 1.5 s old frames; 0.6 m/s with no
-depth at all), slower in a sharp curve, and it speeds up gently (1 m/s a second). It steers by the planner's
-choice smoothed (a noisy depth frame flipping the best way doesn't jerk it), and turns in place only for a change
-of more than 70 deg (it was 35). One depth frame saying "something low is in the way" doesn't stop a step: two in
-a row do ("right at my feet" stops at once). The legs don't stop between one walking tool and the next, and the
+route). Now: **0.5 m/s** by default (`NAV_SPEED`; "slower" / "faster" step through 0.3, 0.4, 0.5, 0.65, 0.8, 1.0).
+It was 1.0 for one field test, where Pupper walked into a planter wall with stale depth and broke the camera
+lens; see "It never walks blind" below. The speed follows the clear space in the way it goes and straight ahead
+(full at 2 m, nothing below 0.6 m: it turns instead of stepping), counting what it has walked since the depth frame
+was taken (a wall seen 1.5 m off a second ago at 0.5 m/s is 1.0 m off now; a crawl at most if it has turned more than
+25 deg since, as the strips point elsewhere then), never faster than it could stop in with the
+depth sense's last look (clear space less 0.6 m, over that frame's age + 0.5 s), a crawl at most on a look over 2 s
+old, slower in a sharp curve, and it speeds up gently (1 m/s a second). It steers by the planner's choice smoothed
+(a noisy depth frame flipping the best way doesn't jerk it), and turns in place only for a change of more than 70
+deg, or with something close straight ahead. The legs don't stop between one walking tool and the next, and the
 obvious next steps need no decision: stuck -> step 2 m aside toward the more open side, then back to walking (twice
 before the navigator is asked); only grass ahead -> step toward the side with less grass. Pupper stands still only
 while the navigator really decides (a reroute, a road, a missed turn, something that stays in the way).
@@ -706,10 +712,15 @@ less" / "more detail" (`quieter` / `more_detail`), and "where are we?"
 (`status`: "We're on Lomita Mall, heading north. In about 40 steps we turn right onto Panama Mall. About 70
 steps to go."). After changing `web/`, rebuild it (`./run_pupper.sh` does; `robot/start.sh` doesn't).
 
-**Obstacles outdoors.** The supervisor's stop follows `robot/start.sh`: with `PUPPER_DEPTH_OBSTACLES=off`
-(its default) only things the detector names stop a step (people, bikes, cars, benches, chairs, ...). The
-local planner still steers and sets its speed by the depth sense either way, but nothing unnamed (a pole, a
-bollard, a curb) makes it stop. Walk beside it, or start with `PUPPER_DEPTH_OBSTACLES=on robot/start.sh`.
+**It never walks blind** (the crash of 2026-12-01, at night: depth summaries too old to use counted as "every way
+2 m open", 34 of 60 walking seconds were blind, and Pupper walked into a wall at 0.6 m/s). Now the walk fails
+closed: no depth summary under 2.5 s old (`DEPTH_STALE_S`) means no step forward, only turning in place; still none
+after 5 more seconds, it stops with `no_depth` (the navigator waits once, then asks the person: "I can't see what's
+ahead of me right now..."); `local_ranges` reads every direction as 0 m open, not 2 m, when there is no depth; the
+walk to a corner (`take_turn`) stops the same way. And the depth sense's "something very close ahead" stops a step
+at once in navigation, whatever `PUPPER_DEPTH_OBSTACLES` says (that setting, `off` by default in
+`robot/start.sh`, is for `find` indoors, where depth saw obstacles on clear floor): outdoors a wall isn't anything
+the detector can name. Named things (people, bikes, cars, benches) stop it as before.
 
 **Never on grass** (the grass rule; every other surface is fine: concrete, brick, asphalt, plaza tile, gravel, dirt
 and decomposed-granite paths, wooden bridges). In the field Pupper walked off a path into a ditch and turned onto

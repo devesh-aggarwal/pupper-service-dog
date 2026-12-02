@@ -39,11 +39,12 @@ export PUPPER_SIDEWALK_ONLY=${PUPPER_SIDEWALK_ONLY:-off}
 # Navigation's field log (one JSON line a second while walking, every navigator call, junction decisions, a camera
 # frame every 2 s): in ~/pupper-logs, which survives a reboot (/tmp doesn't).
 export PUPPER_NAV_LOG_DIR=${PUPPER_NAV_LOG_DIR:-$HOME/pupper-logs}
-# Depth on the Hailo-8 (SC-Depth v3, ~10 frames a second) when it can be fetched for this HailoRT, else Depth
-# Anything on the CPU (about 1 a second). HailoRT 4.N goes with Hailo's model zoo 2.(N-6): 4.20 -> 2.14.
-DEPTH_ON="--depth-on ${PUPPER_DEPTH_ON:-auto}"
+# Depth: Depth Anything on the CPU (about 1 frame a second). SC-Depth v3 on the Hailo-8 is not the default: on
+# 2026-12-01 it read everything outdoors as 0.3-0.5 m away, and later wouldn't load ("Invalid HEF").
+# PUPPER_DEPTH_ON=hailo (or auto) tries it; HailoRT 4.N goes with Hailo's model zoo 2.(N-6): 4.20 -> 2.14.
+DEPTH_ON="--depth-on ${PUPPER_DEPTH_ON:-cpu}"
 HRT=$(hailortcli --version 2>/dev/null | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1)
-if [ -n "$HRT" ]; then DEPTH_ON="$DEPTH_ON --fetch-hailo-depth-model 2.$(( $(echo $HRT | cut -d. -f2) - 6 )).0"; fi
+if [ -n "$HRT" ] && [ "${PUPPER_DEPTH_ON:-cpu}" != "cpu" ]; then DEPTH_ON="$DEPTH_ON --fetch-hailo-depth-model 2.$(( $(echo $HRT | cut -d. -f2) - 6 )).0"; fi
 
 [ -f "$REPO/web/dist/index.html" ] || { echo "Missing $REPO/web/dist: run robot/setup.sh first (it builds the web app)"; exit 1; }
 if [ $KIOSK = 1 ] && [ ! -s "$KEY_FILE" ]; then
