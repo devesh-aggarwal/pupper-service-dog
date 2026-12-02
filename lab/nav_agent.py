@@ -253,18 +253,20 @@ def side_ranges() -> dict[float, float] | None:
 
 
 def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.0,
-                   prefer: dict[float, float] | None = None) -> float | None:
+                   prefer: dict[float, float] | None = None, *, clear: float = CLEAR_M,
+                   side_m: float = SIDE_M) -> float | None:
     """Which way to walk, relative to straight ahead (+ right), to make progress toward a goal at goal_rel
     through what is open; None when nothing is. Straight at the goal when that is open; otherwise the open
     direction that leads closest to it. side (+1 right, -1 left): going around something on that side
-    already, keep to it while it is open (else turning one way, then the other, rocks it in place)."""
+    already, keep to it while it is open (else turning one way, then the other, rocks it in place). clear,
+    side_m: how open a direction and its neighbours must be (guide mode asks for more: a person follows)."""
     if abs(goal_rel) > 75.0:  # the goal is behind: turn toward it in place first (the strips only see ahead)
         return goal_rel
 
     def room(b: float) -> bool:
         """Open ahead that way, and room for the body on both sides of it (the next strips over)."""
         near = [r for s, r in ranges.items() if 0 < abs(s - b) <= 30.0]
-        return ranges[b] >= CLEAR_M and all(r >= SIDE_M for r in near)
+        return ranges[b] >= clear and all(r >= side_m for r in near)
 
     nearest = min(ranges, key=lambda s: abs(s - goal_rel))
     if room(nearest) and abs(nearest - goal_rel) <= 20.0:

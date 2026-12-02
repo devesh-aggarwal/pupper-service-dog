@@ -58,13 +58,13 @@ setsid nohup bash -c "$ROS; cd $HERE && exec python3 -u $HERE/server.py" > $LOG/
 for i in $(seq 1 30); do curl -s -o /dev/null localhost:8000/health && break; sleep 1; done
 curl -s -o /dev/null localhost:8000/health || { echo "robot server did not start; see $LOG/server.log"; exit 1; }
 
-# Blind mode's eyes service, on the Pi: the object detector and the depth sense (vision/eyes.py),
+# Blind mode's eyes service, on the Pi: the object detector (5 Hz, its own loop) and the depth sense (vision/eyes.py),
 # about 1 Hz, and navigation's sidewalk segmenter (about 15 MB, fetched once). Without it find only turns. Gemma (for things the detector can't name) goes through Google's API with the Gemini
 # key; PUPPER_EYES_GEMMA=off for detector and depth only. PUPPER_EYES=off skips this. Log: $LOG/eyes.log.
 pkill -f "[v]ision/eyes.py" 2>/dev/null
 GEMMA="--no-gemma"; [ "${PUPPER_EYES_GEMMA:-on}" != "off" ] && [ -s "$KEY_FILE" ] && GEMMA="--gemma-api-key-file $KEY_FILE"
 if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL" 2>/dev/null; then
-  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --depth-size 224 --fetch-depth-model --fetch-detector-model $SURFACE \
+  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 1 --detect-hz 5 --surface-every 2 --depth-size 224 --fetch-depth-model --fetch-detector-model $SURFACE \
     > $LOG/eyes.log 2>&1 < /dev/null &
   for i in $(seq 1 20); do curl -s -o /dev/null localhost:8100/health && break; sleep 1; done
   curl -s -o /dev/null localhost:8100/health && echo "      eyes: detector + depth on the Pi (log $LOG/eyes.log)" \
