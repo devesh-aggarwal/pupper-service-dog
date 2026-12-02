@@ -2,7 +2,7 @@
 
 The handle holds a Feather RP2040 (MicroPython, ``leash/main.py``) wired to a vibration buzzer; a USB-C cable
 up the leash carries power and serial. The Pi sends one word per line, and the Feather answers at once
-("OK RIGHT" or "ERR ...") and plays the pattern (a new one cuts off the one playing):
+("OK RIGHT" or "ERR ...") and plays the pattern (a new one cuts off the one playing, so the Pi waits for each):
 
     RIGHT    6 steady taps            the route turns right here
     LEFT     3 tight pairs of taps    the route turns left here
@@ -36,6 +36,10 @@ REPLY_S = 1.0  # the Feather answers within this (it answers before playing)
 RETRY_FIND_S = 10.0  # no leash: look for it again at most this often
 OBSTACLE_STOP_S = 1.0  # something in the way this long: STOP (a passer-by in a tick is not worth a buzz)
 OBSTACLE_GO_S = 1.0  # ... then walking with the way open this long: GO
+# How long each pattern plays (leash/main.py's PATTERNS, added up): the next cue waits for it, so none is cut off
+# (LEFT and STOP come together at a road: STOP alone was felt).
+PATTERN_S = {"right": 1.9, "left": 2.3, "stop": 2.0, "go": 1.72, "arrived": 1.8}
+GAP_S = 0.3  # quiet between two patterns, so they don't run together
 
 
 class LeashError(Exception):
@@ -121,8 +125,10 @@ class HapticLeash:
 
 
 class Sender:
-    """Cues to the leash from a background thread, in order, except that STOP drops anything still waiting
-    (it is what matters now). ``history`` is every cue asked for, sent or not (the tests read it)."""
+    """Cues to the leash from a background thread, in order, each once the one before has finished playing,
+    except that STOP drops a GO still waiting (it is no longer true). A turn waiting is kept: at a road LEFT
+    and STOP come together, and the person feels LEFT, then STOP. ``history`` is every cue asked
+    for, sent or not (the tests read it)."""
 
     def __init__(self, leash: HapticLeash | None = None) -> None:
         self.leash = leash or HapticLeash()
@@ -132,6 +138,8 @@ class Sender:
         self.cv = threading.Condition()
         self.thread: threading.Thread | None = None
         self.missing_since = None  # when the leash was last found missing (logged once, looked for again later)
+        self.lengths = PATTERN_S
+        self.busy_until = 0.0  # when the pattern playing ends (time.monotonic)
 
     def cue(self, name: str) -> None:
         self.history.append(name)
@@ -139,7 +147,7 @@ class Sender:
             return
         with self.cv:
             if name == "stop":
-                self.pending.clear()
+                self.pending = [p for p in self.pending if p != "go"]
             self.pending.append(name)
             self.cv.notify()
             if self.thread is None:
@@ -149,13 +157,15 @@ class Sender:
     def _run(self) -> None:
         while True:
             with self.cv:
-                while not self.pending:
-                    self.cv.wait()
+                while not self.pending or time.monotonic() < self.busy_until:
+                    # Waiting here, not after popping: a STOP that comes meanwhile still drops what waits.
+                    self.cv.wait(None if not self.pending else self.busy_until - time.monotonic())
                 name = self.pending.pop(0)
             if self.missing_since is not None and time.monotonic() - self.missing_since < RETRY_FIND_S:
                 continue  # no leash a moment ago: don't search the USB ports for every cue
             try:
                 self.leash.send(name.upper())
+                self.busy_until = time.monotonic() + self.lengths.get(name, 0.0) + GAP_S
                 if self.missing_since is not None:
                     log.info("haptic leash is back")
                 self.missing_since = None

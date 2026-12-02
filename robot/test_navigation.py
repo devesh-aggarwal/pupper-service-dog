@@ -1716,17 +1716,40 @@ async def haptic_tests() -> None:
             return "OK " + cmd
 
     s = hl.Sender(Leash())
-    s.on = True
+    s.on, s.lengths = True, {}
     s.cue("left")
     await _real_sleep(0.05)  # LEFT is being sent; RIGHT and GO wait behind it
     s.cue("right"), s.cue("go"), s.cue("stop")
     gate.set()
     for _ in range(100):
-        if len(sent) >= 2:
+        if len(sent) >= 3:
             break
         _real_sleep(0.01)
     _real_sleep(0.05)
-    check("STOP jumps the queue: cues still waiting are dropped, STOP goes next", sent == ["LEFT", "STOP"], str(sent))
+    for _ in range(100):
+        if len(sent) >= 3:
+            break
+        await _real_sleep(0.01)
+    check("STOP drops a GO still waiting (no longer true), keeps a turn waiting", sent == ["LEFT", "RIGHT", "STOP"], str(sent))
+
+    sent2: list[tuple[str, float]] = []
+
+    class Quick:  # a leash that answers at once
+        def send(self, cmd):
+            sent2.append((cmd, __import__("time").monotonic()))
+            return "OK " + cmd
+
+    s = hl.Sender(Quick())
+    s.on, s.lengths = True, {"left": 0.3, "stop": 0.2}
+    s.cue("left"), s.cue("stop"), s.cue("go")  # at a road: the turn and the stop come together
+    for _ in range(200):
+        if len(sent2) >= 3:
+            break
+        await _real_sleep(0.01)
+    gaps = [round(b[1] - a[1], 2) for a, b in zip(sent2, sent2[1:])]
+    check("no cue is cut off: LEFT then STOP together at a road, each sent once the one before has played",
+          [c for c, _ in sent2] == ["LEFT", "STOP", "GO"] and gaps[0] >= 0.3 + hl.GAP_S - 0.02
+          and gaps[1] >= 0.2 + hl.GAP_S - 0.02, f"{sent2} gaps {gaps}")
 
     def felt() -> list[str]:
         return agent.HAPTIC.sender.history

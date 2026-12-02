@@ -802,8 +802,10 @@ A short tap at power-on says the leash is alive.
 | ARRIVED | 3 slow pulses | we're there |
 
 Every timing is in `PATTERNS` in `leash/main.py`, chosen by feel holding the handle. When a person gives the
-go-ahead at a road Pupper couldn't see, there is no GO: that was their call. A new cue cuts off the one
-playing, and STOP jumps ahead of cues still waiting.
+go-ahead at a road Pupper couldn't see, there is no GO: that was their call. The Feather cuts off a pattern
+when a new cue comes, so the Pi waits for each to finish (`PATTERN_S`, plus 0.3 s) before sending the next:
+at a road LEFT and STOP come together, and the person feels all of LEFT, then STOP. STOP drops a GO still
+waiting (it is no longer true).
 
 **How it works.** `lab/haptic_leash.py`'s `NavHaptics` (`nav_agent.HAPTIC`) decides when a cue is due, from
 `lab/nav_agent.py`'s walk; a background thread sends it, one word per line over serial, so walking never waits
@@ -824,7 +826,7 @@ python3 leash/deploy.py --restore FILE           # put a backup back
 
 Stop anything else using the serial port before `deploy.py` (the robot server only opens it for a moment
 per cue). **Checks:** `python3 lab/test.py nav` starts with the leash: which cue each step gets, STOP and GO
-around obstacles and roads, STOP jumping the queue, and walks where each cue comes at the right place.
+around obstacles and roads, no cue cut off by the next, and walks where each cue comes at the right place.
 
 ## Guide mode
 
