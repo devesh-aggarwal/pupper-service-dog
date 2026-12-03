@@ -104,6 +104,19 @@ def hold_off(robot: Robot, seconds: float) -> None:
     _quiet_until = max(_quiet_until, robot.now() + seconds)
 
 
+def rearm(robot: Robot) -> bool:
+    """Watching again from this moment (blind mode calls this when a search ends, found or not): no quiet
+    time left over (an earlier "I'm okay", a hold-off while Pupper walked round something) and collapse
+    watch on. An emergency in progress is left alone. True if it is watching now."""
+    global WATCHING, _quiet_until, _seen_in_row
+    if _stage:
+        return False
+    _quiet_until, _seen_in_row = 0.0, 0
+    if getattr(robot, "vision", None) is not None:
+        WATCHING = True
+    return WATCHING
+
+
 def snap(robot: Robot, kind: str, **fields) -> None:
     """The camera frame now and a line about it, in the run's log (nav_agent.NAV_LOG: on when robot/start.sh runs it)."""
     try:

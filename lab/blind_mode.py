@@ -7,6 +7,11 @@ Two tools, for a person who can't see well:
                    circle in steps looking after each, then roams the room in legs toward open floor
                    it hasn't been on. Found: it walks up to the thing (walk_up) and stops at arm's
                    length, then beeps there.
+                   find(what, behind): "my keys, I think they're behind the trash cans". A fixed
+                   routine, no chance in it (search_behind): walk up to the thing in the way, stop
+                   short of it, step round its left side and look behind it, then its right side;
+                   seen, it walks up to the thing as always. The person's own words count too (the
+                   robot server hears them: attention.py), so it works even if Gemini drops "behind".
   beacon(enabled)  the beep: a short rising chirp once a second from the robot's own speaker, so the
                    person walks toward the sound. find starts it on arrival; "got it" stops it
                    (enabled=false), and so do any motion (prepare_to_move), stop, the gamepad e-stop
@@ -34,6 +39,7 @@ import asyncio
 import logging
 import math
 import random
+import re
 import shutil
 import struct
 import tempfile
@@ -42,6 +48,7 @@ import wave
 from pathlib import Path
 from typing import Awaitable, Callable
 
+import attention
 import deaf_mode as deaf
 import fisheye_geom
 import vision
@@ -120,14 +127,28 @@ SWEEP_STEPS = 5  # 5 turns + the look before the first one = 6 looks around the 
 SECTORS = [("left", -60.0), ("center-left", -30.0), ("center", 0.0), ("center-right", 30.0), ("right", 60.0)]
 MIN_LEG_M = 0.1  # a leg shorter than this did not start
 EXPLORING: dict = {"name": "", "since": 0.0, "stops": -1}
-# Told where it is ("my bag behind the chair"): go to the landmark first, around it for these words, then look.
+# Told where it is: "next to the table" (BY_WORDS) goes to the landmark first, then looks; "behind the chair"
+# (AROUND_WORDS) is the fixed routine round it (search_behind, below).
 AROUND_WORDS = ("on the other side of", "the other side of", "other side of", "behind", "past", "beyond", "around")
 BY_WORDS = ("next to", "beside", "near", "by")
 LANDMARK_WALK_M = 3.0  # at most this far to the landmark (it stops where the landmark blocks the way)
-AROUND_TURN_DEG = 75.0  # at the landmark: turn this far to the more open side ...
-AROUND_M = 1.0  # ... walk this far past it (stopping for anything in the way) ...
-AROUND_BACK_DEG = 105.0  # ... then turn back this far, to face the space behind it
 rng = random.Random()
+
+# find behind a thing ("my keys are behind the trash cans"): a fixed routine, measured from where the walk-up to
+# the thing in the way stops. x is ahead (toward it), y is left. Tune these at the place, not in the prompt.
+BEHIND_STANDOFF_M = 0.9  # stop this far in front of the thing in the way: room to turn, and to step round it
+BEHIND_SIDE_M = 1.2  # step this far to its side, from its middle (two bins side by side are about 1.2 m wide)
+BEHIND_PAST_M = 1.9  # then this far ahead: the standoff, the thing's own depth (0.6 m) and 0.4 m past its back
+BEHIND_SIDES = (1.0, -1.0)  # its left side first, then its right: always in this order
+BEHIND_LOOKS = 2  # looks behind it from each side (Gemma can miss a small thing in one frame)
+BEHIND_HEARD_S = 20.0  # the person's "behind the ..." counts if they said it this recently
+BEHIND_TURN_TOL_DEG = 3.0  # a turn to a heading is done within this
+BEHIND_WORDS = re.compile(r"\b(?:behind|in back of|on the other side of|at the back of)\s+"
+                          r"(?:(?:the|a|an|my|your|our|that|this|those|these|some)\s+)?([a-z][a-z' -]*)", re.I)
+BEHIND_ENDS = re.compile(r"\s+(?:(?:can|could|would|will)\s+(?:you|i|we|it|they|someone)|and|but|so|or|please|i|you|it|they"
+                         r"|we|maybe|over|in|on|near|by|at|to|somewhere|right|there|here|pupper|is|are|was|were|if|because"
+                         r"|though)\b.*", re.I)  # "the trash can" is a thing; "the trash cans can you look" ends at "can you"
+BEHIND_USED: dict = {"heard_at": None}  # the transcript a search took its "behind" from: used once
 
 # beacon: the beep
 BEACON_S = 30.0  # how long it beeps when nobody says how long
@@ -163,7 +184,7 @@ def announce(kind: str, text: str, for_gemini: str, big: str = "", detail: str =
 # guide stood still for 20 s before saying "is the phone streaming?" (the fisheye's depth, 4-6 s old on the busy
 # Pi, is never fresh enough to walk by). Now the server watches: the phone stopping while Pupper walks stops it
 # at once, and Pupper tells the person to press record on the phone; when it streams again, Pupper says so.
-WALKING_JOBS = {"find ": "find the ", "go to ": "go to the ", "guide to ": "take you to the ", "navigate to ": "go to "}
+WALKING_JOBS = {"look behind ": "look behind ", "find ": "find the ", "go to ": "go to the ", "guide to ": "take you to the ", "navigate to ": "go to "}
 #   the queue's names for the jobs that walk by depth -> how Pupper says them
 PHONE_CHECK_S = 0.25
 PHONE_WATCH: dict = {"stopped": "", "job": None}  # what it stopped (waiting for the phone to come back), and the job
@@ -372,10 +393,18 @@ def steer(b: float, walk: float, turn: float, wz_min: float, vx_min: float, dist
     return vx, wz
 
 
-async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int = RETRIES) -> Result:
+async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int = RETRIES,
+                  arrive: float | None = None, quiet: bool = False, watch_after: bool = False,
+                  after: Callable[[Result], Awaitable[None]] | None = None) -> Result:
     """Queue a walk up to ``name`` (already seen by find): turn toward it, walk, slow near it, stop at
     arm's length, and (beacon) beep there. Stops when it is lost, something else is in the way, or
-    at the move limits. Its result goes to Gemini as an event."""
+    at the move limits. Its result goes to Gemini as an event.
+
+    For a step on the way (search_behind's walk to the thing in the way): ``arrive`` is the row of its base
+    to stop at (higher in the image: farther off), ``quiet`` says nothing, beeps nothing and never looks
+    again by itself, and ``after`` runs with the outcome when the walk ends (not after a stop).
+    ``watch_after``: collapse watch is on again when this walk ends (the find tool's searches; never go get
+    help's, which keeps the watch quiet on purpose while the person who fell is still on the floor)."""
     from part2_walk import check_move  # here, not at the top: the lab's walk, for its limits
 
     speeds = robot.speeds()
@@ -396,6 +425,10 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
     def done(ok: bool, text: str) -> Result:
         robot.send_speed(0, 0, 0)
         WANTED.update(name="", since=0.0)
+        if quiet:
+            return Result(ok, text)
+        if watch_after:
+            watch_for_falls_again(robot)  # the search is over, found or not
         if ok and beacon:
             asyncio.get_running_loop().create_task(PLAY())  # one beep, from right beside it
             import nav_agent  # here: nav_agent imports a lot, and nothing here needs it but the leash
@@ -413,13 +446,15 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
     async def look_again(why: str) -> Result:
         """Far from it and lost: search again by itself (once), instead of asking the person."""
         WANTED.update(name="", since=0.0)
+        if quiet:
+            return done(False, why)
         if retries <= 0:
             return done(False, f"{why}; I looked again and still can't find it, so I stopped where I am")
         robot.send_speed(0, 0, 0)
         text = f"{why}; looking again by myself"
         announce("search", text, f"[search result, not the person speaking] {text}. Say in a few words that you are"
                  " looking again, and don't ask the person anything: you will be told the result.")
-        await find(robot, name, MAX_S_DEFAULT / 2, retries=retries - 1, again=True)  # queued right after this job
+        await find(robot, name, MAX_S_DEFAULT / 2, retries=retries - 1, again=True, watch_after=watch_after)  # queued right after this job
         return Result(False, text)
 
     async def job() -> Result:
@@ -500,6 +535,8 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
                 robot.send_speed(0, 0, 0)
                 WANTED.update(name="", since=0.0)
                 return Result(False, FELL_MESSAGE)
+            if quiet:
+                hold_fall_watch(robot)
             hit = target_box(name)
             if hit:
                 last_box, source, bottom_known = hit
@@ -543,7 +580,7 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
             # Arrived: the thing's own bottom edge is at Lab 5's stop row, on several ticks and two
             # different fixes. Never from the depth strips: they see the nearest surface in that
             # direction, a chair leg as often as the thing.
-            if near is not None and near >= ARRIVE_NEARNESS:
+            if near is not None and near >= (ARRIVE_NEARNESS if arrive is None else arrive):
                 near_ticks += 1
                 near_fixes.add(fix_time)
             else:
@@ -610,7 +647,13 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
         intro = f"Walking to the {name} once my eyes find it (I don't see it yet; I wait up to {SEE_S:.0f} s)."
     intro += (f" I turn toward it and walk at up to {speeds.walk:g} m/s, stop at arm's length or if something"
               f" is in the way, and give up after {max_s:.0f} s of walking. You will be told the result.")
-    return with_note(f"{note} {intro}", await robot.queue(f"go to {name}", job, 10.0, then=then))
+    async def job_then_after() -> Result:
+        res = await job()
+        if after is not None:
+            await after(res)
+        return res
+
+    return with_note(f"{note} {intro}", await robot.queue(f"go to {name}", job_then_after, 10.0, then=then))
 
 
 # ============================================================ what the robot does: the search
@@ -737,12 +780,174 @@ def split_near(what: str, near: str = "") -> tuple[str, str, str]:
     return what, "", ""
 
 
+def behind_what(words: str) -> tuple[str, str]:
+    """("my keys", "trash cans") from "my keys behind the trash cans": what comes before "behind", and the
+    thing in the way (a few words, cut at the next clause). No "behind": (the words as they came, "")."""
+    m = BEHIND_WORDS.search(words or "")
+    if not m:
+        return words, ""
+    return words[:m.start()], " ".join(thing_name(BEHIND_ENDS.sub("", m.group(1))).split()[:4])
+
+
+def heard_behind(since: float) -> str:
+    """The thing the person just said it is behind ("... I think they're behind the trash cans"), from the
+    transcript the robot server hears (attention.heard), or "". Only words heard after ``since`` (the
+    clock is time.monotonic), and each transcript only once: a later plain find is a plain find."""
+    at = attention.STATE["heard_at"]
+    if at < since or at == BEHIND_USED["heard_at"]:
+        return ""
+    blocker = behind_what(attention.STATE["last_words"])[1]
+    if blocker:
+        BEHIND_USED["heard_at"] = at
+    return blocker
+
+
+def hold_fall_watch(robot: Robot) -> None:
+    """While Pupper walks round a thing to look behind it, collapse watch waits (as it does while guiding):
+    its walk to someone would cut the routine short. watch_for_falls_again() ends the wait."""
+    import collapse_watch  # here, not at the top: collapse_watch imports this module's find
+
+    collapse_watch.hold_off(robot, 3.0)
+
+
+def watch_for_falls_again(robot: Robot) -> None:
+    """A search is over (found, or given up): collapse watch is on again from this moment."""
+    import collapse_watch
+
+    collapse_watch.rearm(robot)
+
+
+async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retries: int, approached: Result,
+                        watch_after: bool = False) -> None:
+    """The fixed routine once the walk-up to ``blocker`` (the thing in the way) has ended: from here, step
+    round its left side to a spot beside its back and look behind it; not there, come back and do the same
+    on its right. Seen: walk up to ``name`` as find always does. The spots are BEHIND_SIDE_M to the side and
+    BEHIND_PAST_M ahead of where Pupper stands now, walked by the odometry (the IMU measures the turns),
+    in turns in place and straight legs only, with the obstacle rule on every tick. No chance in it."""
+    if robot.fallen or robot.stops != stops:  # fell, or a person said stop: no routine
+        EXPLORING.update(name="", since=0.0)
+        return
+    await prepare_to_move(robot)
+    speeds = robot.speeds()
+    limits = speeds.limits
+    state = robot.state_after_queue
+    walker = robot.walking_controller(state)
+    then = state if walker != LOCOMOTION_CONTROLLER else LOCOMOTION
+    dt = 1.0 / LLM_CMD_RATE
+
+    def done(ok: bool, text: str, *, found: bool = False) -> Result:
+        robot.send_speed(0, 0, 0)
+        EXPLORING.update(name="", since=0.0)
+        if found:
+            announce("found", text, (
+                f"[search result, not the person speaking] You found the {name}: {text}. You are now walking up to it;"
+                " you will be told when you get there. Tell the person in one short sentence."), name.upper(), "found", GREEN)
+        else:
+            if watch_after:
+                watch_for_falls_again(robot)
+            announce("search", text, (
+                f"[search result, not the person speaking] The search ended: {text}. Tell the person in one short sentence."))
+        return Result(ok, text)
+
+    async def job() -> Result:
+        try:
+            if robot.fallen:
+                return done(False, FELL_MESSAGE)
+            res = await robot.switch_to(walker)
+            if not res.ok:
+                return done(False, res.message)
+            o = robot.odom
+            x0, y0, h0 = o["x"], o["y"], o["heading"]
+            c, s = math.cos(math.radians(h0)), math.sin(math.radians(h0))
+
+            async def tick(vx: float, wz: float) -> None:
+                hold_fall_watch(robot)
+                robot.send_speed(vx, 0.0, wz)
+                await robot.sleep(dt)
+
+            async def turn_to(heading: float) -> None:
+                """Turn in place until the odometry's heading is ``heading`` (slower for the last degrees)."""
+                off = (heading - robot.odom["heading"] + 180.0) % 360.0 - 180.0
+                end = robot.now() + abs(off) / speeds.turn * 2.0 + 3.0  # an IMU that stops answering can't spin it for ever
+                while abs(off) > BEHIND_TURN_TOL_DEG and robot.now() < end and not robot.fallen:
+                    await tick(0.0, math.copysign(max(limits.wz_min, min(speeds.turn, 2.0 * abs(off))), off))
+                    off = (heading - robot.odom["heading"] + 180.0) % 360.0 - 180.0
+                robot.send_speed(0, 0, 0)
+
+            async def go_to(x: float, y: float) -> str | None:
+                """Turn to the spot (x ahead, y left of where the routine began), then walk straight to it.
+                None when there, else what stopped the leg."""
+                wx, wy = x0 + x * c - y * s, y0 + x * s + y * c
+                sx, sy = robot.odom["x"], robot.odom["y"]
+                far = math.hypot(wx - sx, wy - sy)
+                if far < MIN_LEG_M:
+                    return None
+                await turn_to(math.degrees(math.atan2(wy - sy, wx - sx)))
+                end = robot.now() + far / speeds.walk * 1.5 + 2.0
+                while math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) < far - speeds.walk * dt / 2:
+                    if robot.fallen:
+                        return FELL_MESSAGE
+                    blocked = vision.path_blocked(speeds.walk, 0.0)
+                    if blocked or robot.now() >= end:
+                        robot.send_speed(0, 0, 0)
+                        return blocked or "the leg took too long"
+                    await tick(speeds.walk, 0.0)
+                robot.send_speed(0, 0, 0)
+                return None
+
+            tried = []
+            for side in BEHIND_SIDES:
+                which = "left" if side > 0 else "right"
+                why = await go_to(0.0, side * BEHIND_SIDE_M) or await go_to(BEHIND_PAST_M, side * BEHIND_SIDE_M)
+                if robot.fallen:
+                    return done(False, FELL_MESSAGE)
+                if why:  # this side is not open: back to the front of it, and the other side
+                    log.info("behind the %s: its %s side is not open (%s)", blocker, which, why)
+                    tried.append(f"its {which} side was not open")
+                else:
+                    await turn_to(h0 - side * 90.0)  # face across the back of it
+                    for _ in range(BEHIND_LOOKS):
+                        end = robot.now() + LOOK_S
+                        while robot.now() < end - 1e-6:
+                            await tick(0.0, 0.0)
+                        vision.wake()
+                        hit = await vision.seen_now(name)
+                        if hit:
+                            res = done(True, f"found the {name} behind the {blocker}, from its {which} side"
+                                             f" ({hit['source']})", found=True)
+                            await walk_up(robot, name, retries=retries, watch_after=watch_after)  # queued: runs right after this job
+                            return res
+                    tried.append(f"nothing from its {which} side")
+                if side != BEHIND_SIDES[-1]:
+                    await go_to(0.0, side * BEHIND_SIDE_M)  # back along the side, to the front of it
+            return done(False, f"no {name} behind the {blocker}: I went round it and looked ({'; '.join(tried)})."
+                               " Ask me to look again, or say where else it might be")
+        except asyncio.CancelledError:
+            EXPLORING.update(name="", since=0.0)
+            raise
+
+    how = "walked up to it" if approached.ok else f"got as near as I could ({approached.message})"
+    log.info("behind the %s: %s; going round it for the %s", blocker, how, name)
+    queued = await robot.queue(f"look behind the {blocker}", job, 60.0, then=then)
+    if not queued.ok:
+        done(False, f"couldn't go round the {blocker}: {queued.message}")
+
+
 async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAULT, *, retries: int = RETRIES,
-               again: bool = False, near: str = "") -> Result:
+               again: bool = False, near: str = "", watch_after: bool = False) -> Result:
+    heard_since = time.monotonic() - BEHIND_HEARD_S  # attention's clock: the words that led to this call
     looking_for, rel, landmark = split_near(looking_for, near)
     name = thing_name(looking_for)
     if not name:
         return Result(False, "what should I look for? e.g. find(what='the red mug')")
+    # Said to be behind (past, on the other side of) a thing: the fixed routine round it (search_behind), not the
+    # walk to a landmark. From what Gemini passed (what, near), else from the person's own words (heard by the
+    # robot server); the job asks once more: a transcript can come late.
+    blocker = ""
+    if rel in AROUND_WORDS and not again:
+        blocker, landmark = " ".join(thing_name(BEHIND_ENDS.sub("", landmark)).split()[:4]), ""
+    if blocker == name:
+        blocker = ""
     # One search at a time: on the robot Gemini called find three times while one ran, and the queue grew to
     # 413 s of searches and walk-ups. Judged by the queue itself, not by EXPLORING/WANTED: a stop that clears
     # a queued search before it starts leaves those set. (again: the walk-up looking again by itself.)
@@ -773,6 +978,9 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
     walker = robot.walking_controller(state)
     then = state if walker != LOCOMOTION_CONTROLLER else LOCOMOTION
     EXPLORING.update(name=name, since=time.time(), stops=robot.stops)
+    stops = robot.stops
+    if not blocker and not landmark and not again:
+        blocker = heard_behind(heard_since)
     cannot = (f" My detector doesn't know '{name}'; my eyes ask Gemma for it at each stop, and your eyes on the camera matter too."
               if not vision.detector_knows(name) else "")
 
@@ -784,11 +992,15 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
                 f"[search result, not the person speaking] You found the {name}: {text}. You are now walking up to it;"
                 " you will be told when you get there. Tell the person in one short sentence."), name.upper(), "found", GREEN)
         else:
+            if watch_after:
+                watch_for_falls_again(robot)
             announce("search", text, (
                 f"[search result, not the person speaking] The search ended: {text}. Tell the person in one short sentence."))
         return Result(ok, text)
 
     async def tick(vx: float, wz: float, pose: DeadReckoning) -> None:
+        if blocker:
+            hold_fall_watch(robot)
         robot.send_speed(vx, 0.0, wz)
         pose.move(vx, wz, 1.0 / LLM_CMD_RATE)
         await robot.sleep(1.0 / LLM_CMD_RATE)
@@ -810,8 +1022,8 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
         return gone
 
     async def to_landmark(pose: DeadReckoning) -> str:
-        """Look for the landmark (turning a full circle if need be), walk up to it, and for behind/past/... go
-        around it to face the space behind. What happened, for the log."""
+        """Look for the landmark (turning a full circle if need be) and walk up to it ("next to the table").
+        What happened, for the log. Behind, past, the other side of: search_behind, not this."""
         hit = await vision.seen_now(landmark)
         for _ in range(SWEEP_STEPS):
             if hit and hit.get("box"):
@@ -822,19 +1034,10 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
             return f"no {landmark} in sight; searching the usual way"
         await turn_toward(bearing_deg(hit["box"]), pose)
         gone = await walk_ahead(LANDMARK_WALK_M, pose)  # it stops where the landmark (or anything) is in the way
-        if rel not in AROUND_WORDS:
-            return f"walked {gone:.1f} m to the {landmark}; looking here"
-        r = await ranges_while_still(robot)
-        left = max(r.get("left", 0.0), r.get("center-left", 0.0))
-        right = max(r.get("right", 0.0), r.get("center-right", 0.0))
-        side = 1.0 if right >= left else -1.0  # + right
-        await turn_toward(side * AROUND_TURN_DEG, pose)
-        past = await walk_ahead(AROUND_M, pose)
-        await turn_toward(-side * AROUND_BACK_DEG, pose)
-        return (f"walked {gone:.1f} m to the {landmark}, went {past:.1f} m round its {'right' if side > 0 else 'left'}"
-                " side and turned to face behind it")
+        return f"walked {gone:.1f} m to the {landmark}; looking here"
 
     async def job() -> Result:
+        nonlocal blocker
         pose = DeadReckoning()
         try:
             if robot.fallen:
@@ -861,8 +1064,25 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
                     how = (f"after turning {sweeps * SWEEP_STEP_DEG:.0f} degrees" if legs == 0 and sweeps else
                            f"after {legs} legs" if legs else "right away")
                     res = done(True, f"found the {name} {how}: {where} ({hit['source']})", found=hit)
-                    await walk_up(robot, name, retries=retries)  # queued: it runs right after this job, and beeps there
+                    await walk_up(robot, name, retries=retries, watch_after=watch_after)  # queued: runs right after this job, and beeps there
                     return res
+                # 1b. said to be behind something, and that thing is in view: walk up to it and go round it
+                if not blocker and not landmark and not again and legs == 0:
+                    blocker = heard_behind(heard_since)  # the person's words, if they came after the call
+                if blocker and blocker != name and legs == 0 and await vision.seen_now(blocker):
+                    robot.send_speed(0, 0, 0)
+                    text = f"I see the {blocker}; walking up to it, then round it to look behind it for the {name}"
+                    announce("search", text, f"[search result, not the person speaking] {text}. Say so in one short"
+                             " sentence, and don't ask the person anything: you will be told the result.")
+
+                    async def go_round(approached: Result) -> None:
+                        await search_behind(robot, name, blocker, stops, retries, approached, watch_after)
+
+                    queued = await walk_up(robot, blocker, beacon=False, retries=0, quiet=True, after=go_round,
+                                           arrive=fisheye_geom.floor_row(BEHIND_STANDOFF_M))  # queued: EXPLORING stays set
+                    if not queued.ok:
+                        return done(False, f"I see the {blocker} but can't walk up to it: {queued.message}")
+                    return Result(True, text)
                 # 2. the sweep first: a full circle in place, looking after each step (cheap, and most things are near)
                 if sweeps < SWEEP_STEPS:
                     sweeps += 1
@@ -918,12 +1138,17 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
             EXPLORING.update(name="", since=0.0)
             raise
 
-    first = (f"I go to the {landmark} first{', around it,' if rel in AROUND_WORDS else ''} and look for the {name} there"
+    first = (f"I go to the {landmark} first and look for the {name} there"
              f" (unless I already see it). " if landmark else "")
     intro = first + (f"Finding the {name}: I look, then turn a full circle in {SWEEP_STEP_DEG:.0f}-degree steps looking after each,"
              f" then roam: the most open direction that leads somewhere new, up to {LEG_M:g} m at a time, for up to"
              f" {max_s:.0f} s in all. Anything in the way stops a leg. When I find it I walk up to it (around things in the way) and beep once there,"
              " and stop right in front of it. You will be told the result." + cannot)
+    if blocker:
+        intro = (f"Finding the {name} behind the {blocker}: I look for the {blocker} (turning a full circle if I must), walk"
+                 f" up to it, step round its left side and look behind it, then its right side. When I see the {name} I"
+                 " walk up to it, stop right in front of it and beep once. You will be told the result; if I can't see the"
+                 f" {blocker} at all I search the room instead." + cannot)
     return with_note(f"{note} {intro}", await robot.queue(f"find {name}", job, max_s, then=then))
 
 
@@ -935,14 +1160,17 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
     " looks (its detector for everyday things, Gemma for anything you can name), turns a full circle"
     " looking, then roams the room, stopping for anything in the way, for up to max_seconds. You are told"
     " when it finds the thing (a [search result]) and when it gets there. Only when a person asks."
+    " If the person says it is behind, or hidden by, something ('I think they're behind the trash cans'),"
+    " pass that as near ('behind the trash cans'): Pupper walks up to it and round it to look behind it."
     " If follow mode is on, this ends it: say so first.",
     what=Param("string", "What to find, in a few words: 'the red mug', 'my keys', 'the white container'."),
-    near=Param("string", "Where the person says it is, if they say: 'behind the chair', 'next to the table'. Pupper goes"
-               " to that thing first (around it for behind, past or the other side of) and looks there.", required=False),
+    near=Param("string", "Where the person says it is, if they say: 'behind the chair', 'next to the table'. For behind,"
+               " past or the other side of, Pupper walks up to that thing and round it (its left side, then its right) and"
+               " looks behind it; for next to or near, it goes there and looks.", required=False),
     max_seconds=Param("number", f"How long at most, 5 to {MAX_S_LIMIT:g} s (default {MAX_S_DEFAULT:g}); a turn in place is about 20 s of it.", required=False),
 )
 async def find_tool(robot: Robot, what: str, max_seconds: float = MAX_S_DEFAULT, near: str = "") -> Result:
-    return await find(robot, what, max_seconds, near=near)
+    return await find(robot, what, max_seconds, near=near, watch_after=True)
 
 
 @tool(

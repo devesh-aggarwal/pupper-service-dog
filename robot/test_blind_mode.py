@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_tools as tt  # noqa: E402  a fake ROS, and lab/ loaded
 from test_tools import LOCOMOTION_CONTROLLER, Rig, check, tools  # noqa: E402
 
+import attention  # noqa: E402
 import blind_mode as blind  # noqa: E402
+import collapse_watch as cw  # noqa: E402
 import deaf_mode as deaf  # noqa: E402
 import debug_view as debug  # noqa: E402
 import fisheye_geom  # noqa: E402
@@ -771,7 +773,7 @@ async def find_tests() -> None:
     room.close()
     outcomes = rig.outcomes(start)
     check("the backpack behind the chair (hidden at the start): Pupper says it goes to the chair and around it first",
-          not first and res.ok and "chair first, around it," in res.message, res.message)
+          not first and res.ok and "walk up to it, step round its left side" in res.message, res.message)
     check("... and goes round the chair and reaches the backpack", any("reached the backpack" in o for o in outcomes), str(outcomes))
     check("... never touching the chair", room.min_block > 0.05, f"{room.min_block:.2f} m from the chair at the closest")
     await call(rig, "stop")
@@ -1063,6 +1065,234 @@ async def debug_tests() -> None:
     rig.close()
 
 
+class Yard:
+    """A kinematic yard for find behind a thing: Pupper, something in the way (a disc) and a small thing behind
+    it. Every speed Pupper sends moves it. The eyes are played from the pose: /exists says whether a thing is
+    in view (the small thing only with a clear line of sight past the disc), and the thing walk_up wants gets a
+    box every tick."""
+
+    R = 0.35  # the disc's radius: two bins
+
+    def __init__(self, rig: Rig, blocker: str, at: tuple, name: str, thing: tuple, heading: float = 0.0, seen_from=None):
+        self.rig, self.x, self.y, self.heading = rig, 0.0, 0.0, heading
+        self.things = {blocker: at, name: thing}
+        self.blocker, self.name = blocker, name
+        self.seen_from = seen_from  # (x, y) -> bool: where the small thing can be seen from at all (default: anywhere)
+        self.nearest = math.hypot(*at)  # how close Pupper came to the middle of the thing in the way
+        self.sent: list = []
+        self.asked: list = []
+        self.held = 0  # ticks on which collapse watch was waiting
+        self._publish = rig.robot.publish
+        rig.robot.publish = self.publish
+        vision.ask_eyes = self.exists
+        blind.TARGET.update(time=0.0, name="", box=None)
+        depth()
+
+    def bearing_to(self, name: str) -> tuple[float, float]:
+        tx, ty = self.things[name]
+        d = math.hypot(tx - self.x, ty - self.y)
+        return (self.heading - math.degrees(math.atan2(ty - self.y, tx - self.x)) + 180.0) % 360.0 - 180.0, d
+
+    def visible(self, name: str) -> bool:
+        b, d = self.bearing_to(name)
+        if abs(b) > 80.0:
+            return False
+        if name == self.blocker:
+            return d <= 6.0
+        if d > 2.5 or (self.seen_from and not self.seen_from(self.x, self.y)):
+            return False
+        (cx, cy), (tx, ty) = self.things[self.blocker], self.things[name]  # is the disc on the line of sight?
+        dx, dy = tx - self.x, ty - self.y
+        k = max(0.0, min(1.0, ((cx - self.x) * dx + (cy - self.y) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(self.x + k * dx - cx, self.y + k * dy - cy) > self.R
+
+    def exists(self, url, path, payload, timeout=0):
+        self.asked.append(payload["name"])
+        return {"found": payload["name"] in self.things and self.visible(payload["name"]), "source": "gemma"}
+
+    def publish(self, topic, msg):
+        self._publish(topic, msg)
+        if topic != "/llm_cmd_vel":
+            return
+        dt = 1.0 / tt.LLM_CMD_RATE
+        vx, wz = msg.linear.x, math.degrees(msg.angular.z)
+        self.sent.append((round(vx, 3), round(wz, 2)))
+        self.heading += wz * dt
+        self.x += vx * math.cos(math.radians(self.heading)) * dt
+        self.y += vx * math.sin(math.radians(self.heading)) * dt
+        self.nearest = min(self.nearest, math.hypot(self.x - self.things[self.blocker][0], self.y - self.things[self.blocker][1]))
+        self.held += cw._quiet_until > self.rig.ts.now()
+        depth()
+        wanted = blind.WANTED["name"]
+        if wanted in self.things and self.visible(wanted):
+            b, d = self.bearing_to(wanted)
+            d = max(0.05, d - self.R) if wanted == self.blocker else d  # its near face is what stands on the floor
+            h = min(0.95, 0.2 / d)
+            u, v = frame_point(b, floor_lat(d))
+            blind.update_target(wanted, box(u, h * 0.6, h, min(0.99, v)), 0.8, "eyes")
+
+    def close(self) -> None:
+        self.rig.robot.publish = self._publish
+        vision.ask_eyes = no_eyes
+
+
+class NoChance:
+    """In place of blind_mode's rng: the routine behind a thing must never ask it for anything."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the routine asked chance for {name}")
+
+
+class DownVision:
+    """Collapse watch's camera check, answering that someone is down."""
+
+    async def look(self, jpeg):
+        return {"down": True, "x": 0.25, "nearest_m": 2.0, "path_clear": False, "why": "a person on the floor"}
+
+
+async def behind_run(what: str, behind: str = "", say: str = "", **yard):
+    """One search in a fresh yard: (rig, yard, the reply, the outcomes)."""
+    reset()
+    rig = make_rig()
+    cw.WATCHING, cw._stage, cw._task, cw._seen_in_row, cw._quiet_until = True, "", None, 0, 0.0
+    y = Yard(rig, "trash cans", yard.pop("cans", (3.0, 0.0)), "keys", yard.pop("keys", (3.8, 0.0)), **yard)
+    if say:
+        attention.heard(say)
+    res = await call(rig, "find", what=what, **({"near": f"behind {behind}"} if behind else {}))
+    y.close()
+    return rig, y, res, rig.outcomes(0)
+
+
+async def behind_tests() -> None:
+    print("Blind mode F: find behind a thing (walk up to it, round its left side, then its right)")
+    check("'my keys behind the trash cans' is the keys, behind trash cans", blind.behind_what("my keys behind the trash cans")
+          == ("my keys ", "trash cans"), str(blind.behind_what("my keys behind the trash cans")))
+    said = "Pupper, can you help me find my keys? I think they're behind the trash cans."
+    check("... and so is the person's whole sentence", blind.behind_what(said)[1] == "trash cans", str(blind.behind_what(said)))
+    check("... cut at the next clause", blind.behind_what("it's behind the couch and I need it now")[1] == "couch")
+    check("... nothing without 'behind'", blind.behind_what("find my keys")[1] == "")
+    got = [blind.behind_what(w)[1] for w in ("they're behind the trash can.", "behind the garbage can and I need them",
+                                             "behind the trashcan", "behind the trash cans can you look")]
+    check("... one 'trash can' is a thing too, and 'can you' ends the name", got == ["trash can", "garbage can", "trashcan",
+          "trash cans"], str(got))
+
+    rng = blind.rng
+    blind.rng = NoChance()
+    try:
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans")
+        check("find with behind: accepted, and says it goes round the trash cans", res.ok and "behind the trash cans" in res.message
+              and "left side" in res.message, res.message)
+        check("... it sees the trash cans and walks up to them first", any("I see the trash cans" in o for o in out), str(out))
+        check("... finds the keys behind them, from the left side", any("found the keys behind the trash cans, from its left side" in o
+              for o in out), str(out))
+        check("... then walks up to the keys and beeps once there", any("reached the keys" in o and "beeped once" in o for o in out), str(out))
+        check("... without ever coming near the trash cans (0.35 m from their middle to their edge)", y.nearest >= 0.6,
+              f"nearest {y.nearest:.2f} m from their middle")
+        k = y.bearing_to("keys")
+        check("... and ends at the keys, facing them", k[1] <= 0.5 and abs(k[0]) <= 25, f"{k[1]:.2f} m, {k[0]:+.0f} deg")
+        check("... collapse watch waited while it went round", y.held > 50, f"{y.held} ticks")
+        first = list(y.sent)
+        blind.stop_beacon()
+        rig.close()
+
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans")
+        check("the same search again sends exactly the same speeds: no chance in it", y.sent == first and len(first) > 100,
+              f"{len(y.sent)} vs {len(first)} commands")
+        blind.stop_beacon()
+        rig.close()
+
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: yy < 0)
+        check("keys that can't be seen from the left: it comes back and finds them from the right side",
+              any("from its right side" in o for o in out) and any("reached the keys" in o for o in out), str(out))
+        check("... still clear of the trash cans", y.nearest >= 0.6, f"nearest {y.nearest:.2f} m")
+        blind.stop_beacon()
+        rig.close()
+
+        before = deaf.EVENTS.last_id
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: False)
+        check("no keys behind them: it says it went round both sides, and stops", any("no keys behind the trash cans" in o
+              and "left side" in o and "right side" in o for o in out) and not blind.beaconing(), str(out))
+        check("... and Gemini hears it", any("no keys behind" in e.get("for_gemini", "") for e in events_since(before)))
+        check("... and a new search can start", blind.EXPLORING["name"] == "" and blind.WANTED["name"] == "")
+        rig.close()
+
+        rig, y, res, out = await behind_run("my keys", say=said)
+        check("Gemini drops 'behind' but the person said it: the same routine, from their words",
+              "behind the trash cans" in res.message and any("from its left side" in o for o in out), f"{res.message} {out}")
+        check("... the same speeds as when Gemini passed it", y.sent == first, f"{len(y.sent)} vs {len(first)} commands")
+        blind.stop_beacon()
+        rig.close()
+
+        rig, y, res, out = await behind_run("my keys behind the trash cans")
+        check("'behind' inside what: the same routine, looking for 'keys'", any("found the keys behind the trash cans" in o for o in out)
+              and "trash" not in y.asked[0], f"{out} asked {y.asked[:3]}")
+        blind.stop_beacon()
+        rig.close()
+
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(-3.0, 0.0), keys=(-3.8, 0.0))
+        check("the trash cans behind Pupper: it turns until it sees them, then the same routine",
+              any("found the keys behind the trash cans" in o for o in out) and any("reached the keys" in o for o in out), str(out))
+        blind.stop_beacon()
+        rig.close()
+    finally:
+        blind.rng = rng
+
+    reset()
+    rig = make_rig()
+    depth()
+    attention.heard(said)
+    used = blind.heard_behind(0.0)
+    res = await call(rig, "find", what="my keys", max_seconds=5)
+    check("words already used for one search don't send the next one behind anything", used == "trash cans"
+          and "behind" not in res.message, res.message)
+    rig.close()
+
+    # Collapse watch: back on the moment the thing is reached, whatever silenced it before.
+    reset()
+    rig = make_rig()
+    rig.ts.vision = DownVision()
+    rig.ts.latest_image.put_nowait(tt._Msg(data=b"\xff\xd8 a jpeg"))
+    y = Yard(rig, "trash cans", (3.0, 0.0), "keys", (3.8, 0.0))
+    cw.WATCHING, cw._stage, cw._task, cw._seen_in_row = False, "", None, 0
+    cw._quiet_until = rig.ts.now() + 300.0  # "I'm okay" a minute ago: quiet for five
+    out_before = len(rig.records)
+    await call(rig, "find", what="my keys", near="behind the trash cans")
+    y.close()
+    check("after the keys are reached, collapse watch is on with no quiet time left", cw.WATCHING and cw._quiet_until == 0.0
+          and any("reached the keys" in o for o in rig.outcomes(out_before)), f"watching {cw.WATCHING}, quiet until {cw._quiet_until}")
+    sent = len(rig.robot.twists())
+    looks = [await cw.look_once(rig.ts) for _ in range(cw.CONFIRM)]
+    for _ in range(20_000):  # let the emergency start and turn toward them
+        await tt._real_sleep(0)
+        if cw._stage == "ask":
+            break
+    turned = [m for _, m in rig.robot.twists()[sent:] if abs(m.angular.z) > 1e-9]
+    check("... someone falling right then starts the emergency, and Pupper turns to them",
+          looks[-1].startswith("someone is down") and bool(turned) and cw._stage,
+          f"{looks}, {len(turned)} turn commands, stage {cw._stage!r}")
+    if cw._task is not None:
+        cw._task.cancel()
+        await asyncio.gather(cw._task, return_exceptions=True)
+    cw.WATCHING, cw._stage, cw._task, cw._quiet_until = True, "", None, 0.0
+    deaf.clear_display()
+    blind.stop_beacon()
+    await rig.ts.immediate_stop()
+    rig.close()
+
+    reset()
+    rig = make_rig()
+    depth()
+    cw.WATCHING, cw._quiet_until = True, rig.ts.now() + 300.0
+    await call(rig, "find", what="my keys", max_seconds=5)
+    check("a plain search that finds nothing also ends with collapse watch on", cw._quiet_until == 0.0, str(cw._quiet_until))
+    quiet = cw._quiet_until = rig.ts.now() + 300.0
+    await blind.find(rig.ts, "standing person", 5)
+    await rig.settle()
+    check("... but go get help's own search leaves collapse watch's quiet time alone", cw._quiet_until == quiet, str(cw._quiet_until))
+    cw._quiet_until = 0.0
+    rig.close()
+
+
 async def declaration_tests() -> None:
     print("Blind mode: what Gemini reads")
     rig = make_rig()
@@ -1074,7 +1304,7 @@ async def declaration_tests() -> None:
 
 
 GROUPS = {"vision": vision_tests, "walk": walk_up_tests, "find": find_tests, "lidar": lidar_watch_tests,
-          "beacon": beacon_tests, "debug": debug_tests, "declarations": declaration_tests}
+          "beacon": beacon_tests, "debug": debug_tests, "behind": behind_tests, "declarations": declaration_tests}
 
 
 def main(groups: list[str]) -> None:

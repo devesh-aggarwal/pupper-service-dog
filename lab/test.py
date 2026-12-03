@@ -6,7 +6,7 @@
     python3 lab/test.py part2      # one part of the lab (part1 ... part7; part6, the spider, is the notebook)
     python3 lab/test.py robot      # the provided robot (should always pass)
     python3 lab/test.py deaf       # deaf mode (lab/deaf_mode.py)
-    python3 lab/test.py blind      # blind mode (lab/blind_mode.py); or one group: blind find (vision, walk, find, beacon, debug, declarations)
+    python3 lab/test.py blind      # blind mode (lab/blind_mode.py); or one group: blind find (vision, walk, find, beacon, debug, behind, declarations)
     python3 lab/test.py collapse   # collapse watch (lab/collapse_watch.py)
     python3 lab/test.py nav        # navigation (lab/nav_agent.py, lab/navigation.py)
     python3 lab/test.py guide      # guide mode (lab/guide_mode.py); or one group: guide lead (lead, overhang, controls)

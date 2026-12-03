@@ -43,7 +43,8 @@ By voice (or text, with `lab/chat.py`):
 - **Blind mode** (`find`, `beacon`): "where is my cup?", "find my keys". Pupper looks, turns a full
   circle, roams the room if it must, walks up to the thing (going around what is in the way), and
   stops in front of it: one beep, three slow pulses in the leash handle, and the thing's name on the
-  screen. "Beep so I can find you" beeps on its own. See [Blind mode](#blind-mode).
+  screen. "Beep so I can find you" beeps on its own. "My keys, I think they're behind the trash cans":
+  Pupper walks up to the trash cans and round them to look behind. See [Blind mode](#blind-mode).
 - **Collapse watch** (`collapse_watch`, `emergency_response`), on from the start: if the camera
   sees someone collapsed on the floor, Pupper walks up to them and asks out loud, "Fall detected! Is
   everything alright? Do you want me to call your emergency contact?", its screen flashing FALL
@@ -427,6 +428,36 @@ alert on the robot, make sure there is a clear circle around Pupper and a hand n
 `lab/blind_mode.py` (the `find` and `beacon` tools), `lab/vision.py` (the senses and the obstacle
 rule), `vision/eyes.py` (the eyes service) and the debug page. For someone who is blind or has
 low vision: Pupper finds a thing, walks up to it, and beeps beside it.
+
+**Finding behind a thing** (`find(what, near="behind the trash cans")`). "Can you help me find my keys? I think they're behind
+the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/blind_mode.py`):
+
+1. Look for the keys, then for the trash cans; neither in view, turn 60 degrees and look again (the usual
+   full circle). The keys in view: the usual walk-up. No trash cans anywhere: the usual search of the room.
+2. Walk up to the trash cans with the usual walk-up, but stop `BEHIND_STANDOFF_M` (0.9 m) in front of them,
+   saying nothing and beeping nothing.
+3. From there, by the odometry (the IMU measures the turns): turn left, walk `BEHIND_SIDE_M` (1.2 m), turn
+   back, walk `BEHIND_PAST_M` (1.9 m) past them, turn to face across their back, and look twice
+   (`BEHIND_LOOKS`). Keys seen: the usual walk-up, and one beep there.
+4. Not seen, or that side not open: walk back to the front the same way, and do the same on the right side.
+   Still nothing: it says it went round and looked, and stops (no roaming).
+
+The left side always comes first. The three distances are for bins about 1.2 m wide and 0.6 m deep; for
+something bigger, change them at the top of `lab/blind_mode.py` and restart the server. Where "behind"
+comes from, in this order: Gemini's `near` argument ("behind", "past", "the other side of" a thing), the same
+words inside `what`, and the person's own
+words as the robot server heard them in the last 20 s (`POST /heard`, `lab/attention.py`), so the routine
+runs even when Gemini calls `find(what="my keys")` and drops the rest. Each sentence is used for one search.
+Like every tool call it needs "Pupper" said in the last 30 s. Tests: `python3 lab/test.py blind behind`.
+
+While Pupper walks round the thing, collapse watch waits (as it does while guiding). The moment a search
+the `find` tool started ends (the thing reached, lost or not found) collapse watch is on again with no quiet time left
+(`collapse_watch.rearm`): also not the five quiet minutes after an earlier "I'm okay", and also if someone
+had turned it off. An emergency already in progress is left alone, and so is go get help's own search.
+
+With `robot/start.sh`'s default (`PUPPER_DEPTH_OBSTACLES=off`) only a thing the detector can name (a person,
+a chair) stops a leg of the routine, so it needs open floor: about 1.2 m clear on each side of the thing's
+middle and about 1 m behind it. Bins against a wall need other distances.
 
 **Finding** (`find(what, max_seconds)`). "Where is my cup?", "find my keys". Cheapest step first:
 look (the object detector's word for a thing it has a class for, else Gemma's yes or no through
