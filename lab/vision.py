@@ -205,6 +205,8 @@ def camera_height_m(robot) -> float:
 # eyes service would stand down for it). No phone posting: everything is as before.
 PHONE: dict = {"time": 0.0, "strips": {}, "ground": None, "fps": None}
 PHONE_FRESH_S = 0.6  # a phone summary older than this isn't used (it posts at 10 Hz)
+PHONE_COVER_ALONE = 0.5  # a strip the phone sees less of than this (a diagonal, the phone upright) counts only together
+#                          with the fisheye's: alone, the part it doesn't see might hold anything (then: closed)
 
 
 def update_phone(strips: list, frame_age_s: float = 0.0, ground: dict | None = None, fps: float | None = None) -> int:
@@ -217,7 +219,8 @@ def update_phone(strips: list, frame_age_s: float = 0.0, ground: dict | None = N
                 continue
             drop = st.get("drop_m")
             clean[name] = {"closest_m": max(0.0, float(st.get("closest_m", 0.0))),
-                           "drop_m": None if drop is None else max(0.0, float(drop))}
+                           "drop_m": None if drop is None else max(0.0, float(drop)),
+                           "cover": max(0.0, min(1.0, float(st.get("cover", 1.0))))}
         except (KeyError, TypeError, ValueError):
             continue
     try:
@@ -259,6 +262,8 @@ def _merged() -> tuple[list[dict] | None, dict[str, float]]:
     out, ages = [], {}
     for n in STRIPS:
         f, p = base.get(n), ph.get(n)
+        if p is not None and f is None and p.get("cover", 1.0) < PHONE_COVER_ALONE:
+            p = None  # the phone sees only part of it, and nothing else looked: closed below
         if p is None:
             out.append(f if f is not None else {"name": n, "closest_m": 0.0, "near_frac": None, "nearness": None})
             ages[n] = fish_age if f is not None else float("inf")

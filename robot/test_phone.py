@@ -21,6 +21,7 @@ import phone_depth as pd  # noqa: E402
 
 PASS = FAIL = 0
 W, H, F = 256, 192, 200.0  # the LiDAR map's size and focal length (about +-33 deg across)
+PW, PH, PF = 192, 256, 185.0  # the phone upright (portrait), as measured on Pupper: 55 deg across, 69 up-down
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -29,11 +30,12 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
 
 
-def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False):
+def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False, size=None):
     """A depth map (z, metres) for a camera `height` up, tilted down `tilt_deg`. walls: (distance ahead, from across,
     to across, top height) boxes standing on the ground; drop: (distance ahead, how far down) a curb down."""
-    v, u = np.mgrid[0:H, 0:W]
-    d = np.stack([(u - W / 2 + 0.5) / F, (v - H / 2 + 0.5) / F, np.ones((H, W))], axis=-1)
+    W_, H_, F_ = size or (W, H, F)
+    v, u = np.mgrid[0:H_, 0:W_]
+    d = np.stack([(u - W_ / 2 + 0.5) / F_, (v - H_ / 2 + 0.5) / F_, np.ones((H_, W_))], axis=-1)
     t = math.radians(tilt_deg)
     up = np.array([0.0, -math.cos(t), -math.sin(t)])
     fwd = np.array([0.0, 0.0, 1.0]) - up[2] * up
@@ -41,7 +43,7 @@ def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False):
     right = np.cross(up, fwd)
     right = right if right[0] > 0 else -right
     du, df, dr = d @ up, d @ fwd, d @ right
-    z = np.full((H, W), np.inf)
+    z = np.full((H_, W_), np.inf)
     with np.errstate(divide="ignore", invalid="ignore"):
         tg = np.where(du < 0, -height / du, np.inf)  # the ground
         if drop is not None:
@@ -120,6 +122,30 @@ def main() -> int:
     check("no returns at all (covered lens, the sun): no ground, no strips (it can't tell what is up)",
           r["ground"] is None and r["strips"] == {}, str(r))
 
+    r = run(tilt_deg=75.0)
+    check("pointed nearly straight down at the floor (held in a hand, 75 deg): no ground ahead (never a wall-like plane)",
+          r["ground"] is None, str(r["ground"]))
+    r = run(walls=[(1.5, -3, 3, 1.9)], tilt_deg=0.0)  # (level, 30 cm up, it sees the floor from 0.63 m)
+    check("level, a wall 1.5 m off filling most of the view: the wall isn't taken for the ground (the floor is)",
+          r["ground"] is not None and r["ground"]["tilt_deg"] < 10 and abs(r["strips"]["center"]["closest_m"] - 1.5) < 0.12,
+          str(r))
+
+    # ---- the phone upright (portrait: 55 deg across), and mounted off Pupper's middle
+    r = pd.strips(scene(height=0.26, tilt_deg=20.0, size=(PW, PH, PF)), PF, PF, PW / 2, PH / 2)
+    s = r["strips"]
+    check("upright: the center strip fully, the diagonals' inner part (about 40%), each with how much it saw",
+          s["center"]["cover"] == 1.0 and 0.3 <= s["center-left"]["cover"] < 0.5 and 0.3 <= s["center-right"]["cover"] < 0.5,
+          str({n: x["cover"] for n, x in s.items()}))
+    r = pd.strips(scene(walls=[(1.0, 0.05, 0.25, 0.5)]), F, F, W / 2, H / 2, mount=(0.0, 0.0, 0.0))
+    seen_mid = r["strips"]["center"]["closest_m"]
+    r = pd.strips(scene(walls=[(1.0, 0.05, 0.25, 0.5)]), F, F, W / 2, H / 2, mount=(-0.12, 0.10, 0.0))
+    check("mounted 12 cm left of the middle and 10 cm ahead: a box 1 m ahead of the phone is 1.1 m ahead of Pupper",
+          abs(r["strips"]["center"]["closest_m"] - (seen_mid + 0.10)) < 0.04, f"{seen_mid} -> {r['strips']['center']}")
+    r = pd.strips(scene(walls=[(1.5, -0.2, 0.2, 0.6)]), F, F, W / 2, H / 2, mount=(0.0, 0.0, 30.0))
+    check("pointing 30 deg right: a box straight ahead of the phone is in Pupper's center-right strip",
+          abs(r["strips"]["center-right"]["closest_m"] - 1.5) < 0.2 and r["strips"].get("center", {}).get("closest_m", 9) >= 4.9,
+          str(r["strips"]))
+
     # ---- the merge (lab/vision.py): each strip takes the nearer; a drop is in the way; unknown is closed
     import vision
 
@@ -147,6 +173,15 @@ def main() -> int:
           f"{vision.freespace_age():.2f}")
     ages = vision.strip_ages()
     check("... each strip has its own age (the closed ones the oldest)", ages["center"] < 0.5 and ages["left"] > 5, str(ages))
+    vision.update_phone([{"name": "center", "closest_m": 3.0, "drop_m": None, "cover": 1.0},
+                         {"name": "center-left", "closest_m": 4.0, "drop_m": None, "cover": 0.42}], frame_age_s=0.05)
+    m = {s["name"]: s for s in (vision.fresh_freespace() or [])}
+    check("upright phone alone (fisheye stale): a diagonal it sees only 42% of is closed (the rest might hold anything)",
+          m["center"]["closest_m"] == 3.0 and m["center-left"]["closest_m"] == 0.0, str(m))
+    fish({"center-left": 1.5})
+    m = {s["name"]: s for s in vision.fresh_freespace()}
+    check("... but with the fisheye's too, the nearer of the two counts", abs(m["center-left"]["closest_m"] - 1.5) < 1e-6, str(m))
+    vision.FREESPACE["time"] = time.time() - 10  # the fisheye stale again
     vision.PHONE["time"] = time.time() - 5  # the phone stopped too
     check("both stale: no depth at all (navigation won't step)", vision.fresh_freespace() is None)
     fish({})

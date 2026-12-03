@@ -38,7 +38,9 @@ import numpy as np
 log = logging.getLogger("phone")
 
 STRIP_SPANS = {"center-left": (-45.0, -15.0), "center": (-15.0, 15.0), "center-right": (15.0, 45.0)}  # lab/vision.py's
-COVER_MIN = 0.5  # a strip is the phone's when at least this much of its bearing span is in the phone's view
+COVER_MIN = 0.3  # a strip is posted when at least this much of its bearing span is in the phone's view (with how
+#                  much: "cover"); lab/vision.py uses one under PHONE_COVER_ALONE only together with the fisheye's
+#                  (upright, the phone sees about +-27 deg: the center strip all, the diagonals' inner 40%)
 OBSTACLE_MIN_M, OBSTACLE_MAX_M = 0.03, 1.9  # above the ground: a 3 cm lip ... a branch at a person's head
 DROP_M = 0.05  # this far below the ground: the ground drops away (a curb down is about 0.1-0.15 m)
 # ... both within SLOPE_FROM_M; farther, each rises by SLOPE_TOL per metre, so a ramp or a cambered path (a 5% ramp
@@ -103,14 +105,19 @@ def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: i
     if n[1] > 0:
         n = -n
     d = -float(n @ c0)
+    if -n[1] < 0.6:  # the refit tipped it past what can be ground (a wall, the phone pointed at the floor)
+        return None
     if not 0.05 <= d <= 1.5:  # the camera's height above it: not a plausible floor
         return None
     return n, d
 
 
-def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: np.ndarray | None = None) -> dict:
-    """navigation's strips as this frame sees them: {name: {"closest_m", "drop_m", "points"}} for each strip the phone
-    covers, and {"ground": {"height_m", "tilt_deg"}} or {"ground": None} (then no strips: it can't tell what is up)."""
+def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: np.ndarray | None = None,
+           mount: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> dict:
+    """navigation's strips as this frame sees them: {name: {"closest_m", "drop_m", "points", "cover"}} for each strip
+    the phone covers, and {"ground": {"height_m", "tilt_deg"}} or {"ground": None} (then no strips: it can't tell
+    what is up). mount: (right_m, forward_m, yaw_deg), where the phone is on Pupper: metres to the right of and ahead
+    of Pupper's middle, and how far it points to the right of straight ahead. Distances and bearings are Pupper's."""
     pts = points(depth, fx, fy, cx, cy, conf)
     g = fit_ground(pts)
     if g is None:
@@ -123,20 +130,25 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
         right = -right
     height = pts @ n + d
     along, across = pts @ fwd, pts @ right
+    right_m, forward_m, yaw_deg = mount  # from the phone to Pupper's middle: turn by the yaw, then shift
+    yaw = math.radians(yaw_deg)
+    along, across = (along * math.cos(yaw) - across * math.sin(yaw) + forward_m,
+                     along * math.sin(yaw) + across * math.cos(yaw) + right_m)
     dist = np.hypot(along, across)
     bearing = np.degrees(np.arctan2(across, along))
     half_fov = math.degrees(math.atan2(max(cx, depth.shape[1] - cx), fx))
+    view = (yaw_deg - half_fov, yaw_deg + half_fov)
     out = {}
     for name, (lo, hi) in STRIP_SPANS.items():
-        span = max(0.0, min(hi, half_fov) - max(lo, -half_fov))
-        if span / (hi - lo) < COVER_MIN:
+        cover = max(0.0, min(hi, view[1]) - max(lo, view[0])) / (hi - lo)
+        if cover < COVER_MIN:
             continue
         inside = (bearing >= lo) & (bearing < hi)
         seen = int(np.sum(inside & (dist <= SEEN_M)))
         slack = SLOPE_TOL * np.maximum(0.0, dist - SLOPE_FROM_M)
         obst = inside & (height >= OBSTACLE_MIN_M + slack) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M)
         drop = inside & (height <= -(DROP_M + slack)) & (dist <= DROP_FAR_M)
-        st = {"points": seen, "closest_m": FAR_M, "drop_m": None}
+        st = {"points": seen, "closest_m": FAR_M, "drop_m": None, "cover": round(cover, 2)}
         if obst.sum() >= MIN_POINTS:
             st["closest_m"] = round(float(np.percentile(dist[obst], 5)), 2)
         if drop.sum() >= MIN_POINTS:
@@ -197,6 +209,15 @@ class Stream:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--robot", default=ROBOT_URL)
+    import os
+
+    env = lambda k, v: float(os.environ.get(k, v))  # noqa: E731  (robot/start.sh passes these through)
+    ap.add_argument("--right-m", type=float, default=env("PUPPER_PHONE_RIGHT_M", 0.0),
+                    help="how far the phone is to the right of Pupper's middle (left: negative), metres")
+    ap.add_argument("--forward-m", type=float, default=env("PUPPER_PHONE_FORWARD_M", 0.0),
+                    help="how far ahead of Pupper's middle, metres")
+    ap.add_argument("--yaw-deg", type=float, default=env("PUPPER_PHONE_YAW_DEG", 0.0),
+                    help="how far it points to the right of straight ahead (left: negative), degrees")
     ap.add_argument("--once", action="store_true", help="print one frame's strips and exit")
     ap.add_argument("--save", metavar="DIR", help="also save a raw frame (depth, confidence, lens) every --save-every s, "
                     "as .npz, to tune the thresholds on real point clouds")
@@ -220,7 +241,7 @@ def main() -> None:
             if f is None:
                 continue
             taken = time.time()
-            res = strips(*f[:1], *f[2:], conf=f[1])
+            res = strips(*f[:1], *f[2:], conf=f[1], mount=(a.right_m, a.forward_m, a.yaw_deg))
             frames += 1
             if a.save and taken - saved_at >= a.save_every:
                 saved_at = taken
@@ -231,8 +252,10 @@ def main() -> None:
                                     conf=f[1] if f[1] is not None else np.zeros(0), lens=np.array(f[2:]),
                                     strips=json.dumps(res))
             if a.once:
-                print(json.dumps(res, indent=1))
-                return
+                print(json.dumps(res, indent=1), flush=True)
+                import os
+
+                os._exit(0)  # (record3d's library crashes tearing a live stream down at a normal exit)
             if taken - last_post < 1.0 / POST_HZ:
                 continue
             last_post = taken

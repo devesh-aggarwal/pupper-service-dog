@@ -526,8 +526,18 @@ iPhone: Record3D with its live streaming (USB) feature; plug the phone into the 
 USB stream in the app. `robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
 log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`; `--save ~/pupper-logs/phone` also
 keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on real point clouds.
-Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down). The phone weighs
-about 200 g: check walking on the stand and slowly before a field test, and give it a bumper.
+**Mounting it.** Upright (portrait) is fine: it then sees about 55 deg across (+-27), so it measures the center strip
+all and the two diagonals' inner 40%; a diagonal it sees only partly counts together with the fisheye's (the
+nearer of the two), and alone (the fisheye's depth too old) it is closed. Sideways (landscape) it sees 69 deg
+across. Tilt it 10-25 deg down (it finds the ground itself; pointed at the floor, steeper than about 50 deg, it
+reports no ground and posts nothing). Off Pupper's middle, tell it where it is: `PUPPER_PHONE_RIGHT_M` (metres to
+the right of the middle; left is negative), `PUPPER_PHONE_FORWARD_M`, and `PUPPER_PHONE_YAW_DEG` if it doesn't
+point straight ahead, e.g. `PUPPER_PHONE_RIGHT_M=-0.08 robot/start.sh`. On the robot (2026-12-02): 15 frames a
+second at 256 x 192, upright, about 0.26 m up and 20 deg down on the first frame.
+
+Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down, upright coverage,
+an off-centre mount, pointed at the floor). The phone weighs about 200 g: check walking on the stand and slowly
+before a field test, and give it a bumper.
 
 **The detector runs on the Hailo-8** (the AI accelerator on the Pi's PCIe slot) when it can:
 YOLOv8s (`/usr/share/hailo-models/yolov8s_h8.hef`, from the Pi's `hailo-all` package) takes about
