@@ -571,11 +571,12 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
                         return done(False, f"I went to the {landmark} and don't see the {name} {rel} it: I"
                                            f" {' and '.join(tried)}. Ask the person where it is from here",
                                     f"I can't see the {name} behind the {landmark}.")
-                    b = bearing_of(hit)
-                    say(f"I see the {name} behind the {landmark}. Let's go.")
-                    nav_agent.HAPTIC.reset()
-                    nav_agent.HAPTIC.sender.cue("go")
-                    return await lead(name, seen_at=b, ask=ask)
+                    # peek_behind has walked the last steps to it too (lead's tracking lost a purse it was beside)
+                    ahead = HANDLE_M + blind.BEHIND_ARRIVE_GAP_M
+                    return done(True, f"arrived at the {name}: it is straight ahead, {steps_words(ahead)} in front of"
+                                      " the person, just past me",
+                                f"We're at the {name}, behind the {landmark}. It's straight ahead,"
+                                f" {steps_words(ahead)} in front of you, just past me.")
                 toward = 0.0  # of two in view now, the one in front of us, where they said
             hit = await search(name, sign, toward, ask=ask)
             if robot.fallen:

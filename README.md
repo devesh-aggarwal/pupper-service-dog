@@ -432,25 +432,33 @@ low vision: Pupper finds a thing, walks up to it, and beeps beside it.
 **Finding behind a thing** (`find(what, near="behind the trash cans")`). "Can you help me find my keys? I think they're behind
 the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/blind_mode.py`):
 
-1. Look for the keys, then for the trash cans; neither in view, turn 60 degrees and look again (the usual
-   full circle). The keys in view: the usual walk-up. No trash cans anywhere: the usual search of the room.
+1. Look for the trash cans; not in view, turn 60 degrees and look again (the usual full circle). Told it is
+   behind them, Pupper goes to them first and takes no other sighting of the keys on the way: on 2026-12-03 the
+   detector took a backpack across the room for the purse. No trash cans after a full circle: the usual search.
 2. Walk up to the trash cans with the usual walk-up, but stop about `BEHIND_STANDOFF_M` (1 m) in front of them,
    saying nothing and beeping nothing. How far their front face then is comes from their last box and, when the
    phone's LiDAR measures, its middle strip (`range_ahead_m`).
 3. From there, by the odometry (the IMU measures the turns): walk at a slight angle (about 35 degrees) to the
    spot beside their front-left corner, `BEHIND_SIDE_M` (0.7 m) to the side of their middle, then along their
-   side. 0.5 m past their front, turn to face across them and look twice (`BEHIND_LOOKS`); not seen, 0.5 m
-   further and look again (`BEHIND_STEPS_M`). Keys seen: the usual walk-up, and one beep there.
-4. Not seen: back the way it came, and the same on the right side. Still nothing: it says where it looked from,
+   side. 0.5 m past their front, turn 60 degrees toward them (`BEHIND_LOOK_TURN_DEG`) to face the space behind
+   them, and stand up to `BEHIND_LOOK_S` (12 s) for a box of the keys there: the detector's, or the eyes'
+   tracker's (Gemma, asked for "keys behind the trash cans"). Not seen, 0.5 m further and look again.
+4. A box counts only if it is behind the thing (`behind_ok`): no more than 30 degrees off toward the front of the
+   room, 70 toward the back, and its base within `BEHIND_NEAR_M` (1.8 m). No box, but Gemma answers yes: the keys
+   are taken to be right behind the middle of the thing.
+5. Seen: Pupper turns to face it and walks the last steps itself (`close_in`), stopping 0.25 m short or at the
+   first thing in its way, which is the keys themselves (or what they lean on). That is arriving: one beep, the
+   leash's pulses, and collapse watch is on again. The generic walk-up is not used here: on the robot it steered
+   by the detector's backpack, and stopped at the purse as "something low in the way".
+6. Not seen: back the way it came, and the same on the right side. Still nothing: it says where it looked from,
    and stops (no roaming).
 
-Something in the way of a leg (the obstacle rule, on every tick): Pupper stands up to `BEHIND_WAIT_S` (12 s) for
-it to move, then gives that side up. A leg stopped beside the thing still ends in a look from there; stopped
-while still in front of it, there is no look (from there the thing hides what is behind it). Starting closer
+Something in the way of a leg (the obstacle rule, on every tick): Pupper stands up to `BEHIND_WAIT_S` (3 s) for
+it to move, then gives that leg up. A leg stopped beside the thing still ends in a look from there (the thing
+looked for is often what stopped it); stopped while still in front of it, there is no look. Starting closer
 than `BEHIND_ANGLE_MIN_M` (0.8 m), or when the angled leg is stopped for 2 s (the thing was nearer than it
-looked), Pupper steps straight out to the side first and then forward. A sighting counts only across the back
-of the thing: one off toward the front of the room is something else. Guide mode walks the same path
-(`peek_behind`) with the person on the handle.
+looked), Pupper steps straight out to the side first and then forward. Guide mode walks the same path
+(`peek_behind`) with the person on the handle, the last steps included.
 
 The left side always comes first. It needs about 1 m of floor beside the thing and 0.5 m behind it; a wall
 1 m behind it is fine. The first version (2026-12-03) stepped 1.2 m to the side at 90 degrees and then 1.9 m
@@ -1105,7 +1113,8 @@ strip has been closed ahead for 1 s (`LANDMARK_HOLD_S`). For "behind", "past", "
 it walks the same fixed path round it as `find` does (`peek_behind` in `lab/blind_mode.py`, see "Finding behind
 a thing"), slowly and saying each step ("Going around the trash cans on the left. Stay with me.", "Turning right
 to look behind the trash cans."): to the spot beside its front-left corner, along its side, and there it turns
-to face across the back of it and looks, asking Gemma for "the chair behind the trash cans" (not just "chair").
+to face the space behind it and looks, asking Gemma for "the chair behind the trash cans" (not just "chair"),
+and walks the last steps to it itself.
 Not there: back, and the same on the right. It only ever looks across the back of the landmark, never around
 the room: a sighting off toward the front of the room (more than `BEHIND_FRONT_DEG`, 25 degrees) is not the
 one. On 2026-12-03 the version before this turned a full circle at the trash can and led the person to a

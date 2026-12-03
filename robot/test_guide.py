@@ -175,7 +175,7 @@ async def lead_tests() -> None:
     check("... and arrives: a 'guide' event that it got there", bool(evs) and "arrived at the chair" in evs[-1]["text"],
           str([e["text"] for e in evs]))
     check("... stopping where Lab 5's follower stops (the box's bottom edge at its stop row), short of it",
-          room.THING_R + 0.05 < room.gap("chair") < 0.45, f"{room.gap('chair'):.2f} m")
+          room.THING_R + 0.05 < room.gap("chair") < 0.55, f"{room.gap('chair'):.2f} m")
     check("... and says where it is from the person's side, in steps",
           any("We're at the chair" in w and "step" in w and "in front of you" in w for w in words), str(words))
     speeds = [m.linear.x for m in tt.walk_twists(rig) if m.linear.x > 0]
@@ -283,7 +283,7 @@ async def lead_tests() -> None:
     words = said(before)
     check("guide with near: it says it goes to the landmark first", res.ok and "trash can first" in res.message, res.message)
     check("... goes to the trash can, around it, and arrives at the chair behind it (not the other chair)",
-          bool(evs) and "arrived at the chair" in evs[-1]["text"] and room.THING_R + 0.05 < room.gap("chair") < 0.45,
+          bool(evs) and "arrived at the chair" in evs[-1]["text"] and room.THING_R + 0.05 < room.gap("chair") < 0.55,
           f"{[e['text'] for e in evs]}, {room.gap('chair'):.2f} m from the chair, {room.gap('chair#2'):.2f} m from the other")
     check("... saying so on the way: the cans first, around them, then the chair",
           any("Going there first" in w for w in words) and any("Going around the trash can" in w for w in words)

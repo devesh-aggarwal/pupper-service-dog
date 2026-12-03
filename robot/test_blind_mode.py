@@ -1073,7 +1073,9 @@ class Yard:
 
     R = 0.35  # the disc's radius: two bins
 
-    def __init__(self, rig: Rig, blocker: str, at: tuple, name: str, thing: tuple, heading: float = 0.0, seen_from=None):
+    def __init__(self, rig: Rig, blocker: str, at: tuple, name: str, thing: tuple, heading: float = 0.0, seen_from=None,
+                 decoy: tuple | None = None):
+        self.decoy = decoy  # another thing the detector calls by the same name, somewhere else in the room
         self.rig, self.x, self.y, self.heading = rig, 0.0, 0.0, heading
         self.things = {blocker: at, name: thing}
         self.blocker, self.name = blocker, name
@@ -1108,7 +1110,8 @@ class Yard:
 
     def exists(self, url, path, payload, timeout=0):
         self.asked.append(payload["name"])
-        return {"found": payload["name"] in self.things and self.visible(payload["name"]), "source": "gemma"}
+        name = payload["name"].split(" behind ")[0]
+        return {"found": name in self.things and self.visible(name), "source": "gemma"}
 
     def publish(self, topic, msg):
         self._publish(topic, msg)
@@ -1123,13 +1126,23 @@ class Yard:
         self.nearest = min(self.nearest, math.hypot(self.x - self.things[self.blocker][0], self.y - self.things[self.blocker][1]))
         self.held += cw._quiet_until > self.rig.ts.now()
         depth()
-        wanted = blind.WANTED["name"]
+        if self.decoy:  # the detector boxes it whenever it is in the camera's view
+            b = (self.heading - math.degrees(math.atan2(self.decoy[1] - self.y, self.decoy[0] - self.x)) + 180.0) % 360.0 - 180.0
+            d = math.hypot(self.decoy[0] - self.x, self.decoy[1] - self.y)
+            if abs(b) <= 80.0:
+                h = min(0.95, 0.3 / d)
+                u, v = frame_point(b, floor_lat(d))
+                see((self.name, box(u, h * 0.6, h, min(0.99, v))))
+            else:
+                see()
+        asked = blind.WANTED["name"]
+        wanted = asked.split(" behind ")[0]  # the tracker is asked for "keys behind the trash cans"
         if wanted in self.things and self.visible(wanted):
             b, d = self.bearing_to(wanted)
             d = max(0.05, d - self.R) if wanted == self.blocker else d  # its near face is what stands on the floor
             h = min(0.95, 0.2 / d)
             u, v = frame_point(b, floor_lat(d))
-            blind.update_target(wanted, box(u, h * 0.6, h, min(0.99, v)), 0.8, "eyes")
+            blind.update_target(asked, box(u, h * 0.6, h, min(0.99, v)), 0.8, "eyes")
 
     def close(self) -> None:
         self.rig.robot.publish = self._publish
@@ -1204,6 +1217,17 @@ async def behind_tests() -> None:
         blind.stop_beacon()
         rig.close()
 
+        # 2026-12-03 on the robot: from beside the bin the detector boxed a backpack across the room as the purse, and
+        # the walk-up went to it. Only a box right behind the thing counts, and Pupper walks the last steps itself.
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", decoy=(1.0, -3.0))
+        k = y.bearing_to("keys")
+        check("another 'keys' the detector sees across the room: not that one; it ends at the keys behind the trash cans",
+              any("reached the keys" in o for o in out) and k[1] <= 0.5 and math.hypot(y.x - 1.0, y.y + 3.0) > 2.0,
+              f"{out}, keys {k[1]:.2f} m, the other {math.hypot(y.x - 1.0, y.y + 3.0):.2f} m")
+        see()
+        blind.stop_beacon()
+        rig.close()
+
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(0.85, 0.0), keys=(1.65, 0.0))
         k = y.bearing_to("keys")
         check("starting right in front of the trash cans (0.5 m): out to the side first, then along them, and it finds the keys",
@@ -1233,7 +1257,7 @@ async def behind_tests() -> None:
 
         rig, y, res, out = await behind_run("my keys behind the trash cans")
         check("'behind' inside what: the same routine, looking for 'keys'", any("found the keys behind the trash cans" in o for o in out)
-              and "trash" not in y.asked[0], f"{out} asked {y.asked[:3]}")
+              and set(y.asked) <= {"trash cans", "keys", "keys behind the trash cans"}, f"{out} asked {y.asked[:3]}")
         blind.stop_beacon()
         rig.close()
 
