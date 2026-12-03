@@ -234,12 +234,12 @@ def phone_fresh() -> bool:
 
 def strip_metres(st: dict) -> float:
     """How far a strip is open, metres (inf: nothing seen in it), the way blind_mode.sector_ranges reads it."""
-    import math
+    from fisheye_geom import FAR_M, floor_m
 
     n = st.get("nearness")
-    if n is not None:
-        lat = n * 180.0 - 90.0
-        return float("inf") if lat < 1.0 else 0.22 / math.tan(math.radians(lat))
+    if n is not None:  # Lab 5's row of the nearest base -> metres (the measured camera: fisheye_geom.floor_m)
+        d = floor_m(n)
+        return float("inf") if d >= FAR_M else d
     if st.get("closest_m") is not None:
         return st["closest_m"]
     if st.get("near_frac") is not None and st["near_frac"] >= NEAR_FRAC_BLOCK:

@@ -4,7 +4,7 @@
 #   ~/pupper-service-dog/robot/demo.sh
 # The whole run is kept in ~/pupper-logs/run-<time>/ (copied every 10 s, so a dead battery loses at most 10 s):
 #   checks.log   the checks below            start.log   this screen
-#   server.log, eyes.log, robot.log, kiosk.log, chromium.log   each part's own log
+#   server.log, eyes.log, robot.log, kiosk.log, chromium.log, phone.log   each part's own log
 #   diag.log     CPU, temperature, battery, power throttling and walking-policy timing, once a second
 #   nav-*.jsonl  what guide mode, navigation and the fall watch decided: a line a second while moving
 #   frames/      camera frames with the detector's boxes on them (480 px, about 20 KB), named by time and moment
@@ -32,6 +32,12 @@ checks() {
     echo "  leash: putting its firmware on (leash/deploy.py)"
     python3 leash/deploy.py && sleep 2 && python3 lab/haptic_leash.py ping || echo "  leash: not working, starting without it"
   }
+  # The iPhone's LiDAR is optional: with or without it. Only over its USB cable (Record3D's USB stream).
+  if [ "${PUPPER_PHONE:-on}" = "on" ] && "$HOME/.venvs/phone/bin/python" -c "import record3d" 2>/dev/null; then
+    echo "  ok  phone LiDAR driver: plug the iPhone in and start Record3D's USB stream, any time (or run without it)"
+  else
+    echo "  phone LiDAR: off (PUPPER_PHONE=off or no ~/.venvs/phone with record3d): the fisheye's depth only"
+  fi
   return $bad
 }
 # A fresh start every time, the robot stack too: start.sh reuses a running stack, and then the legs skip the
@@ -47,6 +53,10 @@ checks 2>&1 | tee -a "$PUPPER_RUN_DIR/checks.log"
 tail -n 0 -F --pid=$$ /tmp/gemini-pupper/eyes.log 2>/dev/null | awk '/WARNING|ERROR|\[error\]|Traceback/ {
   m = $0; sub(/^[0-9-]+ [0-9:,]+ /, "", m)
   if (!(m in seen) || systime() - seen[m] >= 60) { print "EYES " m; fflush(); seen[m] = systime() } }' &
+# The phone's too, and when it connects or drops (it may be plugged in or out during the demo).
+tail -n 0 -F --pid=$$ /tmp/gemini-pupper/phone.log 2>/dev/null | awk '/WARNING|ERROR|Traceback|connected|stopped/ {
+  m = $0; sub(/^[0-9-]+ [0-9:,]+ (phone )?/, "", m)
+  if (!(m in seen) || systime() - seen[m] >= 60) { print "PHONE " m; fflush(); seen[m] = systime() } }' &
 
 # Homing (the robot stack's start-up): each joint turns until it meets its stop. A leg that can't turn (pinned under
 # Pupper) counts as homed where it is, with a wrong zero, and then pushes hard: 2026-12-02 the front legs homed in
