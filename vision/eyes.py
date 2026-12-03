@@ -939,6 +939,10 @@ class RobotLink:
                                                         "circle": [cx, cy, r, r * self.aspect],
                                                         "frame_age_s": round(frame_age_s, 2), "source": source}) or {}
 
+    def post_surface(self, strips: list[dict], frame_age_s: float = 0.0) -> None:
+        """The segmenter's strips without depth (the phone's LiDAR is the depth sense meanwhile)."""
+        self._json("POST", "/vision/surface", {"strips": strips, "frame_age_s": round(frame_age_s, 2)})
+
     def wanted(self) -> str | None:
         return ((self._json("GET", "/vision/wanted") or {}).get("name")) or None
 
@@ -1101,6 +1105,10 @@ class Eyes:
         self.cam_height_m = CAM_HEIGHT_STANDING_M  # the robot says which (standing or lying) with each reply
         self.surface_last: tuple[float, dict] | None = None  # (frame taken, strips) of the segmenter's last answer
         self.rates = {"camera": Rate(), "detect": Rate(), "depth": Rate(), "surface": Rate()}
+        # The phone's LiDAR measuring depth (the robot's status says so): the depth model stands down, freeing about a
+        # core of the Pi's CPU, and the segmenter posts on its own (POST /vision/surface). It comes back the moment
+        # the phone stops posting (vision.PHONE_FRESH_S), since unknown is never open.
+        self.phone_live = False
         self.stats = {"frames": 0, "frame_ms": 0.0, "detect_ms": 0.0, "depth_ms": 0.0, "gemma_ms": 0.0, "surface_ms": 0.0}
 
     def health_stats(self) -> dict:
@@ -1139,6 +1147,7 @@ class Eyes:
                 status = self.robot.status(self.source)
                 period = next_period(status, self.detect_hz)
                 self.state = "standby" if period is None else ("full" if status.get("attention") else "idle")
+                self.phone_live = bool(status.get("phone_live"))
                 if period is None:  # another eyes service is posting: nothing to add, keep cool
                     self.nap(STANDBY_S)
                     continue
@@ -1203,6 +1212,7 @@ class Eyes:
         if not self.depth:  # (the segmenter rides on the depth posts: strips without depth would read "all open")
             return
         done = 0  # the last frame depth ran on
+        paused = False  # standing down for the phone's LiDAR
         while not self.stop.is_set():
             with self.new_frame:
                 while not self.stop.is_set() and (self.frame is None or self.frame.seq == done):
@@ -1212,8 +1222,25 @@ class Eyes:
                 break
             done = f.seq
             t0 = time.time()
+            if self.phone_live != paused:
+                paused = self.phone_live
+                log.info("depth: %s", "the phone's LiDAR is measuring; the depth model stands down" if paused
+                         else "the depth model is back (no phone LiDAR)")
+            if paused:
+                if self.surface:
+                    self.surface_post(f)
+                elif self.robot:  # no segmenter: an empty post still says the eyes are running (vision.eyes_alive)
+                    self.robot.post_surface([], frame_age_s=time.time() - f.taken)
+                self.nap(t0 + 1.0 / self.surface_hz - time.time())
+                continue
             self.depth_frame(f)
             self.nap(t0 + 1.0 / self.hz - time.time())
+
+    def surface_post(self, f: Frame) -> None:
+        """The segmenter on its own, while the phone measures depth: its strips, with no depth in them."""
+        surf = self.surface_once(f)
+        if surf and self.robot:
+            self.robot.post_surface([{"name": n, **v} for n, v in surf.items()], frame_age_s=time.time() - f.taken)
 
     def depth_frame(self, f: Frame) -> None:
         try:
@@ -1280,7 +1307,8 @@ class Eyes:
                 break
             done = f.seq
             t0 = time.time()
-            self.surface_once(f)
+            if not self.phone_live:  # (with the phone measuring, the depth loop runs the segmenter and posts it)
+                self.surface_once(f)
             self.nap(t0 + 1.0 / self.surface_hz - time.time())
 
     # ---- Gemma loop: track the wanted thing, else describe now and then

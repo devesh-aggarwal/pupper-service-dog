@@ -67,6 +67,8 @@ PROCESS_HZ = 5.0  # frames worked on per second at most (the phone sends 15-60):
 STEP = 2  # the depth map is worked on at every STEP-th pixel each way (256 x 192 -> 128 x 96): plenty for 3 cm
 NICE = 10  # the same low priority as the fisheye's eyes service, so neither can starve the other
 ONCE_FRAMES = 20  # --once: frames to learn the body mask from before it answers
+STALL_S = 3.0  # no frame for this long counts as the stream stopped too (the library doesn't always say)
+RESTART_WAIT_S = 2.0  # then, after this pause, the driver starts again as a new process (restart())
 ROBOT_URL = "http://localhost:8000"
 
 
@@ -332,6 +334,12 @@ class Stream:
         return depth, (conf if conf.size else None), k.fx * sx, k.fy * sy, k.tx * sx, k.ty * sy
 
 
+def restart() -> None:
+    """Start this driver afresh, as a new process. On 2026-12-02 a stream that stopped never came back to a new
+    Record3DStream made in the same process (connected, no frames, the app still "waiting for connection")."""
+    os.execv(sys.executable, [sys.executable, "-u", *sys.argv])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--robot", default=ROBOT_URL)
@@ -371,11 +379,16 @@ def main() -> None:
         last_post, frames, t0, saved_at, worked_at = 0.0, 0, time.time(), 0.0, 0.0
         body = BodyMask(a.mask_bottom)
         said_at = 0.0
+        last_frame = time.time()
+        why = "the app ended it"
         while not stream.stopped.is_set():
             f = stream.frame()
             if f is None:
+                if time.time() - last_frame > STALL_S:
+                    why = f"no frame for {STALL_S:g} s"
+                    break
                 continue
-            taken = time.time()
+            taken = last_frame = time.time()
             frames += 1
             if not a.once and taken - worked_at < 1.0 / PROCESS_HZ:
                 continue  # the phone sends 15-60 a second: work on the newest at PROCESS_HZ, skip the rest
@@ -413,7 +426,10 @@ def main() -> None:
                 post(a.robot + "/vision/phone", payload)
             except Exception as e:  # the server restarting: keep going
                 log.debug("post failed: %s", e)
-        log.info("the iPhone stream stopped; waiting for it again")
+        log.info("the iPhone stream stopped (%s, after %d frames); starting the driver afresh in %g s", why, frames,
+                 RESTART_WAIT_S)
+        time.sleep(RESTART_WAIT_S)
+        restart()
 
 
 if __name__ == "__main__":

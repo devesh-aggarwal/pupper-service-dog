@@ -58,7 +58,14 @@ class FakeRobot:
         return self.image
 
     def status(self, source: str) -> dict:
-        return {"attention": self.attention, "others_posting": self.others}
+        return {"attention": self.attention, "others_posting": self.others, "phone_live": self.phone_live}
+
+    phone_live = False
+    surface_posts: list = []
+
+    def post_surface(self, strips, frame_age_s=0.0) -> None:
+        with self.lock:
+            self.surface_posts.append((time.time(), frame_age_s, [dict(s) for s in strips]))
 
     def post_detections(self, dets, size, frame_age_s=0.0) -> None:
         with self.lock:
@@ -204,6 +211,30 @@ def main() -> int:
     n_d, n_s = len(robot.freespace), cpu.surface.calls
     check("... it runs after every 2nd depth frame instead, in the depth loop", n_d >= 4 and abs(n_s - n_d // 2) <= 1,
           f"{n_d} depth posts, {n_s} segmenter runs")
+
+    # ---- 2b. the phone's LiDAR measuring: the depth model stands down (about a core of the Pi's CPU back), the
+    # segmenter posts on its own; the phone stopping brings the depth model straight back
+    robot = FakeRobot()
+    robot.phone_live, robot.surface_posts = True, []
+    calls = {"n": 0}
+    model = FakeDepth(ms=100)
+    real_closeness = model.closeness
+    model.closeness = lambda im: calls.__setitem__("n", calls["n"] + 1) or real_closeness(im)
+    ph = make(robot, depth=model, surface=FakeSurface(ms=20), hz=10.0, surface_hz=4.0)
+    run(ph, 1.5)
+    check("the phone measuring: the fisheye's depth model doesn't run, and posts no depth",
+          calls["n"] == 0 and not robot.freespace, f"{calls['n']} depth runs, {len(robot.freespace)} posts")
+    check("... the segmenter posts its strips on its own (the grass rule still has them)",
+          len(robot.surface_posts) >= 3 and all("grass_frac" in st for st in robot.surface_posts[-1][2]),
+          f"{len(robot.surface_posts)} surface posts")
+    robot = FakeRobot()
+    robot.phone_live = True
+    back = make(robot, depth=FakeDepth(ms=50), surface=FakeSurface(ms=10), hz=10.0)
+    threading.Timer(0.6, lambda: setattr(robot, "phone_live", False)).start()
+    run(back, 1.8)
+    first = min((t for t, _, _ in robot.freespace), default=None)
+    check("the phone stopping: the depth model is back within a moment", first is not None and len(robot.freespace) >= 4,
+          f"{len(robot.freespace)} depth posts")
     from PIL import Image
 
     img = Image.new("RGB", (56, 56), (120, 120, 120))
