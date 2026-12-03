@@ -38,8 +38,11 @@ class GuideRoom(tb.Room):
     SEE_M = 4.0  # the detector sees across this small room
     R = {"dining table": 0.5, "potted plant": 0.2}  # how far its edge is from its middle
 
-    def __init__(self, *args, open_under=(), **kw):
+    def __init__(self, *args, open_under=(), unnamed=(), pointed="", metric=False, **kw):
+        self.metric = metric  # depth in metres, as the eyes service on the robot posts it (else Lab 5's rows)
         self.open_under = set(open_under)
+        self.unnamed = set(unnamed)  # things only the depth sense sees: the detector has no name for them (a trash can)
+        self.pointed = pointed  # the eyes' fix on this thing too (preferred): from afar only a point, no bottom edge
         self.trail: list[tuple[float, float]] = []
         super().__init__(*args, **kw)
         self.trail.append((self.x, self.y))
@@ -61,11 +64,17 @@ class GuideRoom(tb.Room):
                 ts.append((-b - math.sqrt(disc)) / 2)
         return min(ts) if ts else 9.0
 
+    def strips(self) -> dict:
+        if not self.metric:
+            return super().strips()
+        return {n.replace("-", "_"): round(min(self.ray(b0 + (b1 - b0) * k / 4) for k in range(5)), 2)
+                for n, b0, b1 in zip(vision.STRIPS, self.EDGES[:-1], self.EDGES[1:])}
+
     def sense(self) -> None:
         tb.depth(**self.strips())
         dets = []
         for name in self.things:
-            if self.visible(name):
+            if self.visible(name) and name not in self.unnamed:
                 b, d = self.bearing_to(name)
                 hgt = min(0.95, 0.2 / max(d, 0.05))
                 u, v = tb.frame_point(b, tb.floor_lat(d))
@@ -76,6 +85,8 @@ class GuideRoom(tb.Room):
                     dets.append((name, [u0, min(0.99, v) - hgt, u1 - u0, hgt]))
                     continue
                 dets.append((name, tb.box(u, hgt * 0.6, hgt, min(0.99, v))))
+                if name == self.pointed:
+                    blind.update_target(name, dets[-1][1], source="eyes", bottom_known=d <= 1.6)
         if dets:
             tb.see(*dets)
         else:
@@ -141,10 +152,10 @@ async def lead_tests() -> None:
           and "stop" in res.message, res.message)
     check("... and arrives: a 'guide' event that it got there", bool(evs) and "arrived at the chair" in evs[-1]["text"],
           str([e["text"] for e in evs]))
-    check(f"... stopping about {guide.ARRIVE_M} m short of it, with the person behind",
-          0.3 <= room.gap("chair") <= 0.75, f"{room.gap('chair'):.2f} m")
+    check("... stopping where Lab 5's follower stops (the box's bottom edge at its stop row), short of it",
+          room.THING_R + 0.05 < room.gap("chair") < 0.45, f"{room.gap('chair'):.2f} m")
     check("... and says where it is from the person's side, in steps",
-          any("We're at the chair" in w and "steps in front of you" in w for w in words), str(words))
+          any("We're at the chair" in w and "step" in w and "in front of you" in w for w in words), str(words))
     speeds = [m.linear.x for m in tt.walk_twists(rig) if m.linear.x > 0]
     check(f"... never faster than {max(guide.SPEED_LEVELS)} m/s",
           bool(speeds) and max(speeds) <= max(guide.SPEED_LEVELS) + 1e-9, f"max {max(speeds or [0]):.2f}")
@@ -163,6 +174,27 @@ async def lead_tests() -> None:
     check(f"... turning slowly (at most {guide.TURN_DEG_S:g} deg/s) so the person can turn with it",
           bool(turning) and max(math.degrees(t) for t in turning) <= guide.TURN_DEG_S + 1e-6,
           f"max {max(math.degrees(t) for t in turning or [0]):.0f} deg/s")
+
+    # The demo's room (2026-12-02): trash cans just right of the way, which the detector has no name for, and the
+    # chair beyond them, which the eyes only point at from afar (no bottom edge: the depth strip there is the cans).
+    rig = fresh_rig()
+    room = GuideRoom(rig, 6.0, 4.0, 0.6, 2.0, 0.0, {"chair": (4.4, 2.0), "trash can": (2.4, 2.2)},
+                     unnamed={"trash can"}, pointed="chair", metric=True)
+    before, buzzed = deaf.EVENTS.last_id, len(guide.nav_agent.HAPTIC.sender.history)
+    await tb.call(rig, "guide", what="the chair")
+    room.close()
+    evs = guide_events(before)
+    words = said(before)
+    cues = guide.nav_agent.HAPTIC.sender.history[buzzed:]
+    check("trash cans in the way, the chair only pointed at from afar: it never 'arrives' at the cans, it goes"
+          " around them and arrives at the chair", bool(evs) and "arrived" in evs[-1]["text"]
+          and room.THING_R + 0.05 < room.gap("chair") < 0.45
+          and room.clearance("trash can", room.person_path(), PERSON_HALF_W) > 0,
+          f"{[e['text'] for e in evs]}, {room.gap('chair'):.2f} m from the chair")
+    check("... telling the person on the way: something in the way, which way round, and how far to go",
+          any("in the way" in w for w in words) and any("Keep going" in w for w in words), str(words))
+    check("... and the leash: GO as they set off, ARRIVED at the chair", cues[:1] == ["go"] and cues[-1:] == ["arrived"],
+          str(cues))
 
     rig = fresh_rig()
     room = GuideRoom(rig, 5.0, 4.0, 2.5, 2.0, 0.0, {"bottle": (4.5, 3.8)})
@@ -254,7 +286,13 @@ async def control_tests() -> None:
     check("refuses an empty destination, with an example", not res.ok and "guide(what=" in res.message,
           res.message)
     names = [d["name"] for d in tools.declarations(rig.ts)]
-    check("Gemini gets guide and guiding", "guide" in names and "guiding" in names, str(names))
+    res = await tb.call(rig, "leash", cue="go")
+    check("leash: with the leash turned off (the tests), it says nothing buzzed, and records the cue",
+          not res.ok and "off" in res.message and guide.nav_agent.HAPTIC.sender.history[-1:] == ["go"], res.message)
+    res = await tb.call(rig, "leash", cue="wiggle")
+    check("... and an unknown buzz is refused, with the choices", not res.ok and "arrived" in res.message, res.message)
+    check("Gemini gets guide, guiding and leash", "guide" in names and "guiding" in names and "leash" in names,
+          str(names))
 
 
 GROUPS = {"lead": lead_tests, "overhang": overhang_tests, "controls": control_tests}

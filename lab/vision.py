@@ -46,8 +46,8 @@ RIGHT = {"center-right", "right"}
 AHEAD_DEG = 45.0
 FREESPACE_FRESH_S = 2.5  # a depth summary older than this (counting from its frame) is not trusted
 STOP_M = 0.45  # metric posts only: nothing closer than this in the direction of a move
-CAM_HEIGHT_STANDING_M = 0.22  # the camera's height, lying and standing, for the eyes service's
-CAM_HEIGHT_LYING_M = 0.12  # rough metres (not measured; the rules use Lab 5's rows)
+CAM_HEIGHT_STANDING_M = 0.22  # the camera's height, lying and standing, for the eyes service's ground bands (the
+CAM_HEIGHT_LYING_M = 0.12  # grass rule was tuned in the field with these; the measured height is fisheye_geom.CAM_HEIGHT_M)
 # Lab 5's row of a thing's base (0.5 is the horizon, fisheye_geom.STOP_NEARNESS 0.794 is where the
 # Lab 5 follower stops at a person's feet): a base at BLOCK_NEARNESS or lower in the image is in the
 # way. Measured on the robot: a backpack at its feet 0.71, a cable hanging in front 0.74, chairs a metre off 0.54.

@@ -55,7 +55,7 @@ fi
 # --- 2b. blind mode's eyes service (vision/eyes.py): the depth model and the object detector
 if ! python3 -c "import onnxruntime, mediapipe, numpy, PIL" 2>/dev/null; then
   echo "installing the eyes service's Python packages (blind mode: depth + detector)..."
-  python3 -m pip install --user --break-system-packages -q -r "$HERE/vision/requirements.txt" mediapipe \
+  python3 -m pip install --user --break-system-packages -q -r "$HERE/vision/requirements.txt" mediapipe "numpy<2" \
     || echo "WARNING: eyes packages failed to install; find will only turn, not walk"
 fi
 

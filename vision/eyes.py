@@ -188,7 +188,7 @@ FLAT_RATIO = 0.88  # a row whose closeness is at least this fraction of the row 
 RUN_STEP = 0.06  # of the crop height (about 11 degrees of elevation)
 MIN_RUN = 0.02  # of the crop height: shorter flat runs are noise
 FAR_FRACTION = 0.1  # rows whose closeness (above the map's floor value) is under this fraction of the band's max are "far", never a surface
-CAM_HEIGHT_STANDING_M = 0.22  # the camera's height above the floor; the robot sends the one for its state
+CAM_HEIGHT_STANDING_M = 0.22  # the ground bands' camera height (the grass rule was tuned with it; measured: fisheye_geom.CAM_HEIGHT_M); the robot sends the one for its state
 CAM_HEIGHT_LYING_M = 0.12
 
 
@@ -272,6 +272,10 @@ def freespace_from_closeness(closeness: np.ndarray, metric_depth: np.ndarray | N
             v = (y0c + (deg / 180.0 + 0.5) * side) / size[1]
             n = fisheye_geom.nearness(u, v, size[0], size[1])
             st["nearness"] = None if n is None else round(n, 3)
+            if n is not None:  # metres from that row and the camera's measured horizon: the crop's middle row is
+                # not the horizon (find_circle's disc sits tens of pixels off it, more under ceiling lights)
+                up = fisheye_geom.CAM_HEIGHT_M if cam_height_m >= CAM_HEIGHT_STANDING_M else cam_height_m  # standing: as measured
+                st["closest_m"] = round(min(9.99, fisheye_geom.floor_m(n, up)), 2)
         out.append(st)
     return out
 
