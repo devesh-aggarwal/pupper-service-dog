@@ -1174,7 +1174,9 @@ class Eyes:
                     with self.new_frame:
                         self.frame = frame
                         self.new_frame.notify_all()
-                    if not self.depth and self.robot and taken - wanted_at >= 1.0:  # (else the depth posts' replies carry it)
+                    # (else the depth posts' replies carry it; not while the phone measures: the depth loop stands down,
+                    # and on 2026-12-03 Gemma never heard guide's 'trash cans', so it never tracked them)
+                    if (not self.depth or self.phone_live) and self.robot and taken - wanted_at >= 1.0:
                         wanted_at = taken
                         self.wanted = self.robot.wanted()
                     if self.detector:

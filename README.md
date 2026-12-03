@@ -567,7 +567,7 @@ row by 1.5x, and a plane is the ground only with 15% of the points on it.
 CPU, and over 2.5 s old is never trusted) stands down while the phone posts (`GET /vision` says `phone_live`), which
 gives the Pi back about a core; it comes straight back when the phone stops (its readings over 0.6 s old). The
 fisheye camera, the detector and the grass segmenter keep running: the segmenter posts its strips on its own
-(`POST /vision/surface`) and they ride on the phone's, so the grass rule still applies. The two sides (+-60 deg) are
+(`POST /vision/surface`) and they ride on the phone's, so the grass rule still applies. With no depth posts to carry it, the eyes ask `GET /vision/wanted` once a second, so Gemma still tracks what `find` and `guide` want. The two sides (+-60 deg) are
 then **unknown**: still closed (never walked into), but navigation and `guide` turn in place to look at one when
 nothing they have seen is open, and beside an open diagonal they leave room for the body (a step toward 30 deg turns
 Pupper that way, so the phone sees the side before the body gets there). On 2026-12-03 `guide` refused a gap between
@@ -956,6 +956,18 @@ their frame). It stops 0.5 m short of it (`ARRIVE_M`; the person is about 0.8 m 
 where it is from the person's side: "We're at the chair. It's straight ahead, about 2 steps in front of you,
 just past me." The cues are said at once in the web app's own voice (navigation's `nav_say` events);
 Gemini doesn't repeat them.
+
+**Told where it is.** "Take me to the chair behind the trash cans": Gemini passes `near="behind the trash
+cans"` (or `guide` reads it from `what` itself), and Pupper trusts the person, even when it can't see the thing
+or another one is in view. It finds the landmark (the detector, else Gemma), leads there ("I see the trash
+cans, straight ahead. Going there first, then to the chair behind it."), and is there when the landmark's own
+strip has been closed ahead for 1 s (`LANDMARK_HOLD_S`). For "behind", "past", "beyond" or "the other side of"
+it goes around: turns 75 degrees to the side that is open at least 0.8 m (right first), walks up to 1 m past it
+(stopping at anything within 0.5 m), turns back 105 degrees to face the space behind it (`AROUND_*`). Then it looks for the thing there, sweeping from that side, asking Gemma for
+"the chair behind the trash cans" (not just "chair"); of two the detector sees it takes the one ahead, and while leading it keeps to the one it set off toward (by score, two chairs swap
+places). For "next to", "by", "near" and the like it looks from the landmark without going around.
+A gap in the depth sense (the phone losing the floor) is waited out, standing, or turning in place toward the
+thing when it is off to one side; only 20 s without depth (`NO_DEPTH_S`) stops it.
 
 **Room for the person.** The local planner is navigation's (`nav_agent.choose_heading`), asked for more room:
 a direction must be open 1.2 m with 0.8 m in its neighbours (`CLEAR_M`, `SIDE_M`; a robot alone needs 1.0 and

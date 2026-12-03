@@ -38,7 +38,11 @@ class GuideRoom(tb.Room):
     SEE_M = 4.0  # the detector sees across this small room
     R = {"dining table": 0.5, "potted plant": 0.2}  # how far its edge is from its middle
 
-    def __init__(self, *args, open_under=(), unnamed=(), pointed="", metric=False, **kw):
+    def __init__(self, *args, open_under=(), unnamed=(), pointed="", metric=False, hides=(), sizes=None, gap_from=None,
+                 gap_s=0.0, **kw):
+        self.gap_from, self.gap_s, self.gap_at = gap_from, gap_s, None  # the depth sense drops out for gap_s past x=gap_from
+        self.R = {**type(self).R, **dict(sizes or {})}
+        self.hides = set(hides)  # things the detector can't see past (a trash can hides the chair behind it)
         self.metric = metric  # depth in metres, as the eyes service on the robot posts it (else Lab 5's rows)
         self.open_under = set(open_under)
         self.unnamed = set(unnamed)  # things only the depth sense sees: the detector has no name for them (a trash can)
@@ -64,6 +68,18 @@ class GuideRoom(tb.Room):
                 ts.append((-b - math.sqrt(disc)) / 2)
         return min(ts) if ts else 9.0
 
+    def visible(self, name: str) -> bool:
+        """Room's, and not hidden behind one of the things in hides."""
+        if not super().visible(name):
+            return False
+        b, d = self.bearing_to(name)
+        for o in self.hides - {name}:
+            ob, od = self.bearing_to(o)
+            off = abs((ob - b + 180.0) % 360.0 - 180.0)
+            if od < d and off < 90.0 and od * math.sin(math.radians(off)) < self.R.get(o, self.THING_R) + 0.05:
+                return False
+        return True
+
     def strips(self) -> dict:
         if not self.metric:
             return super().strips()
@@ -71,22 +87,28 @@ class GuideRoom(tb.Room):
                 for n, b0, b1 in zip(vision.STRIPS, self.EDGES[:-1], self.EDGES[1:])}
 
     def sense(self) -> None:
-        tb.depth(**self.strips())
+        if self.gap_from is not None and self.gap_at is None and self.x >= self.gap_from:
+            self.gap_at = self.ticks
+        if self.gap_at is None or self.ticks >= self.gap_at + self.gap_s * tt.LLM_CMD_RATE:
+            tb.depth(**self.strips())
         dets = []
-        for name in self.things:
-            if self.visible(name) and name not in self.unnamed:
-                b, d = self.bearing_to(name)
-                hgt = min(0.95, 0.2 / max(d, 0.05))
-                u, v = tb.frame_point(b, tb.floor_lat(d))
-                if name in self.R:  # as wide as it really looks from here: its edges' bearings
-                    half = math.degrees(math.atan2(self.R[name], max(d, self.R[name] + 0.01)))
-                    u0, _ = tb.frame_point(b - half, tb.floor_lat(d))
-                    u1, _ = tb.frame_point(b + half, tb.floor_lat(d))
-                    dets.append((name, [u0, min(0.99, v) - hgt, u1 - u0, hgt]))
-                    continue
-                dets.append((name, tb.box(u, hgt * 0.6, hgt, min(0.99, v))))
-                if name == self.pointed:
-                    blind.update_target(name, dets[-1][1], source="eyes", bottom_known=d <= 1.6)
+        for name in self.things:  # "chair#2": a second chair
+            if not self.visible(name):
+                continue
+            b, d = self.bearing_to(name)
+            hgt = min(0.95, 0.2 / max(d, 0.05))
+            u, v = tb.frame_point(b, tb.floor_lat(d))
+            if name in self.R:  # as wide as it really looks from here: its edges' bearings
+                half = math.degrees(math.atan2(self.R[name], max(d, self.R[name] + 0.01)))
+                u0, _ = tb.frame_point(b - half, tb.floor_lat(d))
+                u1, _ = tb.frame_point(b + half, tb.floor_lat(d))
+                bx = [u0, min(0.99, v) - hgt, u1 - u0, hgt]
+            else:
+                bx = tb.box(u, hgt * 0.6, hgt, min(0.99, v))
+            if name not in self.unnamed:
+                dets.append((name.split("#")[0], bx))
+            if name == self.pointed:  # the eyes' fix (Gemma's), the detector's name for it or not
+                blind.update_target(name, bx, source="eyes", bottom_known=d <= 1.6)
         if dets:
             tb.see(*dets)
         else:
@@ -235,6 +257,60 @@ async def lead_tests() -> None:
     words = said(before)
     check(f"... and no cue is said twice within {guide.REPEAT_S:g} s (no 'turning right' chatter)",
           len(words) <= 6, str(words))
+
+
+    # 2026-12-03 on the robot: "take me to the chair behind the trash cans". The chair is hidden behind them, the
+    # detector has no name for trash cans (only Gemma sees them), and another chair is in view to the left (someone
+    # sat in it). Told where it is, Pupper trusts the person: to the cans, around them, then to the chair behind.
+    rig = fresh_rig()
+    room = GuideRoom(rig, 6.0, 4.0, 0.6, 2.0, 0.0, {"chair": (3.6, 2.0), "trash can": (2.6, 2.0), "chair#2": (1.4, 3.4)},
+                     unnamed={"trash can"}, pointed="trash can", metric=True, hides={"trash can"}, sizes={"trash can": 0.3})
+    check("the demo's room: from the start the chair behind the cans is hidden, and the other chair is in view",
+          not room.visible("chair") and room.visible("chair#2") and room.visible("trash can"))
+    asked = []
+
+    def gemma(url, path, payload, timeout=0):  # the eyes service's /exists: Gemma sees the trash can
+        asked.append(payload["name"])
+        return {"found": payload["name"] == "trash can" and room.visible("trash can"), "source": "gemma"}
+
+    vision.ask_eyes, eyes_url = gemma, vision.eyes_url
+    vision.eyes_url = lambda: "http://eyes"
+    before = deaf.EVENTS.last_id
+    res = await tb.call(rig, "guide", what="the chair", near="behind the trash can")
+    vision.ask_eyes, vision.eyes_url = tb.no_eyes, eyes_url
+    room.close()
+    evs = guide_events(before)
+    words = said(before)
+    check("guide with near: it says it goes to the landmark first", res.ok and "trash can first" in res.message, res.message)
+    check("... goes to the trash can, around it, and arrives at the chair behind it (not the other chair)",
+          bool(evs) and "arrived at the chair" in evs[-1]["text"] and room.THING_R + 0.05 < room.gap("chair") < 0.45,
+          f"{[e['text'] for e in evs]}, {room.gap('chair'):.2f} m from the chair, {room.gap('chair#2'):.2f} m from the other")
+    check("... saying so on the way: the cans first, around them, then the chair",
+          any("Going there first" in w for w in words) and any("Going around the trash can" in w for w in words)
+          and any("I see the chair" in w for w in words), str(words))
+    check("... and the person never touches the cans", room.clearance("trash can", room.person_path(), PERSON_HALF_W) > 0,
+          f"{room.clearance('trash can', room.person_path(), PERSON_HALF_W):.2f} m")
+    # ... and the depth sense dropping out for 10 s on the way (on the robot the phone lost the floor): it waits, it
+    # doesn't give up ("nothing open enough"), and walks on when it is back
+    rig = fresh_rig()
+    room = GuideRoom(rig, 6.0, 4.0, 0.6, 2.0, 0.0, {"chair": (3.6, 2.0), "trash can": (2.6, 2.0), "chair#2": (1.4, 3.4)},
+                     unnamed={"trash can"}, pointed="trash can", metric=True, hides={"trash can"}, sizes={"trash can": 0.3},
+                     gap_from=2.6, gap_s=10.0)
+    vision.ask_eyes, eyes_url = gemma, vision.eyes_url
+    vision.eyes_url = lambda: "http://eyes"
+    before = deaf.EVENTS.last_id
+    await tb.call(rig, "guide", what="the chair", near="behind the trash can")
+    vision.ask_eyes, vision.eyes_url = tb.no_eyes, eyes_url
+    room.close()
+    evs = guide_events(before)
+    check("... with 10 s of no depth sense on the way (longer than STUCK_S): it stands and waits, then arrives at the chair",
+          room.gap_at is not None and bool(evs) and "arrived at the chair" in evs[-1]["text"],
+          f"gap at tick {room.gap_at}; {[e['text'] for e in evs]}")
+    check("where_is reads the landmark from near, or from what alone",
+          guide.where_is("the chair", "behind the trash cans") == ("chair", "behind", "trash cans")
+          and guide.where_is("the chair behind the trash cans") == ("chair", "behind", "trash cans")
+          and guide.where_is("the door", "next to the desk") == ("door", "next to", "desk")
+          and guide.where_is("the bus stop") == ("bus stop", "", ""), str(guide.where_is("the chair behind the trash cans")))
 
 
 async def overhang_tests() -> None:

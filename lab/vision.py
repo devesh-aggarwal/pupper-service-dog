@@ -569,8 +569,9 @@ def standing_ok(name: str, box: list | None) -> bool:
     return box[3] * (VISION["height"] or 3) >= STANDING_RATIO * box[2] * (VISION["width"] or 4)
 
 
-def visible(name: str, since: float = 0.0) -> dict | None:
-    """The best fresh detection of ``name`` (seen after ``since``), or None."""
+def visible(name: str, since: float = 0.0, toward: float | None = None) -> dict | None:
+    """The best fresh detection of ``name`` (seen after ``since``), or None. toward (degrees, + right): of two in view,
+    the one nearest that bearing (the one being walked to: by score, it flips between two chairs)."""
     if VISION["time"] < since:
         return None
     hits = [d for d in fresh() or [] if matches(name, d["label"]) and standing_ok(name, d["box"])]
@@ -578,6 +579,9 @@ def visible(name: str, since: float = 0.0) -> dict | None:
         return None
     if name == STANDING_PERSON:  # with two people, the best score flips between them: commit to the nearest (tallest box)
         return max(hits, key=lambda d: d["box"][3])
+    if toward is not None and len(hits) > 1:
+        from fisheye_geom import box_bearing_deg
+        return min(hits, key=lambda d: abs(box_bearing_deg(d["box"]) - toward))
     return max(hits, key=lambda d: d["score"])
 
 
@@ -593,17 +597,18 @@ def ask_eyes(url: str, path: str, payload: dict, timeout: float = EYES_TIMEOUT_S
         return json.loads(r.read().decode())
 
 
-async def seen_now(name: str) -> dict | None:
+async def seen_now(name: str, toward: float | None = None, ask: str = "") -> dict | None:
     """Is the thing in view right now? The detector's word, else the eyes service's /exists (Gemma,
-    for a thing the detector has no class for, or misses). None when not seen, or no eyes."""
-    hit = visible(name)
+    for a thing the detector has no class for, or misses). None when not seen, or no eyes. toward: as visible's.
+    ask: what Gemma is asked, when it is more than the detector's name ('chair behind the trash cans')."""
+    hit = visible(name, toward=toward)
     if hit:
         return {"source": "detector", "box": hit["box"]}
     url = eyes_url()
     if not url:
         return None
     try:
-        reply = await asyncio.to_thread(ask_eyes, url, "/exists", {"name": name}, 20.0)
+        reply = await asyncio.to_thread(ask_eyes, url, "/exists", {"name": ask or name}, 20.0)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
         log.warning("eyes /exists failed: %s", e)
         return None

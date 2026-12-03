@@ -83,6 +83,22 @@ OVERHANG = {"dining table", "bed", "couch", "bench", "chair", "toilet"}  # thing
 OVERHANG_PAD_DEG = 15.0  # each side of its box: the person is wider than Pupper
 OVERHANG_NEAR = 0.55  # Lab 5's row of its base at least this (about 1.4 m): close enough to matter
 BLOCKED_M = 0.3  # what a closed direction reads
+# Where the person says it is ("the chair behind the trash cans"): Pupper trusts them, even when it can't see the thing.
+# It leads to the landmark first (the detector's box, else Gemma's), around it when the thing is behind or past it,
+# then looks for the thing from there. (2026-12-03: told the chair was behind the trash cans, it led to the chair it
+# could see, someone else's, instead.)
+AROUND_WORDS = ("on the other side of", "the other side of", "other side of", "behind", "past", "beyond", "around")
+BY_WORDS = ("to the left of", "to the right of", "in front of", "next to", "close to", "beside", "near", "by")
+AROUND_TURN_DEG = 75.0  # at the landmark: turn this far to one side ...
+AROUND_M = 1.0  # ... walk this far, past it (two trash cans side by side are about 0.8 m wide) ...
+AROUND_BACK_DEG = 105.0  # ... then turn back this far, to face the space behind it
+AROUND_CLEAR_M = 0.5  # that walk stops at anything closer than this ahead
+AROUND_OPEN_M = 0.8  # a side open at least this far is the way round (the walk itself stops at AROUND_CLEAR_M; on the
+#                       robot 2026-12-03 the LiDAR read ~1.3 m on open floor, so asking 1.5 m found neither side open)
+DEPTH_WAIT_S = 3.0  # going around: wait this long for the depth sense when it has a gap
+LANDMARK_HOLD_S = 1.0  # at the landmark: its strip closed ahead this long (one noisy depth frame is not arriving) ...
+NO_DEPTH_S = 20.0  # no depth sense this long while leading: stop and say so (a gap of a few seconds is waited out)
+LANDMARK_NEAR_M = 2.0  # ... and its box, when that says how far, no farther than this (else it's something before it)
 
 GUIDE: dict = {"name": "", "speed_i": DEFAULT_SPEED_I, "stops": -1, "phase": "", "dist_m": None, "walked_m": 0.0}
 
@@ -184,13 +200,33 @@ def side_words(bearing: float) -> str:
             f"to your {'right' if bearing > 0 else 'left'}")
 
 
+def where_is(what: str, near: str = "") -> tuple[str, str, str]:
+    """(the thing, where it is from the landmark, the landmark): ('chair', 'behind', 'trash cans') from
+    what='the chair', near='behind the trash cans', or from what='the chair behind the trash cans' alone.
+    No landmark: ('chair', '', '')."""
+    name = blind.thing_name(what)
+    text = " ".join(str(near or "").lower().split()).strip(".!?")
+    words = sorted(AROUND_WORDS + BY_WORDS, key=len, reverse=True)
+    if not text:
+        for rel in words:
+            i = f" {name} ".find(f" {rel} ")
+            if i > 1:
+                name, text = name[:i - 1].strip(), name[i:]
+                break
+    for rel in words:
+        if text.startswith(rel + " "):
+            landmark = blind.thing_name(text[len(rel):])
+            return (name, rel, landmark) if landmark else (name, "", "")
+    return (name, "by", blind.thing_name(text)) if blind.thing_name(text) else (name, "", "")
+
+
 def steps_words(m: float) -> str:
     n = max(1, round(m / STEP_M))
     return "one step" if n == 1 else f"about {n} steps"
 
 
-async def guide(robot: Robot, what: str) -> Result:
-    name = blind.thing_name(what)
+async def guide(robot: Robot, what: str, near: str = "") -> Result:
+    name, rel, landmark = where_is(what, near)
     if not name:
         return Result(False, "what should I take you to? e.g. guide(what='the chair')")
     if guiding_now(robot):
@@ -263,32 +299,39 @@ async def guide(robot: Robot, what: str) -> Result:
         robot.send_speed(0, 0, 0)
         return True
 
-    async def search() -> dict | None:
+    async def search(target: str, sign: float = 1.0, toward: float | None = None, ask: str = "") -> dict | None:
+        """Look, then turn in SWEEP_STEP_DEG steps (sign +1: to the left) until target is seen. toward: of two in view, the one nearest this bearing."""
         sent: list = []
         for k in range(SWEEP_STEPS + 1):
             if not await hold(0.6):
                 return None
-            hit = await vision.seen_now(name)
+            hit = await vision.seen_now(target, toward, ask=ask)
             if hit or k == SWEEP_STEPS:
                 return hit
             if k == 0:
-                say(f"I don't see the {name} yet. Turning to look around. Stay with me.")
+                say(f"I don't see the {target} yet. Turning to look around. Stay with me.")
                 if not await hold(CUE_S):
                     return None
-            if not await turn_by(SWEEP_STEP_DEG, sent):
+            if not await turn_by(sign * SWEEP_STEP_DEG, sent):
                 return None
         return None
 
-    async def lead() -> Result:
+    async def lead(target: str, final: bool = True, seen_at: float = 0.0, ask: str = "") -> Result | None:
+        """Lead the person to target. final False (a landmark on the way): None on getting there, instead of
+        arriving. seen_at: its bearing when seen (of two in view, the one nearest where we're heading is the one).
+        ask: what Gemma tracks, when it is more than the detector's name ('chair behind the trash cans')."""
+        ask = ask or target
+        no_depth_since: float | None = None
         start = robot.now()
         walked = 0.0
         sent: list[tuple[float, float, float]] = []  # (robot time, degrees turned, metres walked), for late boxes
-        aim = 0.0
+        aim = seen_at
         dist_fix: float | None = None  # metres to it at the newest box's frame (None: its base unknown)
         fix_time = -1.0
         fix_arrived = robot.now()
         walked_since = 0.0  # since the newest box's frame
         last_seen: float | None = None
+        there_since: float | None = None  # a landmark: its strip closed ahead since
         side = 0.0  # going around something on this side (+1 right, -1 left)
         cued = False  # "turning left" said for the turn now under way
         stuck_since: float | None = None
@@ -307,13 +350,14 @@ async def guide(robot: Robot, what: str) -> Result:
             return True
 
         GUIDE["phase"] = "leading"
-        blind.WANTED.update(name=name, since=time.time(), stops=robot.stops)  # the eyes service tracks it (Gemma)
+        blind.WANTED.update(name=ask, since=time.time(), stops=robot.stops)  # the eyes service tracks it (Gemma)
         while robot.now() - start < MAX_S:
             if robot.fallen:
                 return done(False, FELL_MESSAGE)
             collapse_watch.hold_off(robot, 3.0)  # the person we lead may crouch or sit down at the end
-            det = vision.visible(name)  # YOLO's box first: Lab 5's sensor, a real bottom edge, 5 times a second
-            hit = (det["box"], "detector", True) if det else blind.target_box(name)
+            det = vision.visible(target, toward=aim)  # YOLO's box first: Lab 5's sensor, a real bottom edge, 5 times a second
+            gem = None if det else blind.target_box(ask)
+            hit = (det["box"], "detector", True) if det else (gem if gem and gem[1] != "detector" else None)
             if hit:
                 box, source, bottom_known = hit
                 taken = blind.TARGET["time"] if source != "detector" else vision.VISION["time"]
@@ -328,20 +372,20 @@ async def guide(robot: Robot, what: str) -> Result:
                     near_fix = fisheye_geom.box_nearness(box) if bottom_known else None
                     dist_fix = range_m(near_fix)  # rough metres: only for words and the planner's own strip
                     log.info("guide %s: box from %s, now at %+.0f deg, bottom edge %s (stop at %.0f px); walked %.1f m",
-                             name, source, aim, "unknown" if near_fix is None else
+                             target, source, aim, "unknown" if near_fix is None else
                              f"{near_fix * fisheye_geom.IMAGE_HEIGHT:.0f} px", STOP_ROW * fisheye_geom.IMAGE_HEIGHT, walked)
                     fix_arrived = robot.now()
                     last_seen = robot.now()
             if last_seen is None:
                 if robot.now() - start > SEE_S:
-                    return done(False, f"I saw the {name}, but then couldn't keep it in view; I stopped where we are",
-                                f"I've lost sight of the {name}. I've stopped.")
+                    return done(False, f"I saw the {target}, but then couldn't keep it in view; I stopped where we are",
+                                f"I've lost sight of the {target}. I've stopped.")
                 await hold(dt)
                 continue
             if robot.now() - last_seen > LOST_S:
-                return done(False, f"lost sight of the {name} on the way, after {walked:.1f} m; I stopped where we are."
+                return done(False, f"lost sight of the {target} on the way, after {walked:.1f} m; I stopped where we are."
                                    " Ask the person whether to look again (call guide again) or stop",
-                            f"I've lost sight of the {name}. I've stopped.")
+                            f"I've lost sight of the {target}. I've stopped.")
             dist = None if dist_fix is None else max(0.0, dist_fix - walked_since)
             GUIDE["dist_m"] = dist
             GUIDE["walked_m"] = walked
@@ -354,20 +398,45 @@ async def guide(robot: Robot, what: str) -> Result:
                 if not await hold(dt):  # close, by one box: stand still until another one says so too
                     return done(False, FELL_MESSAGE)
                 continue
+            if close_fixes and not final:  # at the landmark: the caller goes on from here
+                robot.send_speed(0, 0, 0)
+                return None
             if close_fixes:
                 ahead = (dist or 0.0) + HANDLE_M
-                spoken = f"We're at the {name}. It's {side_words(aim)}, {steps_words(ahead)} in front of you, just past me."
-                return done(True, f"arrived at the {name}: it is {side_words(aim)}, {steps_words(ahead)} in front of"
+                spoken = f"We're at the {target}. It's {side_words(aim)}, {steps_words(ahead)} in front of you, just past me."
+                return done(True, f"arrived at the {target}: it is {side_words(aim)}, {steps_words(ahead)} in front of"
                                   " the person, just past me", spoken)
             if walked >= robot.speeds().limits.distance_max:
                 return done(False, f"stopped after {walked:.1f} m (at most {robot.speeds().limits.distance_max:g} m in one"
-                                   f" guide): the {name} is still ahead", "I've stopped. It's still ahead of us.")
+                                   f" guide): the {target} is still ahead", "I've stopped. It's still ahead of us.")
             if sum(dx for t, _, dx in sent if t >= fix_arrived) >= BLIND_WALK_M:
                 await hold(dt)  # walked far on an old box: stand and wait for a newer one
                 sent.append((robot.now(), 0.0, 0.0))
                 continue
             # where to go: straight at it when close, else the planner with room for the person
-            ranges = guide_ranges(name, aim, dist)
+            ranges = guide_ranges(target, aim, dist)
+            if ranges is None:  # no depth sense just now (the phone lost the floor; the fisheye's stood down): never
+                # walk, but don't give up either: turn in place toward it if it is off to one side, else wait
+                no_depth_since = robot.now() if no_depth_since is None else no_depth_since
+                if robot.now() - no_depth_since > NO_DEPTH_S:
+                    return done(False, f"stopped on the way to the {target}: no depth sense for {NO_DEPTH_S:.0f} s (is the"
+                                       " phone streaming?), so I can't see what's in the way", "I can't see the floor ahead. I've stopped.")
+                wz = -math.copysign(turn, aim) if abs(aim) > TURN_IN_PLACE_DEG else 0.0
+                if wz and not cued:
+                    cued = True
+                    if cue(f"Turning {'right' if aim > 0 else 'left'}."):
+                        if not await hold(CUE_S):
+                            return done(False, FELL_MESSAGE)
+                        continue
+                stuck_since = None
+                nav_agent.NAV_LOG.snap(robot, "guide", every=1.0, target=target, aim=round(aim), why="no depth: waiting",
+                                       wz=round(wz), walked=round(walked, 2))
+                robot.send_speed(0.0, 0.0, wz)
+                sent.append((robot.now(), wz * dt, 0.0))
+                aim += wz * dt
+                await robot.sleep(dt)
+                continue
+            no_depth_since = None
             approaching = near is not None and near >= NEAR_ROW
             if approaching:
                 choice: float | None = aim
@@ -383,6 +452,16 @@ async def guide(robot: Robot, what: str) -> Result:
                         choice = min(wide, key=lambda b: abs(b - aim))
             toward = None if ranges is None else ranges[min(ranges, key=lambda b: abs(b - aim))]
             in_way = toward is not None and toward < CLEAR_M  # the way to the thing itself is closed
+            if (not final and in_way and abs(aim) <= 15.0 and "center" not in vision.unknown_strips()
+                    and (dist is None or dist <= LANDMARK_NEAR_M)):  # a landmark: its own strip closes in front of us
+                there_since = robot.now() if there_since is None else there_since
+                if robot.now() - there_since >= LANDMARK_HOLD_S:
+                    robot.send_speed(0, 0, 0)
+                    return None
+                if not await hold(dt):  # stand still while it makes sure
+                    return done(False, FELL_MESSAGE)
+                continue
+            there_since = None
             if choice is not None and choice != aim and not side:
                 side = math.copysign(1.0, choice) if choice else 0.0
                 if side and in_way:
@@ -390,11 +469,11 @@ async def guide(robot: Robot, what: str) -> Result:
             elif choice == aim and side:
                 side = 0.0  # past it: the way to the thing is open again
             if around and not in_way and not side:
-                around = not cue(f"We're past it. Heading for the {name}.")
+                around = not cue(f"We're past it. Heading for the {target}.")
             vx = wz = 0.0
             why = ""
             # close and straight ahead, the depth sense's nearest thing there is the thing itself: only named things stop it
-            blocked = blocked_ahead(name, depth=not (approaching and abs(aim) <= 15.0)) if choice is not None else None
+            blocked = blocked_ahead(target, depth=not (approaching and abs(aim) <= 15.0)) if choice is not None else None
             if choice is None:
                 why = "nothing open enough for both of us"
             elif abs(choice) > TURN_IN_PLACE_DEG or (blocked and abs(choice) > blind.AIM_DEG):
@@ -414,11 +493,11 @@ async def guide(robot: Robot, what: str) -> Result:
                 vx = speed()
                 wz = max(-STEER_DEG_S, min(STEER_DEG_S, -nav_agent.STEER_GAIN * choice))
                 if robot.now() - last_cue["at"] >= PROGRESS_S:
-                    cue(f"Keep going. The {name} is {side_words(aim)}." + (" Almost there." if approaching else ""))
+                    cue(f"Keep going. The {target} is {side_words(aim)}." + (" Almost there." if approaching else ""))
             if why and not wz and stuck_since is None:
                 cue("Wait. Something is in the way.")
             nav_agent.HAPTIC.obstacle(bool(why), vx > 0, robot.now())  # the leash: STOP held 1 s, GO walking on
-            nav_agent.NAV_LOG.snap(robot, "guide", every=1.0, target=name, source=source, aim=round(aim),
+            nav_agent.NAV_LOG.snap(robot, "guide", every=1.0, target=target, source=source, aim=round(aim),
                                    choice=None if choice is None else round(choice), why=why, vx=round(vx, 2),
                                    wz=round(wz), walked=round(walked, 2), bottom_px=None if near is None else
                                    round(near * fisheye_geom.IMAGE_HEIGHT), stop_px=round(STOP_ROW * fisheye_geom.IMAGE_HEIGHT),
@@ -426,7 +505,7 @@ async def guide(robot: Robot, what: str) -> Result:
             if why:
                 stuck_since = robot.now() if stuck_since is None else stuck_since
                 if robot.now() - stuck_since > STUCK_S:
-                    return done(False, f"stopped on the way to the {name}: {why}; I couldn't find a way around with"
+                    return done(False, f"stopped on the way to the {target}: {why}; I couldn't find a way around with"
                                        " room for you. Ask the person to help, or stop",
                                 "I can't find a way through with room for you. I've stopped.")
             else:
@@ -439,7 +518,57 @@ async def guide(robot: Robot, what: str) -> Result:
             walked_since += vx * dt
             aim += wz * dt  # a left turn (wz > 0) swings a thing on the left (aim < 0) toward ahead
             await robot.sleep(dt)
-        return done(False, f"gave up after {MAX_S:.0f} s: the {name} is still ahead", "I've stopped. It's still ahead of us.")
+        return done(False, f"gave up after {MAX_S:.0f} s: the {target} is still ahead", "I've stopped. It's still ahead of us.")
+
+    async def ranges_ahead(avoid: str) -> dict[float, float] | None:
+        """guide_ranges for straight ahead, standing still up to DEPTH_WAIT_S through a gap in the depth sense."""
+        end = robot.now() + DEPTH_WAIT_S
+        while True:
+            r = guide_ranges(avoid, 0.0, None)
+            if r is not None or robot.now() >= end or robot.fallen:
+                return r
+            robot.send_speed(0, 0, 0)
+            await robot.sleep(dt)
+
+    async def go_around() -> float | None:
+        """At the landmark: around it on the side that is open (right first), then turn to face the space behind
+        it. Which way to look on from there (+1: left), or None if it fell."""
+        sent: list = []
+        side, way = 1.0, False
+        for side in (1.0, -1.0):
+            say(f"Going around the {landmark} to the {'right' if side > 0 else 'left'}. Stay with me.")
+            turned = AROUND_TURN_DEG if side > 0 else 2 * AROUND_TURN_DEG  # the second try turns back past the start
+            if not await hold(CUE_S) or not await turn_by(-side * turned, sent) or not await hold(0.8):
+                return None  # (the 0.8 s: the depth sense looks the new way)
+            r = await ranges_ahead(landmark)
+            nav_agent.NAV_LOG.snap(robot, "guide_around_check", target=name, landmark=landmark,
+                                   side="right" if side > 0 else "left", ahead=None if r is None else round(r[0.0], 2))
+            if r is not None and r[0.0] >= AROUND_OPEN_M:
+                way = True
+                break
+        if not way:  # closed both ways: face it again and look from here
+            say(f"I can't get around the {landmark}. Looking from here.")
+            return 1.0 if await turn_by(-AROUND_TURN_DEG, sent) else None
+        walked = 0.0
+        while walked < AROUND_M - 1e-6:
+            if robot.fallen:
+                return None
+            r = await ranges_ahead(landmark)
+            if blocked_ahead(landmark) or r is None or r[0.0] < AROUND_CLEAR_M:
+                break
+            robot.send_speed(speed(), 0.0, 0.0)
+            walked += speed() * dt
+            await robot.sleep(dt)
+        robot.send_speed(0, 0, 0)
+        nav_agent.NAV_LOG.snap(robot, "guide_around", target=name, landmark=landmark, side="right" if side > 0 else "left",
+                               walked=round(walked, 2))
+        say(f"Turning {'left' if side > 0 else 'right'} to look {rel} the {landmark}.")
+        if not await hold(CUE_S) or not await turn_by(side * AROUND_BACK_DEG, sent):
+            return None
+        return side
+
+    def bearing_of(hit: dict) -> float:
+        return fisheye_geom.box_bearing_deg(hit["box"]) if hit.get("box") else 0.0
 
     async def job() -> Result:
         try:
@@ -448,18 +577,44 @@ async def guide(robot: Robot, what: str) -> Result:
             res = await robot.switch_to(walker)
             if not res.ok:
                 return done(False, res.message)
-            hit = await search()
+            sign, toward = 1.0, None
+            ask = f"{name} {rel} the {landmark}" if landmark else ""  # Gemma is asked for the one they meant
+            if landmark:  # they said where it is: the landmark first, even if the thing is in view (it may be another)
+                seen = await search(landmark)
+                if robot.fallen:
+                    return done(False, FELL_MESSAGE)
+                if not seen:
+                    return done(False, f"I don't see the {landmark} anywhere around us, after a full circle: ask the person"
+                                       f" where the {landmark} is from here", f"I can't see the {landmark} from here.")
+                b = bearing_of(seen)
+                say(f"I see the {landmark}, {side_words(b)}. Going there first, then to the {name} {rel} it.")
+                nav_agent.HAPTIC.reset()
+                nav_agent.HAPTIC.sender.cue("go")
+                res = await lead(landmark, final=False, seen_at=b)
+                if res is not None:  # stopped on the way, and said why
+                    return res
+                if rel in AROUND_WORDS:
+                    sign = await go_around()
+                    if sign is None:
+                        return done(False, FELL_MESSAGE)
+                toward = 0.0  # of two in view now, the one in front of us, where they said
+                GUIDE["phase"] = "looking"
+            hit = await search(name, sign, toward, ask=ask)
             if robot.fallen:
                 return done(False, FELL_MESSAGE)
+            if not hit and landmark:
+                return done(False, f"I went to the {landmark}{' and around it' if rel in AROUND_WORDS else ''} and don't"
+                                   f" see the {name} {rel} it, after a full circle: ask the person where it is from here",
+                            f"I can't see the {name} here.")
             if not hit:
                 return done(False, f"I don't see the {name} anywhere around us, after a full circle. I don't wander off with"
-                                   " you holding on: ask the person where it is, or to let go so I can search the room"
-                                   " with find", f"I can't see the {name} from here.")
-            b = fisheye_geom.box_bearing_deg(hit["box"]) if hit.get("box") else 0.0
+                                   " you holding on: ask the person where it is (then call guide again with near), or to"
+                                   " let go so I can search the room with find", f"I can't see the {name} from here.")
+            b = bearing_of(hit)
             say(f"I see the {name}, {side_words(b)}. Let's go.")
             nav_agent.HAPTIC.reset()
             nav_agent.HAPTIC.sender.cue("go")  # the leash: a fast flutter as we set off
-            return await lead()
+            return await lead(name, seen_at=b, ask=ask)
         except asyncio.CancelledError:
             if GUIDE["phase"] == "leading":  # "stop": the leash says so too
                 nav_agent.HAPTIC.sender.cue("stop")
@@ -468,7 +623,10 @@ async def guide(robot: Robot, what: str) -> Result:
             blind.WANTED.update(name="", since=0.0)
             raise
 
-    intro = (f"Taking the person to the {name}: I look, turn to look around if I must (saying so first), then lead"
+    first = (f" They say it is {rel} the {landmark}: I go to the {landmark} first"
+             f"{', around it,' if rel in AROUND_WORDS else ''} and look for the {name} from there, even if I can't see"
+             " it yet." if landmark else "")
+    intro = (f"Taking the person to the {name}:{first} I look, turn to look around if I must (saying so first), then lead"
              f" at {speed():g} m/s, slowing and saying so before every turn, keeping room for them on the way and never"
              f" going under tables or chairs. I stop just short of it, say where it is from their side, and"
              " you will be told when we get there. I'm already on my way: don't ask whether they're ready. I can't tell"
@@ -503,11 +661,15 @@ async def guiding(robot: Robot, action: str) -> Result:
     " chair', 'lead me to the door', 'walk me to the couch'. Pupper looks for it (turning around if it must),"
     " then walks there slowly with them behind it, around things in the way, and stops just short of it."
     " Only when they are holding the handle and ask to be taken somewhere in the room. To find a thing"
-    " without leading them, use find; outdoors, navigate.",
+    " without leading them, use find; outdoors, navigate. When they say where it is ('the chair behind the trash cans'),"
+    " pass that as near: Pupper goes to that landmark first, around it, and looks for the thing there, even when it"
+    " can't see the thing yet.",
     what=Param("string", "Where to take them, in a few words: 'the chair', 'the door', 'the kitchen table'."),
+    near=Param("string", "Where they say it is, from a landmark: 'behind the trash cans', 'next to the door', 'past the"
+               " desk'. Leave it out when they didn't say.", required=False),
 )
-async def guide_tool(robot: Robot, what: str) -> Result:
-    return await guide(robot, what)
+async def guide_tool(robot: Robot, what: str, near: str = "") -> Result:
+    return await guide(robot, what, near)
 
 
 @tool(

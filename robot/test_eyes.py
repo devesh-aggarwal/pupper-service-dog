@@ -227,6 +227,8 @@ def main() -> int:
     check("... the segmenter posts its strips on its own (the grass rule still has them)",
           len(robot.surface_posts) >= 3 and all("grass_frac" in st for st in robot.surface_posts[-1][2]),
           f"{len(robot.surface_posts)} surface posts")
+    check("... and the camera loop asks what find and guide want tracked (no depth replies carry it now)",
+          1 <= robot.wanted_asks <= 2, f"{robot.wanted_asks} asks")
     robot = FakeRobot()
     robot.phone_live = True
     back = make(robot, depth=FakeDepth(ms=50), surface=FakeSurface(ms=10), hz=10.0)
