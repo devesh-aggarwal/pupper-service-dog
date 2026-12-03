@@ -198,9 +198,85 @@ def camera_height_m(robot) -> float:
 
 
 # ============================================================ the depth sense
+# ---- the iPhone's LiDAR (vision/phone_depth.py, POST /vision/phone): measured metres for the strips it sees (the
+# middle three), 10-60 times a second. Merged into fresh_freespace(): each strip takes the nearer of the phone's and
+# the fisheye's, a drop (the ground falling away) counts as something in the way, and with the fisheye's summary
+# too old, every strip the phone doesn't cover is closed (0 m): unknown is never open. Not a POSTER (the fisheye's
+# eyes service would stand down for it). No phone posting: everything is as before.
+PHONE: dict = {"time": 0.0, "strips": {}, "ground": None, "fps": None}
+PHONE_FRESH_S = 0.6  # a phone summary older than this isn't used (it posts at 10 Hz)
+
+
+def update_phone(strips: list, frame_age_s: float = 0.0, ground: dict | None = None, fps: float | None = None) -> int:
+    """The phone LiDAR's latest strips: [{name, closest_m, drop_m}]. Bad entries are dropped, never a crash."""
+    clean = {}
+    for st in strips or []:
+        try:
+            name = str(st["name"])
+            if name not in STRIPS:
+                continue
+            drop = st.get("drop_m")
+            clean[name] = {"closest_m": max(0.0, float(st.get("closest_m", 0.0))),
+                           "drop_m": None if drop is None else max(0.0, float(drop))}
+        except (KeyError, TypeError, ValueError):
+            continue
+    try:
+        age = max(0.0, min(30.0, float(frame_age_s or 0.0)))
+    except (TypeError, ValueError):
+        age = 0.0
+    PHONE.update(time=time.time() - age, strips=clean, ground=ground if isinstance(ground, dict) else None, fps=fps)
+    return len(clean)
+
+
+def phone_fresh() -> bool:
+    return bool(PHONE["time"]) and bool(PHONE["strips"]) and time.time() - PHONE["time"] <= PHONE_FRESH_S
+
+
+def strip_metres(st: dict) -> float:
+    """How far a strip is open, metres (inf: nothing seen in it), the way blind_mode.sector_ranges reads it."""
+    import math
+
+    n = st.get("nearness")
+    if n is not None:
+        lat = n * 180.0 - 90.0
+        return float("inf") if lat < 1.0 else 0.22 / math.tan(math.radians(lat))
+    if st.get("closest_m") is not None:
+        return st["closest_m"]
+    if st.get("near_frac") is not None and st["near_frac"] >= NEAR_FRAC_BLOCK:
+        return 0.0
+    return float("inf")
+
+
+def _merged() -> tuple[list[dict] | None, dict[str, float]]:
+    """(the strips, each strip's age) from the fisheye's summary and the phone's (see PHONE)."""
+    now = time.time()
+    fish_age = now - FREESPACE["time"] if FREESPACE["time"] else float("inf")
+    fish = FREESPACE["strips"] if fish_age <= FREESPACE_FRESH_S else None
+    if not phone_fresh():
+        return fish, {n: fish_age for n in STRIPS}
+    ph, ph_age = PHONE["strips"], now - PHONE["time"]
+    base = {st["name"]: st for st in (fish or [])}
+    out, ages = [], {}
+    for n in STRIPS:
+        f, p = base.get(n), ph.get(n)
+        if p is None:
+            out.append(f if f is not None else {"name": n, "closest_m": 0.0, "near_frac": None, "nearness": None})
+            ages[n] = fish_age if f is not None else float("inf")
+            continue
+        pm = min(p["closest_m"], p["drop_m"] if p["drop_m"] is not None else float("inf"))
+        fm = strip_metres(f) if f is not None else float("inf")
+        st = dict(f) if f is not None else {"name": n}
+        st.update(closest_m=round(min(pm, fm), 2), nearness=None, near_frac=None, phone=True)
+        out.append(st)
+        ages[n] = ph_age if pm <= fm else fish_age
+    return out, ages
+
+
 def fresh_freespace(max_age_s: float = FREESPACE_FRESH_S) -> list[dict] | None:
     """The strips if the depth summary is recent (its frame at most max_age_s old), else None (no depth
-    sense: no rule applies)."""
+    sense: no rule applies). With the phone's LiDAR posting, the two merged (see PHONE)."""
+    if phone_fresh():
+        return _merged()[0]
     if time.time() - FREESPACE["time"] > max_age_s:
         return None
     return FREESPACE["strips"]
@@ -208,8 +284,17 @@ def fresh_freespace(max_age_s: float = FREESPACE_FRESH_S) -> list[dict] | None:
 
 def freespace_age() -> float:
     """How old the latest depth summary's frame is, seconds (inf: none yet). At walking pace this is how far
-    behind the depth sense is: 1 s old at 1 m/s is a metre walked since that look."""
-    return time.time() - FREESPACE["time"] if FREESPACE["time"] else float("inf")
+    behind the depth sense is: 1 s old at 1 m/s is a metre walked since that look. The phone's, when it is fresh."""
+    ages = [time.time() - FREESPACE["time"]] if FREESPACE["time"] else []
+    if phone_fresh():
+        ages.append(time.time() - PHONE["time"])
+    return min(ages) if ages else float("inf")
+
+
+def strip_ages() -> dict[str, float]:
+    """Each strip's age, seconds: the phone's where its reading is the one that counts, else the fisheye's (inf:
+    nothing). Navigation ages each strip by what it walked since its own look."""
+    return _merged()[1]
 
 
 def strip_blocked(st: dict) -> str | None:

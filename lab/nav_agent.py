@@ -555,11 +555,19 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         # Age the depth frame by what Pupper did since it was taken: subtract the metres walked since then, and if it
         # has turned since, the strips point elsewhere now (crawl at most until a new frame comes).
         now = robot.now()
-        moved = [m for m in moved if now - m[0] <= max(age, 0.0) + 1.0]
+        # Each strip by its own look's age: with the phone's LiDAR (fresh, the middle three) beside the fisheye's
+        # depth (older, the sides), each comes off by what was walked since it was seen (vision.strip_ages).
+        sa = vision.strip_ages()
+        keep = min(10.0, max([a for a in sa.values() if a != float("inf")] + [max(age, 0.0)]))
+        moved = [m for m in moved if now - m[0] <= keep + 1.0]
         since = [m for m in moved if m[0] >= now - max(age, 0.0)]
-        gone = sum(m[1] for m in since)
         turned = max((abs(nav.wrap(head - m[2])) for m in since), default=0.0)
-        ranges = walked_since(local_ranges(), gone)
+
+        def gone_in(a: float) -> float:
+            return sum(m[1] for m in moved if m[0] >= now - max(0.0, min(a, keep)))
+
+        raw = local_ranges()
+        ranges = {b: max(0.0, raw[b] - gone_in(sa.get(n, age)) * max(0.0, math.cos(math.radians(b)))) for n, b in SECTORS}
         seen = vision.sidewalk_seen() if sidewalk_only else None
         if sidewalk_only and seen is None and not NO_SURFACE_WARNED["done"]:
             NO_SURFACE_WARNED["done"] = True  # once until surface data comes back

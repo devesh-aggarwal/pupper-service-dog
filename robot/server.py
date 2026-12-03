@@ -506,6 +506,20 @@ def vision_target(req: TargetIn):
     return {"success": True, "message": "box" if seen else "not seen", "wanted": behaviors.WANTED["name"] or None}
 
 
+class PhoneIn(BaseModel):
+    strips: list = []
+    frame_age_s: float = 0.0
+    ground: dict | None = None
+    fps: float | None = None
+
+
+@app.post("/vision/phone")
+def vision_phone(req: PhoneIn):
+    """The iPhone LiDAR's strips (vision/phone_depth.py), merged into the depth sense. Moves nothing."""
+    n = behaviors.update_phone(req.strips, req.frame_age_s, req.ground, req.fps)
+    return {"success": True, "strips": n}
+
+
 @app.get("/vision")
 def vision(source: str = ""):
     """Everything the eyes posted, plus what an eyes service called ``source`` should do now: run at

@@ -61,7 +61,7 @@ class World:
 
     def __init__(self, rig: Rig, x=0.0, y=0.0, heading=90.0, gps_offset=(0.0, 0.0), acc=4.0, obstacles=(),
                  strips=True, sidewalk=None, compass_bias=0.0, imu_north=None, grass=None, depth_age=0.0,
-                 depth_every=0.0) -> None:
+                 depth_every=0.0, phone=False) -> None:
         self.rig, self.x, self.y, self.heading = rig, x, y, heading
         self.compass_bias = compass_bias  # degrees the IMU's compass reads off (+: it reads clockwise of the truth)
         self.imu_north = nav.north_yaw() if imu_north is None else imu_north  # the IMU's yaw facing true north, this boot
@@ -72,6 +72,7 @@ class World:
         self.depth_age = depth_age  # how old each depth post's frame is, s (the Pi's CPU model: about 1-2 s)
         self.depth_every = depth_every  # a depth post only this often (sim seconds; 0: every tick)
         self.depth_at = -1e9  # (sim) when the last one was posted
+        self.phone = phone  # an iPhone LiDAR on board too: fresh metric strips for the middle three, every tick
         self.sent: list[tuple[float, float]] = []  # (the depth summary's age when sent, vx) for every speed sent
         self.clearance = float("inf")  # the closest the robot's middle came to an obstacle's edge
         self.cmd = (0.0, 0.0)  # (vx m/s, wz deg/s) being walked
@@ -142,6 +143,9 @@ class World:
                                       **({"grass_near_frac": self.grassy(self.heading + b, 0.3, 1.0),
                                           "grass_frac": self.grassy(self.heading + b, 1.0, 3.0)} if self.grass else {})}
                                      for n, b in agent.SECTORS], "metric", frame_age_s=self.depth_age, source="test")
+        if self.phone:
+            vision.update_phone([{"name": n, "closest_m": min(self.ray(self.heading + b + k) for k in (-12, 0, 12)),
+                                  "drop_m": None} for n, b in agent.SECTORS if abs(b) <= 30.0], frame_age_s=0.05)
         yaw = math.radians(self.imu_north - (self.heading + self.compass_bias))  # the IMU's yaw is counter-clockwise
         self.rig.robot.send("/imu_sensor_broadcaster/imu", _Msg(
             orientation=_Quat(z=math.sin(yaw / 2), w=math.cos(yaw / 2)), angular_velocity=_Vec()))
@@ -1303,6 +1307,29 @@ async def seamless_tests() -> None:
           f"top {top:.2f} m/s, clearance {w.clearance:.2f} m")
     rig.close()
     agent.AGENT["speed"] = agent.NAV_SPEED
+
+    # 3e. The iPhone's LiDAR on board: fresh measured depth for the middle three strips, while the fisheye's comes
+    # only every 3 s. It walks on the phone's (no "no depth" stops straight ahead), and still stops short of the wall.
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, obstacles=wall(8.0, -30.0, 30.0),
+                   depth_every=3.0, depth_age=1.2, phone=True)
+    at5 = []
+    real_advance = w.advance
+
+    def advance_watch():
+        real_advance()
+        if not at5 and w.y >= 5.0:
+            at5.append(rig.clock.now)
+
+    w.advance = advance_watch
+    t0 = rig.clock.now
+    await rig.call("navigate", destination="Coupa Cafe")
+    w.advance()
+    took = at5[0] - t0 if at5 else float("inf")
+    check("with the phone's LiDAR: the first 5 m in under 15 s at 0.5 m/s (31 s on the fisheye's 3 s old depth alone)",
+          took < 15.0, f"{took:.1f} s")
+    check("... and stops short of the wall the phone sees", w.clearance > 0.3, f"clearance {w.clearance:.2f} m")
+    rig.close()
+    vision.PHONE.update(time=0.0, strips={})
 
     # 3c. The depth sense stops answering mid-walk: it stops stepping at once, then says it can't see and asks.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0, depth_every=1e9)  # one post, at the start
