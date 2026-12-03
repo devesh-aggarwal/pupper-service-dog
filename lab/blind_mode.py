@@ -136,11 +136,15 @@ rng = random.Random()
 
 # find behind a thing ("my keys are behind the trash cans"): a fixed routine, measured from where the walk-up to
 # the thing in the way stops. x is ahead (toward it), y is left. Tune these at the place, not in the prompt.
-BEHIND_STANDOFF_M = 0.9  # stop this far in front of the thing in the way: room to turn, and to step round it
-BEHIND_SIDE_M = 1.2  # step this far to its side, from its middle (two bins side by side are about 1.2 m wide)
-BEHIND_PAST_M = 1.9  # then this far ahead: the standoff, the thing's own depth (0.6 m) and 0.4 m past its back
+# On the robot (2026-12-03, one recycling bin 0.5 m wide with a wall 1 m behind it, the handler at Pupper's left on
+# the leash) the first routine stepped 1.2 m sideways at 90 degrees, into the handler's legs, and would have gone
+# 1.9 m ahead, into the wall. Now it passes the thing's side at a slight angle, close, and looks from beside it.
+BEHIND_STANDOFF_M = 1.0  # walk up to about this far in front of the thing in the way (from there its side is a slight angle off)
+BEHIND_SIDE_M = 0.7  # pass this far to the side of its middle (a bin's half width, Pupper's, and 0.3 m to spare)
+BEHIND_STEPS_M = (0.5, 1.0)  # look from beside it this far past its front face, then (not seen) from this far
+BEHIND_RANGE_M = (0.3, 2.0)  # how far away its front face may be taken to be when the routine starts
 BEHIND_SIDES = (1.0, -1.0)  # its left side first, then its right: always in this order
-BEHIND_LOOKS = 2  # looks behind it from each side (Gemma can miss a small thing in one frame)
+BEHIND_LOOKS = 2  # looks behind it from each spot (Gemma can miss a small thing in one frame)
 BEHIND_HEARD_S = 20.0  # the person's "behind the ..." counts if they said it this recently
 BEHIND_TURN_TOL_DEG = 3.0  # a turn to a heading is done within this
 BEHIND_WORDS = re.compile(r"\b(?:behind|in back of|on the other side of|at the back of)\s+"
@@ -817,13 +821,31 @@ def watch_for_falls_again(robot: Robot) -> None:
     collapse_watch.rearm(robot)
 
 
+def range_ahead_m(name: str) -> float:
+    """How far in front of Pupper the thing it just walked up to stands (its front face), metres: the nearer of
+    what its last box says (Lab 5's row of its base) and, with the phone's LiDAR measuring, the middle strip.
+    The nearer one: taking it for nearer than it is only makes the pass round it wider. Neither: the standoff."""
+    lo, hi = BEHIND_RANGE_M
+    found = []
+    if TARGET["box"] is not None and TARGET["name"] == name and time.time() - TARGET["time"] <= 15.0:
+        near = fisheye_geom.box_nearness(TARGET["box"])
+        if near is not None:
+            found.append(fisheye_geom.floor_m(near))
+    if vision.phone_fresh():
+        found += [vision.strip_metres(st) for st in vision.fresh_freespace() or [] if st["name"] == "center"]
+    found = [d for d in found if lo <= d <= hi]
+    return min(found) if found else BEHIND_STANDOFF_M
+
+
 async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retries: int, approached: Result,
                         watch_after: bool = False) -> None:
-    """The fixed routine once the walk-up to ``blocker`` (the thing in the way) has ended: from here, step
-    round its left side to a spot beside its back and look behind it; not there, come back and do the same
-    on its right. Seen: walk up to ``name`` as find always does. The spots are BEHIND_SIDE_M to the side and
-    BEHIND_PAST_M ahead of where Pupper stands now, walked by the odometry (the IMU measures the turns),
-    in turns in place and straight legs only, with the obstacle rule on every tick. No chance in it."""
+    """The fixed routine once the walk-up to ``blocker`` (the thing in the way) has ended, facing it, its front
+    face D metres ahead (range_ahead_m). Walk at a slight angle to the spot beside its front-left corner
+    (BEHIND_SIDE_M to the side of its middle), then along its side; BEHIND_STEPS_M past its front, turn to face
+    across it and look behind it. Then the same on its right. A leg that something stops still ends in a
+    look from where it stopped. Seen: walk up to ``name`` as find always does. Walked by the odometry (the IMU
+    measures the turns), in turns in place and straight legs only, with the obstacle rule on every tick. No
+    chance in it."""
     if robot.fallen or robot.stops != stops:  # fell, or a person said stop: no routine
         EXPLORING.update(name="", since=0.0)
         return
@@ -859,6 +881,9 @@ async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retri
             o = robot.odom
             x0, y0, h0 = o["x"], o["y"], o["heading"]
             c, s = math.cos(math.radians(h0)), math.sin(math.radians(h0))
+            face = range_ahead_m(blocker)  # its front face, this far ahead
+            log.info("behind the %s: its front is %.2f m ahead; passing %.1f m to the side of its middle", blocker, face,
+                     BEHIND_SIDE_M)
 
             async def tick(vx: float, wz: float) -> None:
                 hold_fall_watch(robot)
@@ -895,32 +920,44 @@ async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retri
                 robot.send_speed(0, 0, 0)
                 return None
 
+            async def look_across(side: float) -> dict | None:
+                """Face across the thing (toward its other side) and look for ``name``, BEHIND_LOOKS times."""
+                await turn_to(h0 - side * 90.0)
+                for _ in range(BEHIND_LOOKS):
+                    end = robot.now() + LOOK_S
+                    while robot.now() < end - 1e-6:
+                        await tick(0.0, 0.0)
+                    vision.wake()
+                    hit = await vision.seen_now(name)
+                    if hit or robot.fallen:
+                        return hit
+                return None
+
             tried = []
             for side in BEHIND_SIDES:
                 which = "left" if side > 0 else "right"
-                why = await go_to(0.0, side * BEHIND_SIDE_M) or await go_to(BEHIND_PAST_M, side * BEHIND_SIDE_M)
-                if robot.fallen:
-                    return done(False, FELL_MESSAGE)
-                if why:  # this side is not open: back to the front of it, and the other side
-                    log.info("behind the %s: its %s side is not open (%s)", blocker, which, why)
-                    tried.append(f"its {which} side was not open")
-                else:
-                    await turn_to(h0 - side * 90.0)  # face across the back of it
-                    for _ in range(BEHIND_LOOKS):
-                        end = robot.now() + LOOK_S
-                        while robot.now() < end - 1e-6:
-                            await tick(0.0, 0.0)
-                        vision.wake()
-                        hit = await vision.seen_now(name)
-                        if hit:
-                            res = done(True, f"found the {name} behind the {blocker}, from its {which} side"
-                                             f" ({hit['source']})", found=True)
-                            await walk_up(robot, name, retries=retries, watch_after=watch_after)  # queued: runs right after this job
-                            return res
-                    tried.append(f"nothing from its {which} side")
-                if side != BEHIND_SIDES[-1]:
-                    await go_to(0.0, side * BEHIND_SIDE_M)  # back along the side, to the front of it
-            return done(False, f"no {name} behind the {blocker}: I went round it and looked ({'; '.join(tried)})."
+                looks, why = 0, None
+                for past in BEHIND_STEPS_M:  # to beside its front corner, then along its side
+                    why = await go_to(face, side * BEHIND_SIDE_M) or await go_to(face + past, side * BEHIND_SIDE_M)
+                    if robot.fallen:
+                        return done(False, FELL_MESSAGE)
+                    hit = await look_across(side)  # a leg that was stopped still ends in a look
+                    looks += 1
+                    if hit:
+                        res = done(True, f"found the {name} behind the {blocker}, from its {which} side"
+                                         f" ({hit['source']})", found=True)
+                        await walk_up(robot, name, retries=retries, watch_after=watch_after)  # queued: runs right after this job
+                        return res
+                    if why:
+                        log.info("behind the %s: stopped on its %s side (%s)", blocker, which, why)
+                        break
+                tried.append(f"looked from {looks} spot(s) on its {which} side"
+                             + (f", where I was stopped ({why.split(';')[0]})" if why else ""))
+                if side != BEHIND_SIDES[-1]:  # back the way it came: beside its front, then where the routine began
+                    await go_to(face, side * BEHIND_SIDE_M)
+                    await go_to(0.0, 0.0)
+                    await turn_to(h0)
+            return done(False, f"no {name} seen behind the {blocker}: I {' and '.join(tried)}."
                                " Ask me to look again, or say where else it might be")
         except asyncio.CancelledError:
             EXPLORING.update(name="", since=0.0)
@@ -1146,7 +1183,7 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
              " and stop right in front of it. You will be told the result." + cannot)
     if blocker:
         intro = (f"Finding the {name} behind the {blocker}: I look for the {blocker} (turning a full circle if I must), walk"
-                 f" up to it, step round its left side and look behind it, then its right side. When I see the {name} I"
+                 f" up to it, walk at a slight angle to its left side, along it, and look behind it from there, then its right side. When I see the {name} I"
                  " walk up to it, stop right in front of it and beep once. You will be told the result; if I can't see the"
                  f" {blocker} at all I search the room instead." + cannot)
     return with_note(f"{note} {intro}", await robot.queue(f"find {name}", job, max_s, then=then))

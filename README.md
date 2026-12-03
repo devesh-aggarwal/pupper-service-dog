@@ -434,16 +434,21 @@ the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/b
 
 1. Look for the keys, then for the trash cans; neither in view, turn 60 degrees and look again (the usual
    full circle). The keys in view: the usual walk-up. No trash cans anywhere: the usual search of the room.
-2. Walk up to the trash cans with the usual walk-up, but stop `BEHIND_STANDOFF_M` (0.9 m) in front of them,
-   saying nothing and beeping nothing.
-3. From there, by the odometry (the IMU measures the turns): turn left, walk `BEHIND_SIDE_M` (1.2 m), turn
-   back, walk `BEHIND_PAST_M` (1.9 m) past them, turn to face across their back, and look twice
-   (`BEHIND_LOOKS`). Keys seen: the usual walk-up, and one beep there.
-4. Not seen, or that side not open: walk back to the front the same way, and do the same on the right side.
-   Still nothing: it says it went round and looked, and stops (no roaming).
+2. Walk up to the trash cans with the usual walk-up, but stop about `BEHIND_STANDOFF_M` (1 m) in front of them,
+   saying nothing and beeping nothing. How far their front face then is comes from their last box and, when the
+   phone's LiDAR measures, its middle strip (`range_ahead_m`).
+3. From there, by the odometry (the IMU measures the turns): walk at a slight angle (about 35 degrees) to the
+   spot beside their front-left corner, `BEHIND_SIDE_M` (0.7 m) to the side of their middle, then along their
+   side. 0.5 m past their front, turn to face across them and look twice (`BEHIND_LOOKS`); not seen, 0.5 m
+   further and look again (`BEHIND_STEPS_M`). Keys seen: the usual walk-up, and one beep there.
+4. Not seen: back the way it came, and the same on the right side. Still nothing: it says where it looked from,
+   and stops (no roaming). A leg that something stops (the obstacle rule, on every tick) still ends in a look
+   from where it stopped.
 
-The left side always comes first. The three distances are for bins about 1.2 m wide and 0.6 m deep; for
-something bigger, change them at the top of `lab/blind_mode.py` and restart the server. Where "behind"
+The left side always comes first. It needs about 1 m of floor beside the thing and 0.5 m behind it; a wall
+1 m behind it is fine. The first version (2026-12-03) stepped 1.2 m to the side at 90 degrees and then 1.9 m
+ahead: on the robot the sideways step ran into the handler standing beside Pupper on the leash, and the rest
+would have met the wall. The distances are at the top of `lab/blind_mode.py`. Where "behind"
 comes from, in this order: Gemini's `near` argument ("behind", "past", "the other side of" a thing), the same
 words inside `what`, and the person's own
 words as the robot server heard them in the last 20 s (`POST /heard`, `lab/attention.py`), so the routine
@@ -455,9 +460,9 @@ the `find` tool started ends (the thing reached, lost or not found) collapse wat
 (`collapse_watch.rearm`): also not the five quiet minutes after an earlier "I'm okay", and also if someone
 had turned it off. An emergency already in progress is left alone, and so is go get help's own search.
 
-With `robot/start.sh`'s default (`PUPPER_DEPTH_OBSTACLES=off`) only a thing the detector can name (a person,
-a chair) stops a leg of the routine, so it needs open floor: about 1.2 m clear on each side of the thing's
-middle and about 1 m behind it. Bins against a wall need other distances.
+While the phone's LiDAR streams, anything it measures within 0.45 m ahead stops a leg (whatever
+`PUPPER_DEPTH_OBSTACLES` says), and so does a person or chair the detector names. Keep the leash and cables out
+of the phone's view, and stand behind Pupper, not beside it.
 
 **Finding** (`find(what, max_seconds)`). "Where is my cup?", "find my keys". Cheapest step first:
 look (the object detector's word for a thing it has a class for, else Gemma's yes or no through

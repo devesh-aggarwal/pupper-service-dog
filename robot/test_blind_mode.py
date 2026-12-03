@@ -773,7 +773,7 @@ async def find_tests() -> None:
     room.close()
     outcomes = rig.outcomes(start)
     check("the backpack behind the chair (hidden at the start): Pupper says it goes to the chair and around it first",
-          not first and res.ok and "walk up to it, step round its left side" in res.message, res.message)
+          not first and res.ok and "slight angle to its left side" in res.message, res.message)
     check("... and goes round the chair and reaches the backpack", any("reached the backpack" in o for o in outcomes), str(outcomes))
     check("... never touching the chair", room.min_block > 0.05, f"{room.min_block:.2f} m from the chair at the closest")
     await call(rig, "stop")
@@ -1186,12 +1186,15 @@ async def behind_tests() -> None:
         check("... finds the keys behind them, from the left side", any("found the keys behind the trash cans, from its left side" in o
               for o in out), str(out))
         check("... then walks up to the keys and beeps once there", any("reached the keys" in o and "beeped once" in o for o in out), str(out))
-        check("... without ever coming near the trash cans (0.35 m from their middle to their edge)", y.nearest >= 0.6,
+        check("... never touching the trash cans (their edge is 0.35 m from their middle; the keys lie 0.45 m behind it)", y.nearest >= 0.5,
               f"nearest {y.nearest:.2f} m from their middle")
         k = y.bearing_to("keys")
         check("... and ends at the keys, facing them", k[1] <= 0.5 and abs(k[0]) <= 25, f"{k[1]:.2f} m, {k[0]:+.0f} deg")
         check("... collapse watch waited while it went round", y.held > 50, f"{y.held} ticks")
         first = list(y.sent)
+        early = first[:next(i for i, (vx, wz) in enumerate(first) if vx > 0 and i > 60 and first[i - 1][0] == 0)]
+        swung = abs(sum(wz for _, wz in early[-80:])) / tt.LLM_CMD_RATE
+        check("... it passes their side at a slight angle (no 90-degree step to the side)", swung <= 45.0, f"turned {swung:.0f} degrees")
         blind.stop_beacon()
         rig.close()
 
@@ -1204,15 +1207,15 @@ async def behind_tests() -> None:
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: yy < 0)
         check("keys that can't be seen from the left: it comes back and finds them from the right side",
               any("from its right side" in o for o in out) and any("reached the keys" in o for o in out), str(out))
-        check("... still clear of the trash cans", y.nearest >= 0.6, f"nearest {y.nearest:.2f} m")
+        check("... still clear of the trash cans", y.nearest >= 0.5, f"nearest {y.nearest:.2f} m")
         blind.stop_beacon()
         rig.close()
 
         before = deaf.EVENTS.last_id
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: False)
-        check("no keys behind them: it says it went round both sides, and stops", any("no keys behind the trash cans" in o
+        check("no keys behind them: it says it went round both sides, and stops", any("no keys seen behind the trash cans" in o
               and "left side" in o and "right side" in o for o in out) and not blind.beaconing(), str(out))
-        check("... and Gemini hears it", any("no keys behind" in e.get("for_gemini", "") for e in events_since(before)))
+        check("... and Gemini hears it", any("no keys seen behind" in e.get("for_gemini", "") for e in events_since(before)))
         check("... and a new search can start", blind.EXPLORING["name"] == "" and blind.WANTED["name"] == "")
         rig.close()
 
