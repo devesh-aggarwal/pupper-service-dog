@@ -553,6 +553,16 @@ the right of the middle; left is negative), `PUPPER_PHONE_FORWARD_M`, and `PUPPE
 point straight ahead, e.g. `PUPPER_PHONE_RIGHT_M=-0.08 robot/start.sh`. On the robot (2026-12-02): 15 frames a
 second at 256 x 192, upright, about 0.26 m up and 20 deg down on the first frame.
 
+**CPU.** On its first run beside a test (2026-12-02) the driver took 1.4 of the Pi's 4 cores (load 19): it worked
+on every frame the phone sent, at full size, with a fresh ground search each time and numpy's many maths threads,
+and the fisheye's depth (lower priority) fell to one frame every ~10 s, so `guide` said "the eyes service isn't
+running" and `find` only turned. Now it works on the newest frame at most 5 times a second (`PROCESS_HZ`), at half
+size (`STEP`), keeps last frame's ground while it still fits (`PRIOR_KEEP`: no search), with one maths thread and the
+eyes service's low priority (`nice 10`): about a quarter of the work per frame. The picture's rotation is fixed in
+`robot/start.sh` (`PUPPER_PHONE_ROTATION=0`, upright): on that run the automatic one once read a wall as the ground
+turned 90 deg and put every obstacle in the wrong strip. Automatic (`auto`) now needs a rotation to win 3 checks in a
+row by 1.5x, and a plane is the ground only with 15% of the points on it.
+
 Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down, upright coverage,
 an off-centre mount, pointed at the floor). The phone weighs about 200 g: check walking on the stand and slowly
 before a field test, and give it a bumper.

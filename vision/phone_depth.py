@@ -28,10 +28,14 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 import threading
 import time
 import urllib.request
+
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):  # one maths thread: on the robot, numpy's
+    os.environ.setdefault(_v, "1")  # BLAS threads took 1.4 cores and starved the fisheye's depth (2026-12-02)
 
 import numpy as np
 
@@ -56,8 +60,12 @@ DROP_FAR_M = 2.5  # drops are looked for this far ahead (beyond, the LiDAR's gra
 SEEN_M = 2.0  # a strip must have at least MIN_POINTS points within this (ground or not) to count as looked at
 MIN_POINTS = 12  # ... and a thing or a drop needs this many points to count (one stray return isn't a wall)
 GROUND_TOL_M = 0.02  # RANSAC: a point within this of the plane is ground
+MIN_GROUND_SHARE = 0.15  # ... and a plane is the ground only with at least this share of the points on it
 CONF_MIN = 1  # the LiDAR's confidence map: 0 low, 1 medium, 2 high
 POST_HZ = 10.0
+PROCESS_HZ = 5.0  # frames worked on per second at most (the phone sends 15-60): the newest one, the rest skipped
+STEP = 2  # the depth map is worked on at every STEP-th pixel each way (256 x 192 -> 128 x 96): plenty for 3 cm
+NICE = 10  # the same low priority as the fisheye's eyes service, so neither can starve the other
 ONCE_FRAMES = 20  # --once: frames to learn the body mask from before it answers
 ROBOT_URL = "http://localhost:8000"
 
@@ -115,32 +123,53 @@ def rotate_xy(pts: np.ndarray, deg: int) -> np.ndarray:
     return np.stack([x * c - y * s_, x * s_ + y * c, pts[:, 2]], axis=1)
 
 
-ORIENT = {"deg": None, "frames": 0}  # the image rotation that puts the ground below (found by itself, re-checked)
+ORIENT = {"deg": None, "frames": 0, "ground": None, "rival": None, "wins": 0}  # the image rotation that puts the ground
+#   below (found by itself, re-checked), last frame's ground, and a rival rotation that has been beating it
 ORIENT_EVERY = 50  # frames between re-checks of all four
+SWITCH_WINS, SWITCH_RATIO = 3, 1.5  # another rotation takes over only after winning this many re-checks in a row, by this
+#   much (on the robot one frame of a wall turned 90 deg won once, and every obstacle went to the wrong strip)
+PRIOR_KEEP = 0.25  # last frame's ground is kept (refined, no search) while at least this share of the points are on it
 
 
 def orient(pts: np.ndarray) -> tuple[int, tuple[np.ndarray, float] | None]:
-    """Which way the picture is turned: of 0, 90, 180, 270 deg, the one whose ground plane has the most points (the
-    last one first, all four every ORIENT_EVERY frames or when it fails). (deg, ground) or (deg, None)."""
+    """Which way the picture is turned: of 0, 90, 180, 270 deg, the one whose ground plane has the most points. The
+    last one is kept while its ground fits (last frame's ground first: no search, see PRIOR_KEEP); all four are
+    tried every ORIENT_EVERY frames or when it fails, and another rotation takes over only after beating it
+    SWITCH_WINS re-checks in a row by SWITCH_RATIO. (deg, ground) or (deg, None)."""
     ORIENT["frames"] += 1
     last = ORIENT["deg"]
-    if last is not None and ORIENT["frames"] % ORIENT_EVERY:
-        g = fit_ground(rotate_xy(pts, last), with_count=True)
-        if g is not None:
-            return last, g[:2]
+    g_last = None
+    if last is not None:
+        g_last = fit_ground(rotate_xy(pts, last), with_count=True, prior=ORIENT["ground"])
+        if g_last is not None and ORIENT["frames"] % ORIENT_EVERY:
+            ORIENT["ground"] = g_last[:2]
+            return last, g_last[:2]
     best = (None, None, -1)
     for deg in (0, 90, 180, 270):
-        g = fit_ground(rotate_xy(pts, deg), with_count=True)
+        g = g_last if deg == last else fit_ground(rotate_xy(pts, deg), with_count=True)
         if g is not None and g[2] > best[2]:
             best = (deg, g[:2], g[2])
     if best[0] is None:
         return (last or 0), None
-    ORIENT["deg"] = best[0]
-    return best[0], best[1]
+    if last is None:
+        ORIENT.update(deg=best[0], ground=best[1], rival=None, wins=0)
+        return best[0], best[1]
+    if best[0] != last and (g_last is None or best[2] >= SWITCH_RATIO * g_last[2]):
+        ORIENT["wins"] = ORIENT["wins"] + 1 if ORIENT["rival"] == best[0] else 1
+        ORIENT["rival"] = best[0]
+        if ORIENT["wins"] >= SWITCH_WINS:  # sustained: the phone really was turned on its mount
+            ORIENT.update(deg=best[0], ground=best[1], rival=None, wins=0)
+            return best[0], best[1]
+        ORIENT["frames"] -= 1  # check again next frame, not in ORIENT_EVERY
+        return last, (g_last[:2] if g_last is not None else None)
+    ORIENT.update(rival=None, wins=0)
+    if g_last is not None:
+        ORIENT["ground"] = g_last[:2]
+    return last, (g_last[:2] if g_last is not None else None)
 
 
 def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: int = 120,
-               with_count: bool = False) -> tuple | None:
+               with_count: bool = False, prior: tuple[np.ndarray, float] | None = None) -> tuple | None:
     """The ground plane (unit normal n pointing up, offset d: n.p + d = height above the ground) by RANSAC on the
     points below the camera's axis. None when there isn't a plausible one (no ground in view)."""
     rng = rng or np.random.default_rng(0)
@@ -151,6 +180,10 @@ def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: i
     if len(cand) > 4000:
         cand = cand[rng.choice(len(cand), 4000, replace=False)]
     best, best_n = None, 0
+    if prior is not None:  # last frame's ground still fits (the usual case): refine it, no search
+        inl = np.abs(cand @ prior[0] + prior[1]) < GROUND_TOL_M
+        if inl.sum() >= max(40, PRIOR_KEEP * len(cand)):
+            best, best_n, iters = (prior[0], prior[1], inl), int(inl.sum()), 0
     for _ in range(iters):
         a, b, c = cand[rng.choice(len(cand), 3, replace=False)]
         n = np.cross(b - a, c - a)
@@ -166,8 +199,8 @@ def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: i
         inl = np.abs(cand @ n + d) < GROUND_TOL_M
         if inl.sum() > best_n:
             best, best_n = (n, d, inl), int(inl.sum())
-    if best is None or best_n < 40:
-        return None
+    if best is None or best_n < max(40, MIN_GROUND_SHARE * len(cand)):
+        return None  # (a plane through a few points where a wall meets the floor isn't the ground: it was, turned 90 deg)
     n, d, inl = best
     g = cand[inl]  # refine on the inliers: least squares through their centroid
     c0 = g.mean(axis=0)
@@ -198,7 +231,9 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
         pts = rotate_xy(raw, rotation)
     else:
         pts = rotate_xy(raw, rotation)
-        g = fit_ground(pts)
+        prior = ORIENT["ground"] if ORIENT.get("fixed") == rotation else None
+        g = fit_ground(pts, prior=prior)  # last frame's ground first: refined, no search, while it fits
+        ORIENT.update(fixed=rotation, ground=g)
     if g is None:
         return {"ground": None, "strips": {}}
     n, d = g
@@ -247,6 +282,14 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
 
 
 # ---------------------------------------------------------------- the stream (Record3D) and the posting
+def shrink(depth, conf, fx, fy, cx, cy, step: int = STEP):
+    """Every step-th pixel each way, and the lens numbers to match."""
+    if step <= 1:
+        return depth, conf, fx, fy, cx, cy
+    c = conf[::step, ::step] if conf is not None and getattr(conf, "shape", None) == depth.shape else conf
+    return depth[::step, ::step], c, fx / step, fy / step, cx / step, cy / step
+
+
 def post(url: str, body: dict) -> None:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
@@ -292,13 +335,13 @@ class Stream:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--robot", default=ROBOT_URL)
-    import os
-
     env = lambda k, v: float(os.environ.get(k, v))  # noqa: E731  (robot/start.sh passes these through)
     ap.add_argument("--right-m", type=float, default=env("PUPPER_PHONE_RIGHT_M", 0.0),
                     help="how far the phone is to the right of the fisheye camera (left: negative), metres")
     ap.add_argument("--forward-m", type=float, default=env("PUPPER_PHONE_FORWARD_M", 0.0),
                     help="how far ahead of the fisheye camera at Pupper's front (behind: negative), metres")
+    ap.add_argument("--rotation", default=os.environ.get("PUPPER_PHONE_ROTATION", "auto"),
+                    help="how the picture comes turned: 0, 90, 180 or 270 (fixed: our mount is upright, 0), or auto")
     ap.add_argument("--mask-bottom", type=float, default=env("PUPPER_PHONE_MASK_BOTTOM", 0.0),
                     help="this share of the picture's rows, from the bottom, is always left out (Pupper's body blocks it)")
     ap.add_argument("--yaw-deg", type=float, default=env("PUPPER_PHONE_YAW_DEG", 0.0),
@@ -309,6 +352,11 @@ def main() -> None:
     ap.add_argument("--save-every", type=float, default=2.0)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    try:
+        os.nice(NICE)
+    except OSError:
+        pass
+    rotation = None if str(a.rotation).lower() == "auto" else int(a.rotation)
     stream = Stream()
     waiting_said = False
     while True:
@@ -320,7 +368,7 @@ def main() -> None:
             continue
         log.info("iPhone connected: streaming LiDAR depth")
         waiting_said = False
-        last_post, frames, t0, saved_at = 0.0, 0, time.time(), 0.0
+        last_post, frames, t0, saved_at, worked_at = 0.0, 0, time.time(), 0.0, 0.0
         body = BodyMask(a.mask_bottom)
         said_at = 0.0
         while not stream.stopped.is_set():
@@ -328,11 +376,16 @@ def main() -> None:
             if f is None:
                 continue
             taken = time.time()
-            blocked = body.update(f[0], f[1])
             frames += 1
+            if not a.once and taken - worked_at < 1.0 / PROCESS_HZ:
+                continue  # the phone sends 15-60 a second: work on the newest at PROCESS_HZ, skip the rest
+            worked_at = taken
+            f = shrink(*f)
+            blocked = body.update(f[0], f[1])
             if a.once and frames < ONCE_FRAMES:  # learn the body mask over a few frames first
                 continue
-            res = strips(*f[:1], *f[2:], conf=f[1], mount=(a.right_m, a.forward_m, a.yaw_deg), mask=blocked)
+            res = strips(*f[:1], *f[2:], conf=f[1], mount=(a.right_m, a.forward_m, a.yaw_deg), mask=blocked,
+                         rotation=rotation)
             res["blocked_share"] = round(float(blocked.mean()), 2)
             if taken - said_at >= 30.0:
                 said_at = taken
@@ -350,13 +403,11 @@ def main() -> None:
                                     strips=json.dumps(res))
             if a.once:
                 print(json.dumps(res, indent=1), flush=True)
-                import os
-
                 os._exit(0)  # (record3d's library crashes tearing a live stream down at a normal exit)
             if taken - last_post < 1.0 / POST_HZ:
                 continue
             last_post = taken
-            payload = {"ground": res["ground"], "fps": round(frames / max(1e-3, taken - t0), 1),
+            payload = {"ground": res["ground"], "fps": round(frames / max(1e-3, taken - t0), 1), "worked_hz": PROCESS_HZ,
                     "strips": [{"name": n, **st} for n, st in res["strips"].items()], "frame_age_s": time.time() - taken}
             try:
                 post(a.robot + "/vision/phone", payload)

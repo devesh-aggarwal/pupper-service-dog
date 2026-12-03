@@ -139,7 +139,7 @@ def main() -> int:
     # ---- mounted sideways: Record3D may send the picture turned. It finds which way is down by itself.
     base = scene(walls=[(1.2, -3, 3, 1.0)])
     for k, label in ((1, "turned 90 deg"), (3, "turned 270 deg"), (2, "upside down")):
-        pd.ORIENT.update(deg=None, frames=0)
+        pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
         img = np.rot90(base, k)
         h2, w2 = img.shape  # the lens centre moves with the picture (square pixels: f stays)
         r = pd.strips(img, F, F, w2 / 2, h2 / 2)
@@ -147,7 +147,7 @@ def main() -> int:
         check(f"the picture {label}: the ground found the right way up, the wall still 1.2 m ahead, all three strips",
               g.get("tilt_deg") is not None and abs(g["tilt_deg"] - 15) < 2 and set(r["strips"]) == {"center-left", "center", "center-right"}
               and abs(r["strips"]["center"]["closest_m"] - 1.2) < 0.12, f"{g} {r['strips']}")
-    pd.ORIENT.update(deg=None, frames=0)
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
 
     # ---- 70% of the view blocked by Pupper's own body (the mount, as on the robot): it learns the mask and uses the rest
     view = scene(walls=[(1.3, -3, 3, 1.0)])
@@ -156,7 +156,7 @@ def main() -> int:
     body = pd.BodyMask()
     for _ in range(25):
         m = body.update(blocked_view)
-    pd.ORIENT.update(deg=None, frames=0)
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
     r = pd.strips(blocked_view, F, F, W / 2, H / 2, mask=m)
     s = r["strips"]
     check("70% of the view blocked: the mask learns it (about 70% of the pixels)", 0.65 <= m.mean() <= 0.75, f"{m.mean():.2f}")
@@ -176,7 +176,7 @@ def main() -> int:
     body = pd.BodyMask(0.6)
     for dd in fx["depths"]:
         m = body.update(dd.astype(np.float32), fx["conf"])
-    pd.ORIENT.update(deg=None, frames=0)
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
     r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m)
     check("real frame, body in the bottom of the view: the ground found in the top part (about 0.33 m down, 31 deg)",
           r["ground"] is not None and abs(r["ground"]["height_m"] - 0.33) < 0.05 and abs(r["ground"]["tilt_deg"] - 31) < 5,
@@ -226,8 +226,8 @@ def main() -> int:
             frames_left["n"] -= 1
             return scene(walls=[(1.2, -3, 3, 1.0)]), None, F, F, W / 2, H / 2
 
-    real_stream, real_post, real_hz, real_argv = pd.Stream, pd.post, pd.POST_HZ, sys.argv
-    pd.Stream, pd.post, pd.POST_HZ = FakeStream, lambda url, body: posts.append(body), 1e6
+    real_stream, real_post, real_hz, real_argv, real_work = pd.Stream, pd.post, pd.POST_HZ, sys.argv, pd.PROCESS_HZ
+    pd.Stream, pd.post, pd.POST_HZ, pd.PROCESS_HZ = FakeStream, lambda url, body: posts.append(body), 1e6, 1e6
     sys.argv = ["phone_depth.py"]
     crashed = None
     try:
@@ -237,10 +237,61 @@ def main() -> int:
     except Exception as e:
         crashed = e
     finally:
-        pd.Stream, pd.post, pd.POST_HZ, sys.argv = real_stream, real_post, real_hz, real_argv
+        pd.Stream, pd.post, pd.POST_HZ, sys.argv, pd.PROCESS_HZ = real_stream, real_post, real_hz, real_argv, real_work
     check("the driver's loop: 30 frames in a row, every one posted, no crash", crashed is None and len(posts) == 30
           and all(any(st["name"] == "center" and abs(st["closest_m"] - 1.2) < 0.15 for st in p["strips"]) for p in posts),
           f"{crashed!r}, {len(posts)} posts")
+
+    # ---- CPU: on the robot the driver took 1.4 cores (every frame, full size, a fresh ground search each time, many
+    # maths threads) and starved the fisheye's depth. Now: the newest frame at PROCESS_HZ, half size, last ground reused.
+    frames_left["n"] = 30
+    posts.clear()
+    pd.Stream, pd.post, pd.POST_HZ = FakeStream, lambda url, body: posts.append(body), 1e6
+    sys.argv = ["phone_depth.py"]
+    try:
+        pd.main()
+    except SystemExit:
+        pass
+    finally:
+        pd.Stream, pd.post, pd.POST_HZ, sys.argv = real_stream, real_post, real_hz, real_argv
+    check(f"30 frames arriving at once: only the newest worked on, at most PROCESS_HZ ({pd.PROCESS_HZ:g}/s): 1 here",
+          len(posts) == 1, f"{len(posts)} worked on")
+    import time as _t
+
+    full = scene(walls=[(1.2, -3, 3, 1.0)])
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    t0 = _t.perf_counter()
+    for _ in range(20):
+        pd.strips(full, F, F, W / 2, H / 2)  # the old way: full size, auto, a search every frame
+    before = (_t.perf_counter() - t0) / 20
+    small = pd.shrink(full, None, F, F, W / 2, H / 2)
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    r0 = pd.strips(small[0], *small[2:], rotation=0)
+    t0 = _t.perf_counter()
+    for _ in range(20):
+        r = pd.strips(small[0], *small[2:], rotation=0)
+    after = (_t.perf_counter() - t0) / 20
+    check(f"a frame now costs a fraction of before ({1000 * after:.1f} ms vs {1000 * before:.1f} ms here), same answer",
+          after < before / 3 and abs(r["strips"]["center"]["closest_m"] - 1.2) < 0.12
+          and r["ground"] is not None and r0["strips"]["center"]["closest_m"] == r["strips"]["center"]["closest_m"],
+          f"{1000 * after:.1f} vs {1000 * before:.1f} ms; {r['strips'].get('center')}")
+
+    # ---- orientation: one odd frame (a wall that fits better turned 90 deg) doesn't flip it; a real remount does
+    upright = scene(walls=[(1.2, -3, 3, 1.0)])
+    turned = np.rot90(upright, 1)
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    for _ in range(3):
+        pd.strips(upright, F, F, W / 2, H / 2)
+    r = pd.strips(turned, F, F, H / 2, W / 2)
+    check("auto: one frame that fits better turned doesn't flip the orientation (no strips that frame instead)",
+          pd.ORIENT["deg"] == 0 and r["strips"] == {}, f"deg {pd.ORIENT['deg']}, {r['strips']}")
+    for _ in range(pd.SWITCH_WINS):
+        r = pd.strips(turned, F, F, H / 2, W / 2)
+    check(f"... but {pd.SWITCH_WINS} in a row (the phone really was turned on its mount) does, and reads right again",
+          pd.ORIENT["deg"] != 0 and abs(r["strips"]["center"]["closest_m"] - 1.2) < 0.12, f"deg {pd.ORIENT['deg']}, {r['strips']}")
+    r = pd.strips(turned, F, F, H / 2, W / 2, rotation=0)
+    check("with the rotation fixed (start.sh: PUPPER_PHONE_ROTATION=0) a turned picture is never re-read: no ground",
+          r["ground"] is None and r["strips"] == {}, str(r))
 
     # ---- the merge (lab/vision.py): each strip takes the nearer; a drop is in the way; unknown is closed
     import vision
