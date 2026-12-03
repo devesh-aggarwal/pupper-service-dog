@@ -83,6 +83,15 @@ if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL
 else
   echo "      eyes: python3 -m pip install -r $REPO/vision/requirements.txt mediapipe  (blind mode can't see until then)"
 fi
+# The iPhone Pro's LiDAR (vision/phone_depth.py): measured depth for the middle of the view, 10 a second, merged with
+# the fisheye's (lab/vision.py). It waits for an iPhone streaming over USB (Record3D's USB mode) and connects when
+# one is plugged in. Needs ~/.venvs/phone with record3d (README, "The iPhone's LiDAR"). PUPPER_PHONE=off skips it.
+pkill -f "[v]ision/phone_depth.py" 2>/dev/null
+PHONE_PY=$HOME/.venvs/phone/bin/python
+if [ "${PUPPER_PHONE:-on}" = "on" ] && [ -x "$PHONE_PY" ] && "$PHONE_PY" -c "import record3d" 2>/dev/null; then
+  setsid nohup "$PHONE_PY" -u $REPO/vision/phone_depth.py > $LOG/phone.log 2>&1 < /dev/null &
+  echo "      phone LiDAR: connects to an iPhone streaming over USB (log $LOG/phone.log)"
+fi
 
 if [ $KIOSK = 0 ]; then
   echo "[3/3] ready. From a laptop:  ssh -N -L 8000:localhost:8000 pi@<pupper>  then open http://localhost:8000"
