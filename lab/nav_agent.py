@@ -442,19 +442,23 @@ def side_ranges(max_age_s: float = 4.0) -> dict[float, float] | None:
 
 def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.0,
                    prefer: dict[float, float] | None = None, *, clear: float = CLEAR_M,
-                   side_m: float = SIDE_M) -> float | None:
+                   side_m: float = SIDE_M, unknown: frozenset | set = frozenset()) -> float | None:
     """Which way to walk, relative to straight ahead (+ right), to make progress toward a goal at goal_rel
     through what is open; None when nothing is. Straight at the goal when that is open; otherwise the open
     direction that leads closest to it. side (+1 right, -1 left): going around something on that side
     already, keep to it while it is open (else turning one way, then the other, rocks it in place). clear,
-    side_m: how open a direction and its neighbours must be (guide mode asks for more: a person follows)."""
+    side_m: how open a direction and its neighbours must be (guide mode asks for more: a person follows). unknown:
+    the bearings nothing has looked at (vision.unknown_strips: the sides, while the phone's LiDAR is the depth sense).
+    Never walked toward, but beside a direction that is open they leave room for the body: a step toward +30 deg
+    turns Pupper that way, so the phone sees the side before the body gets there (the supervisor still stops a
+    step at anything close ahead)."""
     if abs(goal_rel) > 75.0:  # the goal is behind: turn toward it in place first (the strips only see ahead)
         return goal_rel
 
     def room(b: float) -> bool:
         """Open ahead that way, and room for the body on both sides of it (the next strips over)."""
-        near = [r for s, r in ranges.items() if 0 < abs(s - b) <= 30.0]
-        return ranges[b] >= clear and all(r >= side_m for r in near)
+        near = [r for s, r in ranges.items() if 0 < abs(s - b) <= 30.0 and s not in unknown]
+        return b not in unknown and ranges[b] >= clear and all(r >= side_m for r in near)
 
     nearest = min(ranges, key=lambda s: abs(s - goal_rel))
     if room(nearest) and abs(nearest - goal_rel) <= 20.0:
@@ -623,7 +627,8 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             plan_ranges = grass_ranges(plan_ranges, grass)
             prefer = {b: (prefer or {}).get(b, 1.0) * (1.0 - (grass.get(n) or {}).get("ahead", 0.0))
                       for n, b in SECTORS}
-        choice = choose_heading(rel, plan_ranges, side, prefer)
+        unknown = {b for n, b in SECTORS if n in vision.unknown_strips()}
+        choice = choose_heading(rel, plan_ranges, side, prefer, unknown=unknown)
         if grass and choice != choose_heading(rel, grass_ranges(ranges, None), side):
             grass_held_at = robot.now()
         if grass and choice is None and choose_heading(rel, ranges, side) is not None:  # only grass is open
@@ -632,16 +637,26 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
                 return grass_out(robot, grass, walked, f"only grass ahead for {GRASS_AHEAD_S:.0f} s")
         else:
             grass_since = None
-        if choice is None or choice == rel:
+        # Nothing open that it has seen, but a side nothing has looked at yet (the phone's LiDAR sees the middle):
+        # turn in place to look that way, keeping to one side (else it turns one way, then the other, in place).
+        look = None
+        if choice is None and unknown:
+            looks = [b for b in unknown if not side or b * side > 0] or sorted(unknown)
+            look = min(looks, key=lambda b: abs(b - rel))
+        if (choice is None and look is None) or choice == rel:
             side = 0.0  # the way to the goal is open (or nothing is): no side to keep to
-        elif not side and choice:
-            side = math.copysign(1.0, choice)
+        elif not side and (choice or look):
+            side = math.copysign(1.0, choice or look)
         want = wz = 0.0
         why = ""
         blocked = None
         held_by = ""  # what in front of it holds it in place (no step forward): the leash's STOP
         slowed = ""
-        if choice is None:
+        if choice is None and look is not None:  # (not stuck: the progress watchdog ends a look that finds nothing)
+            wz = -math.copysign(speeds.turn / 2, look)
+            slowed = f"looking {'right' if look > 0 else 'left'}: nothing has seen that way yet"
+            steer = None
+        elif choice is None:
             why = "nothing open ahead" if not grass_since else "only grass ahead"
             steer = None
         elif abs(choice) > TURN_IN_PLACE_DEG or (ranges.get(0.0, OPEN_M) < CLEAR_M and abs(choice) > 20.0):

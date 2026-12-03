@@ -227,6 +227,13 @@ def main() -> int:
             return scene(walls=[(1.2, -3, 3, 1.0)]), None, F, F, W / 2, H / 2
 
     real_stream, real_post, real_hz, real_argv, real_work = pd.Stream, pd.post, pd.POST_HZ, sys.argv, pd.PROCESS_HZ
+    restarts: list = []
+
+    def fake_restart():  # the real one replaces the process (os.execv): here it ends the test
+        restarts.append(1)
+        raise SystemExit
+
+    pd.restart, pd.RESTART_WAIT_S = fake_restart, 0.0
     pd.Stream, pd.post, pd.POST_HZ, pd.PROCESS_HZ = FakeStream, lambda url, body: posts.append(body), 1e6, 1e6
     sys.argv = ["phone_depth.py"]
     crashed = None
@@ -256,6 +263,36 @@ def main() -> int:
         pd.Stream, pd.post, pd.POST_HZ, sys.argv = real_stream, real_post, real_hz, real_argv
     check(f"30 frames arriving at once: only the newest worked on, at most PROCESS_HZ ({pd.PROCESS_HZ:g}/s): 1 here",
           len(posts) == 1, f"{len(posts)} worked on")
+
+    # ---- the stream stopping: on 2026-12-02 a new Record3DStream in the same process never got frames again, and the
+    # library doesn't always say the stream stopped. Now: the app saying so, or no frame for STALL_S, starts the driver
+    # afresh (a new process).
+    check("the app ending the stream: the driver starts afresh, once (not a reconnect in the same process)",
+          len(restarts) == 2, f"{len(restarts)} restarts over the two runs above")
+
+    class SilentStream(FakeStream):
+        def frame(self, timeout=1.0):  # frames stop, and nothing says so
+            if frames_left["n"] <= 0:
+                _t.sleep(0.01)
+                return None
+            frames_left["n"] -= 1
+            return scene(walls=[(1.2, -3, 3, 1.0)]), None, F, F, W / 2, H / 2
+
+    import time as _t
+
+    frames_left["n"], real_stall = 5, pd.STALL_S
+    restarts.clear()
+    pd.Stream, pd.post, pd.STALL_S = SilentStream, lambda url, body: None, 0.2
+    sys.argv = ["phone_depth.py"]
+    t0 = _t.time()
+    try:
+        pd.main()
+    except SystemExit:
+        pass
+    finally:
+        pd.Stream, pd.post, pd.STALL_S, sys.argv = real_stream, real_post, real_stall, real_argv
+    check("frames stopping with no word from the app: after STALL_S without one, the driver starts afresh",
+          restarts == [1] and _t.time() - t0 < 2.0, f"{restarts}, {_t.time() - t0:.1f} s")
     import time as _t
 
     full = scene(walls=[(1.2, -3, 3, 1.0)])
@@ -334,6 +371,35 @@ def main() -> int:
     fish({})
     check("the phone stale, the fisheye fresh: just the fisheye's", {s["name"]: s["closest_m"] for s in vision.fresh_freespace()}
           == {n: 2.0 for n in vision.STRIPS})
+
+    # ---- the phone as the depth sense (the fisheye's depth model stands down while it measures): the sides nobody
+    # looked at are unknown (closed, and navigation turns to look at them); the segmenter's own posts ride on the
+    # phone's strips, so the grass rule still applies
+    vision.FREESPACE["time"] = time.time() - 10
+    vision.update_phone([{"name": n, "closest_m": 3.0, "drop_m": None, "cover": 1.0}
+                         for n in ("center-left", "center", "center-right")], frame_age_s=0.05)
+    check("the phone alone: the two sides nobody looked at are unknown (still closed, 0 m), the middle three not",
+          vision.unknown_strips() == {"left", "right"}
+          and all(st["closest_m"] == 0.0 for st in vision.fresh_freespace() if st["name"] in ("left", "right")),
+          str(vision.unknown_strips()))
+    vision.update_surface([{"name": "center", "grass_frac": 0.9, "grass_near_frac": 0.8, "sidewalk_frac": 0.1},
+                           {"name": "nowhere", "grass_frac": 1.0}], frame_age_s=0.1)
+    g = vision.grass_strips() or {}
+    check("the segmenter posting on its own: its grass rides on the phone's strips (the grass rule still sees it)",
+          g.get("center") == {"feet": 0.8, "ahead": 0.9} and "nowhere" not in g, str(g))
+    vision.SURFACE["time"] = time.time() - 10
+    check("... and an old one is dropped (no grass data: the rule stands aside, never an old answer)",
+          not (vision.grass_strips() or {}).get("center"), str(vision.grass_strips()))
+    vision.POSTERS.clear()
+    vision.update_surface([], frame_age_s=0.0)
+    check("the eyes posting only their segmenter (depth stood down for the phone): they still count as running",
+          vision.eyes_alive())
+    vision.PHONE["time"] = time.time() - 5
+    check("... but not once the phone has stopped (then the eyes must post depth again)", not vision.eyes_alive())
+    vision.update_phone([{"name": "center", "closest_m": 3.0, "drop_m": None, "cover": 1.0}], frame_age_s=0.05)
+    fish({})
+    check("with the fisheye's depth back, nothing is unknown", vision.unknown_strips() == set(), str(vision.unknown_strips()))
+    vision.PHONE.update(time=0.0, strips={})
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

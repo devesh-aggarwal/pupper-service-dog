@@ -372,9 +372,13 @@ async def guide(robot: Robot, what: str) -> Result:
             if approaching:
                 choice: float | None = aim
             else:
-                choice = None if ranges is None else nav_agent.choose_heading(aim, ranges, side, clear=CLEAR_M, side_m=SIDE_M)
+                unknown = {b for n, b in blind.SECTORS if n in vision.unknown_strips()}
+                choice = None if ranges is None else nav_agent.choose_heading(aim, ranges, side, clear=CLEAR_M, side_m=SIDE_M,
+                                                                              unknown=unknown)
                 if choice is None and ranges is not None:  # nothing with room on both sides: turn to look past it
-                    wide = [b for b, r in ranges.items() if abs(b) >= 45.0 and r >= CLEAR_M and (not side or b * side > 0)]
+                    # (a side nothing has looked at yet counts: the phone's LiDAR sees it once Pupper faces it)
+                    wide = [b for b, r in ranges.items() if abs(b) >= 45.0 and (r >= CLEAR_M or b in unknown)
+                            and (not side or b * side > 0)]
                     if wide:
                         choice = min(wide, key=lambda b: abs(b - aim))
             toward = None if ranges is None else ranges[min(ranges, key=lambda b: abs(b - aim))]

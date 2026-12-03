@@ -563,6 +563,19 @@ eyes service's low priority (`nice 10`): about a quarter of the work per frame. 
 turned 90 deg and put every obstacle in the wrong strip. Automatic (`auto`) now needs a rotation to win 3 checks in a
 row by 1.5x, and a plane is the ground only with 15% of the points on it.
 
+**The phone is the depth sense while it streams.** The fisheye's depth model (about one frame every 3-5 s on the
+CPU, and over 2.5 s old is never trusted) stands down while the phone posts (`GET /vision` says `phone_live`), which
+gives the Pi back about a core; it comes straight back when the phone stops (its readings over 0.6 s old). The
+fisheye camera, the detector and the grass segmenter keep running: the segmenter posts its strips on its own
+(`POST /vision/surface`) and they ride on the phone's, so the grass rule still applies. The two sides (+-60 deg) are
+then **unknown**: still closed (never walked into), but navigation and `guide` turn in place to look at one when
+nothing they have seen is open, and beside an open diagonal they leave room for the body (a step toward 30 deg turns
+Pupper that way, so the phone sees the side before the body gets there). On 2026-12-03 `guide` refused a gap between
+a table and a chair: every strip but one read 0 m, because the fisheye's depth was too old and the phone saw too
+little of two strips. **The stream stopping**: when Record3D ends the stream, or no frame comes for 3 s (`STALL_S`),
+the driver starts again as a new process (a new connection in the same process never got frames again). If the app
+still says "waiting for connection", force-quit Record3D, unplug and replug the phone, and start the stream again.
+
 Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down, upright coverage,
 an off-centre mount, pointed at the floor). The phone weighs about 200 g: check walking on the stand and slowly
 before a field test, and give it a bumper.

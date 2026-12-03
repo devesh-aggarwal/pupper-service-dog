@@ -1331,6 +1331,28 @@ async def seamless_tests() -> None:
     rig.close()
     vision.PHONE.update(time=0.0, strips={})
 
+    # 3f. The phone's LiDAR as the only depth sense (the fisheye's depth model stands down while it measures): it sees
+    # the middle three strips, the sides are unknown. A wall across all three, 2 m ahead: it used to read every way
+    # closed and stop ("nothing open ahead"); now it turns in place to look at a side, finds the way round and walks on.
+    unknown = {60.0, -60.0}
+    check("choose_heading: a side nothing has looked at leaves room for the body beside an open diagonal",
+          agent.choose_heading(0.0, {0.0: 0.8, 30.0: 2.0, -30.0: 0.3, 60.0: 0.0, -60.0: 0.0}, unknown=unknown) == 30.0
+          and agent.choose_heading(0.0, {0.0: 0.8, 30.0: 2.0, -30.0: 0.3, 60.0: 0.0, -60.0: 0.0}) is None)
+    check("... but is never a way to walk itself",
+          agent.choose_heading(60.0, {0.0: 0.3, 30.0: 0.3, -30.0: 0.3, 60.0: 0.0, -60.0: 0.0}, unknown=unknown) is None)
+    rig, w = fresh(route(("north", 30, "Head north")), heading=0.0, obstacles=wall(2.0, -1.6, 1.6),
+                   depth_every=1e9, phone=True)  # the fisheye's depth: one post at the start, then nothing
+    before = deaf_mode.EVENTS.last_id
+    await rig.call("navigate", destination="Coupa Cafe")
+    w.advance()
+    looked = [e for e in nav_events(before) if "stuck" in e["text"] or "nothing open" in e["text"]]
+    check("phone LiDAR only, a wall across the middle 2 m ahead: it turns to look, goes round it and walks on",
+          w.y > 4.0 and w.clearance > 0.2, f"y={w.y:.1f}, clearance {w.clearance:.2f} m; {looked[:2]}")
+    check("... and never walked toward a side nobody had looked at (every step forward with depth seen ahead)",
+          all(age <= agent.DEPTH_STALE_S for age, vx in w.sent if vx > 0), "")
+    rig.close()
+    vision.PHONE.update(time=0.0, strips={})
+
     # 3c. The depth sense stops answering mid-walk: it stops stepping at once, then says it can't see and asks.
     rig, w = fresh(route(("north", 40, "Head north")), heading=0.0, depth_every=1e9)  # one post, at the start
     before = deaf_mode.EVENTS.last_id

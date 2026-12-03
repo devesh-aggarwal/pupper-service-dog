@@ -176,8 +176,11 @@ def attention_now(robot=None) -> bool:
 
 def eyes_alive() -> bool:
     """Is any eyes service posting at all (idle posts count)? The data may still be stale at this
-    instant: that is the gating, not a fault, and the eyes wake within half a second of a search."""
-    return any(time.time() - t <= EYES_ALIVE_S for t in POSTERS.values())
+    instant: that is the gating, not a fault, and the eyes wake within half a second of a search. While the phone's
+    LiDAR measures, the eyes post no depth (their depth model stands down): their segmenter's posts count then."""
+    now = time.time()
+    return any(now - t <= EYES_ALIVE_S for t in POSTERS.values()) or (phone_fresh() and bool(SURFACE["time"])
+                                                                      and now - SURFACE["time"] <= EYES_ALIVE_S)
 
 
 def others_fresh(source: str) -> bool:
@@ -207,6 +210,39 @@ PHONE: dict = {"time": 0.0, "strips": {}, "ground": None, "fps": None}
 PHONE_FRESH_S = 0.6  # a phone summary older than this isn't used (it posts at 10 Hz)
 PHONE_COVER_ALONE = 0.6  # a strip the phone sees less of than this (a diagonal, the phone upright) counts only together
 #                          with the fisheye's: alone, the part it doesn't see might hold anything (then: closed)
+
+
+# ---- the segmenter's surface on its own (vision/eyes.py, POST /vision/surface): while the phone measures depth, the
+# fisheye's depth model stands down to free the Pi's CPU, and the segmenter (the grass rule's) posts its strips here.
+# Merged onto the phone's strips the same way it rides on the fisheye's (fresh: at most FREESPACE_FRESH_S old).
+SURFACE: dict = {"time": 0.0, "strips": {}}
+SURFACE_KEYS = ("sidewalk_frac", "road_frac", "grass_frac", "grass_near_frac")
+
+
+def update_surface(strips: list, frame_age_s: float = 0.0) -> int:
+    """The segmenter's latest strips without depth: [{name, sidewalk_frac, road_frac, grass_frac, grass_near_frac}]."""
+    clean = {}
+    for st in strips or []:
+        try:
+            name = str(st["name"])
+            if name not in STRIPS:
+                continue
+            clean[name] = {k: max(0.0, min(1.0, float(st[k]))) for k in SURFACE_KEYS if st.get(k) is not None}
+        except (KeyError, TypeError, ValueError):
+            continue
+    try:
+        age = max(0.0, min(30.0, float(frame_age_s or 0.0)))
+    except (TypeError, ValueError):
+        age = 0.0
+    SURFACE.update(time=time.time() - age, strips=clean)
+    return len(clean)
+
+
+def _surface(name: str) -> dict:
+    """The segmenter's own strip (POST /vision/surface), when it is fresh; else nothing."""
+    if not SURFACE["time"] or time.time() - SURFACE["time"] > FREESPACE_FRESH_S:
+        return {}
+    return SURFACE["strips"].get(name, {})
 
 
 def update_phone(strips: list, frame_age_s: float = 0.0, ground: dict | None = None, fps: float | None = None) -> int:
@@ -265,12 +301,13 @@ def _merged() -> tuple[list[dict] | None, dict[str, float]]:
         if p is not None and f is None and p.get("cover", 1.0) < PHONE_COVER_ALONE:
             p = None  # the phone sees only part of it, and nothing else looked: closed below
         if p is None:
-            out.append(f if f is not None else {"name": n, "closest_m": 0.0, "near_frac": None, "nearness": None})
+            out.append(f if f is not None else {"name": n, "closest_m": 0.0, "near_frac": None, "nearness": None,
+                                                "unknown": True, **_surface(n)})  # closed: nobody looked
             ages[n] = fish_age if f is not None else float("inf")
             continue
         pm = min(p["closest_m"], p["drop_m"] if p["drop_m"] is not None else float("inf"))
         fm = strip_metres(f) if f is not None else float("inf")
-        st = dict(f) if f is not None else {"name": n}
+        st = dict(f) if f is not None else {"name": n, **_surface(n)}
         st.update(closest_m=round(min(pm, fm), 2), nearness=None, near_frac=None, phone=True)
         out.append(st)
         ages[n] = ph_age if pm <= fm else fish_age
@@ -300,6 +337,12 @@ def strip_ages() -> dict[str, float]:
     """Each strip's age, seconds: the phone's where its reading is the one that counts, else the fisheye's (inf:
     nothing). Navigation ages each strip by what it walked since its own look."""
     return _merged()[1]
+
+
+def unknown_strips() -> set[str]:
+    """The strips that read closed only because nothing has looked at them (the phone's LiDAR sees the middle three,
+    and the fisheye's depth stands down while it does): never walked into, but worth turning to look at."""
+    return {st["name"] for st in fresh_freespace() or [] if st.get("unknown")}
 
 
 def strip_blocked(st: dict) -> str | None:

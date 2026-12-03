@@ -520,13 +520,26 @@ def vision_phone(req: PhoneIn):
     return {"success": True, "strips": n}
 
 
+class SurfaceIn(BaseModel):
+    strips: list = []
+    frame_age_s: float = 0.0
+
+
+@app.post("/vision/surface")
+def vision_surface(req: SurfaceIn):
+    """The segmenter's strips on their own (grass, sidewalk, road), while the phone's LiDAR is the depth sense."""
+    n = behaviors.update_surface(req.strips, req.frame_age_s)
+    return {"success": True, "strips": n}
+
+
 @app.get("/vision")
 def vision(source: str = ""):
     """Everything the eyes posted, plus what an eyes service called ``source`` should do now: run at
     full rate (attention) or stand down (another service is posting)."""
     return {"detections": behaviors.VISION, "freespace": behaviors.FREESPACE, "target": behaviors.TARGET,
             "wanted": behaviors.WANTED, "attention": behaviors.attention_now(T()),
-            "others_posting": behaviors.others_fresh(source) if source else False}
+            "others_posting": behaviors.others_fresh(source) if source else False,
+            "phone_live": behaviors.phone_fresh()}  # the eyes' depth model stands down while the phone measures
 
 
 @app.get("/debug")
