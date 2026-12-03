@@ -357,6 +357,7 @@ const App: React.FC = () => {
           setApiKey={setApiKey} 
           config={config} 
           setConfig={setConfig} 
+          robotBridge={bridgeRef.current}
           onClose={() => setShowSettings(false)} 
         />
       )}

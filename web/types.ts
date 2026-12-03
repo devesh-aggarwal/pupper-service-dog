@@ -70,6 +70,14 @@ export interface MoveCommand {
   duration: number;
 }
 
+/** GET /gps, the parts the app shows (lab/navigation.py gps_state). */
+export interface GpsState {
+  status: { state: 'fix' | 'no_fix' | 'not_connected' | 'off'; text: string };
+  gps: { lat: number | null; lon: number | null; acc_m: number | null; age_s: number | null };
+  heading_deg: number | null;
+  north_source: string;
+}
+
 export interface SystemStatus {
   battery: {
     percentage: number | null;

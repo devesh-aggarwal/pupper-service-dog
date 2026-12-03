@@ -3,9 +3,9 @@
 The navigator itself (the agent that plans and drives, its local planner and its safety rules, and the
 navigate / navigation tools) is lab/nav_agent.py; this file is what it builds on:
 
-  GPS       fixes (GGA, or RMC when GGA is off) from an NMEA source the robot server reads (start_gps: a USB receiver such as a
-            VK-162 at /dev/ttyACM0, or an iPhone running GPS2IP at tcp://<phone>:11123; set PUPPER_GPS),
-            or from POST /gps. GPS2IP repeats its last fix between new ones; repeats don't count.
+  GPS       fixes (GGA, or RMC when GGA is off) from an NMEA source the robot server reads (start_gps: by default an
+            iPhone running GPS2IP, Pupper on its Personal Hotspot, at PHONE_GPS; PUPPER_GPS picks another, e.g. a USB
+            receiver such as a VK-162 at /dev/ttyACM1), or from POST /gps. GPS2IP repeats its last fix between new ones; repeats don't count.
   compass   the IMU's magnetometer-fused yaw (robot.yaw_deg), turned into a compass heading by
             NORTH_YAW_DEG (measured on the robot) or ~/.config/gemini-pupper/heading.json.
   routes    Google's Routes API (travel mode WALK): a list of steps, each an instruction and a line.
@@ -52,6 +52,12 @@ START_ACC_M = 20.0  # navigate needs a fix at least this good to ask for a route
 MAX_ROUTE_M = 2000.0  # a route longer than this is refused (probably the wrong place)
 
 R_EARTH = 6371000.0
+
+# The default GPS source: GPS2IP's TCP server on an iPhone whose Personal Hotspot Pupper is on (an iPhone's
+# hotspot is always 172.20.10.1). Not /dev/ttyACM0 any more: on this Pupper that is the haptic leash's board,
+# and the GPS reader sat on the leash's port. Not reachable (no hotspot, the app closed): the reader retries
+# every 5 s, and GET /gps says "not connected".
+PHONE_GPS = "tcp://172.20.10.1:11123"
 
 GPS: dict = {"lat": None, "lon": None, "acc_m": None, "time": 0.0, "source": ""}
 GPS_SOURCE: dict = {"source": "", "state": "off", "error": ""}
@@ -365,6 +371,26 @@ def where_now(robot: Robot) -> tuple[tuple[float, float] | None, float | None, s
     return to_xy(fix["lat"], fix["lon"], origin), head, ""
 
 
+def gps_status(robot: Robot) -> dict:
+    """Is Pupper getting GPS, in a word and a line (the app's Settings shows these).
+    state: 'fix' (a fresh position), 'no_fix' (the source is connected but has no fresh position),
+    'not_connected' (the source can't be reached) or 'off'."""
+    src, st = GPS_SOURCE["source"], GPS_SOURCE["state"]
+    if not src:
+        return {"state": "off", "text": "GPS is off" + (f" ({st})" if st and st != "off" else "")}
+    age = robot.now() - GPS["time"] if GPS["lat"] is not None else None
+    if age is not None and age <= GPS_STALE_S:
+        acc = f", accurate to about {GPS['acc_m']:.0f} m" if GPS["acc_m"] is not None else ""
+        return {"state": "fix", "text": f"Connected to {src}: position {age:.0f} s old{acc}"}
+    if st == "reading":
+        last = f"last position {age:.0f} s ago" if age is not None else "no position yet"
+        return {"state": "no_fix", "text": f"Connected to {src}, but no fresh position ({last}). Needs open sky"}
+    err = f": {GPS_SOURCE['error']}" if GPS_SOURCE["error"] else ""
+    hint = (" Is Pupper on the iPhone's hotspot, with GPS2IP open (TCP server on, screen on)?"
+            if src == PHONE_GPS else "")
+    return {"state": "not_connected", "text": f"Not connected to {src} ({st}{err}).{hint}"}
+
+
 def gps_state(robot: Robot) -> dict:
     """GET /gps: the fix, the compass and the route, for debugging."""
     fix = dict(GPS)
@@ -373,7 +399,7 @@ def gps_state(robot: Robot) -> dict:
     route = {k: v for k, v in ROUTE.items() if k != "steps"}
     if ROUTE:
         route["steps"] = [{k: v for k, v in st.items() if k != "points"} for st in ROUTE["steps"]]
-    return {"gps": fix, "source": dict(GPS_SOURCE), "heading_deg": None if head is None else round(head, 1),
+    return {"gps": fix, "source": dict(GPS_SOURCE), "status": gps_status(robot), "heading_deg": None if head is None else round(head, 1),
             "north_yaw_deg": north_yaw(), "north_source": north_source(), "route": route}
 
 
@@ -490,18 +516,17 @@ def _gps_thread(source: str) -> None:
         time.sleep(5.0)
 
 
+def gps_source() -> str:
+    """Where start_gps reads from: $PUPPER_GPS (a device path, tcp://host:port, or 'off'), else the phone."""
+    return os.environ.get("PUPPER_GPS", "").strip() or PHONE_GPS
+
+
 def start_gps() -> str:
-    """Start reading NMEA from $PUPPER_GPS (a device path or tcp://host:port; 'off' for none), else
-    /dev/ttyACM0 if a receiver is plugged in. The robot server calls this once."""
-    source = os.environ.get("PUPPER_GPS", "").strip()
+    """Start reading NMEA from gps_source() in the background. The robot server calls this once."""
+    source = gps_source()
     if source == "off":
         GPS_SOURCE.update(source="", state="off (PUPPER_GPS=off)", error="")
         return "GPS off (PUPPER_GPS=off)"
-    if not source and os.path.exists("/dev/ttyACM0"):
-        source = "/dev/ttyACM0"
-    if not source:
-        GPS_SOURCE.update(source="", state="no source", error="no receiver at /dev/ttyACM0 and PUPPER_GPS not set")
-        return "no GPS source (plug in a USB receiver, set PUPPER_GPS=tcp://<phone>:<port>, or POST /gps)"
     GPS_SOURCE.update(source=source, state="starting")
     threading.Thread(target=_gps_thread, args=(source,), daemon=True, name="gps").start()
     return f"reading GPS from {source}"
