@@ -2,12 +2,17 @@
 
 The robot's screen has no keyboard or touch input, so this writes the Gemini key
 and on-robot settings into the page's storage before the app loads, presses
-WAKE PUPPER, and presses it again whenever the Gemini session drops.
+WAKE PUPPER, and presses it again whenever the Gemini session drops. When the
+network changes under it (a new Wi-Fi network, or the internet coming back after a
+hotspot slept), Gemini Live's connection dies without the app noticing, so it
+reloads the page then (robot/netwatch.py), and WAKE PUPPER is pressed again.
 Usage (start.sh runs it):  python3 robot/kiosk.py <api-key-file>
 """
 import asyncio, json, sys, time, urllib.request
 
 import websockets
+
+from netwatch import NetWatch
 
 SETTINGS = {"robotApiUrl": "", "cameraSource": "server", "eyeTrackingSource": "server",
             "enableVideo": True, "enableAudio": True}
@@ -59,11 +64,17 @@ async def main(key_file):
         await asyncio.sleep(5)
         ok = await p.ev("(localStorage.getItem('pupster_api_key') || '').length > 0")
         print("kiosk: settings applied" if ok else "kiosk: WARNING settings not applied", flush=True)
+    watch = NetWatch()
     while True:  # press Wake whenever it shows, e.g. after the Gemini session drops
         try:
             async with websockets.connect(page_ws(), max_size=None) as ws:
                 p = Page(ws)
                 while True:
+                    why = await asyncio.to_thread(watch.tick, time.monotonic())
+                    if why:  # Gemini Live's socket died with the old network: reload, and Wake is pressed again
+                        print(time.strftime("%H:%M:%S"), f"kiosk: reloading the app: {why}", flush=True)
+                        await p.call("Page.reload", {"ignoreCache": False})
+                        await asyncio.sleep(5)
                     if await p.ev("""(() => { const b = [...document.querySelectorAll('button')]
                             .find(b => b.textContent.includes('WAKE PUPPER'));
                             if (b) { b.click(); return true; } return false; })()"""):

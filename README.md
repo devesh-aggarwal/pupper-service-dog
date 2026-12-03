@@ -193,6 +193,14 @@ as it used to (then a network can only be joined with Pupper stopped). `robot/wi
 terminal or over SSH/Tailscale, running or not: `robot/wifi.sh` lists the networks in range,
 `robot/wifi.sh "Andrew"` joins a saved one, `robot/wifi.sh "Name" PASSWORD` a new one; if joining fails it
 goes back to the network it was on. Nothing in it moves the robot.
+
+**Changing networks while it runs.** Gemini Live is one long connection from the app, and when Pupper's network
+changes (campus Wi-Fi to a hotspot) or drops for a while (an iPhone hotspot sleeps when its screen locks), it dies
+without the app noticing: on 2026-12-02 Pupper heard nothing after moving to the hotspot. So `robot/kiosk.py`
+watches the network (`robot/netwatch.py`): when Pupper's address changes, or Google's API answers again after
+two checks (20 s) without it, it reloads the app (after 6 s for a new network to settle; at most once in 20 s),
+and presses WAKE PUPPER again as usual. The kiosk log says why: "kiosk: reloading the app: the network changed
+(...)". Tests: `python3 lab/test.py kiosk`.
 `robot/start.sh --no-kiosk` leaves the screen alone, for debugging from a laptop: wait for
 `[3/3] ready`, then `ssh -N -L 8000:localhost:8000 pi@pupper5.local`, open http://localhost:8000,
 open **Settings**, paste your key and press **WAKE PUPPER**. The debug view shows every tool call
@@ -490,6 +498,13 @@ tries it (fetching the HEF for the installed HailoRT: HailoRT 4.N goes with mode
 `python3 vision/eyes.py --image frame.jpg --depth-on hailo` against `--depth-on cpu` on saved field frames. With
 depth on the CPU, the segmenter runs in the depth loop after every 2nd depth frame, never beside it: running both
 at once on the Pi's CPU made depth 2.6 s old (median), and the walk went blind.
+
+**The lens's colour cast.** Each frame's colours are evened out before any model sees them (`white_balance`):
+gray-world on the ground (the lower half of the disc; the sky really is blue), only for a red or a blue cast. The
+old lens left frames pink; the one fitted on 2026-12-02 leaves them deep blue (blue 2-3x green on the ground), and
+the segmenter then saw neither sidewalk nor road, so the grass rule had nothing to go on (on that frame: 0%
+sidewalk before, 91-100% after). A frame that is mostly green (a lawn) is left alone. Fixed colour gains at the
+camera for this lens (as Lab 5 set for the old one) would be better still.
 
 **The detector runs on the Hailo-8** (the AI accelerator on the Pi's PCIe slot) when it can:
 YOLOv8s (`/usr/share/hailo-models/yolov8s_h8.hef`, from the Pi's `hailo-all` package) takes about

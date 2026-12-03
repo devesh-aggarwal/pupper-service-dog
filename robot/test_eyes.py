@@ -238,6 +238,27 @@ def main() -> int:
     st2 = eyes.surface_strips(lab2, rgb=np.full((n, n, 3), (60, 140, 40), np.uint8))
     check("... grass at the feet and sidewalk beyond: grass_near_frac high, grass_frac low",
           st2["center"]["grass_near_frac"] >= 0.8 and st2["center"]["grass_frac"] <= 0.3, str(st2["center"]))
+    # ---- 2c. the lens's colour cast: blue (the lens fitted 2026-12-02) and pink (the old one) are taken off; a lawn isn't
+    from PIL import Image as _Image
+
+    def cast(rgb_top, rgb_bottom):
+        a = np.zeros((72, 96, 3), np.uint8)
+        a[:36], a[36:] = rgb_top, rgb_bottom
+        return _Image.fromarray(a)
+
+    def ground_mean(im):
+        return np.asarray(im, dtype=np.float32)[40:].reshape(-1, 3).mean(axis=0)
+
+    blue = eyes.white_balance(cast((120, 160, 255), (32, 49, 152)), None)  # the field frame's ground: B/G 3.1
+    m = ground_mean(blue)
+    check("a deep blue cast (blue 3x green, as on the new lens) is taken off: the ground comes out about grey",
+          m.max() / m.min() < 1.15, str(m.round()))
+    pink = eyes.white_balance(cast((200, 150, 160), (180, 120, 130)), None)
+    m = ground_mean(pink)
+    check("... a pink one too (the old lens)", m.max() / m.min() < 1.15, str(m.round()))
+    lawn = cast((150, 190, 230), (70, 130, 50))
+    check("... but a green lawn under a blue sky is left as it is (the grass check needs it green)",
+          eyes.white_balance(lawn, None) is lawn)
     check("ellipse_mask: the disc squeezed into a 256 x 320 map", eyes.ellipse_mask(256, 320).shape == (256, 320)
           and eyes.ellipse_mask(256, 320)[128, 160] and not eyes.ellipse_mask(256, 320)[0, 0])
 

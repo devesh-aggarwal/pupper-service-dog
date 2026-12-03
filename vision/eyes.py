@@ -93,6 +93,7 @@ OUTER_DEG = 80.0  # the left and right strips stop here: the disc's rim shows th
 HFOV_DEG = 180.0  # Pupper's fisheye: bearing is about proportional to the distance from the centre column
 LOWER_BAND = 0.5  # the lower half of the frame is where the floor and low obstacles are
 PINK_RATIO = 1.2  # a frame whose red mean is this much above its green mean gets the software white balance
+BLUE_RATIO = 1.25  # ... or whose blue mean is this much above it (the lens fitted on 2026-12-02 left blue at 2-3x green)
 NEAR_RATIO = 0.75  # relative mode: a row counts as "near" when its closeness is this fraction of the bottom row's
 ROW_PERCENTILE = 90  # per row and strip, the closeness of the nearer things in it (a thin chair leg still counts)
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -121,23 +122,29 @@ def find_circle(image) -> tuple[float, float, float]:
 
 
 def white_balance(image, circle: tuple[float, float, float] | None = None):
-    """Take the pink cast off a frame (the lens's UV layer leaves the camera's auto white balance
-    out of range: Lab 5 fixed it at the source with fixed gains, see README). Gray-world on the
-    pixels inside the disc: scale each channel so the disc averages neutral. Cheap, and good
-    enough for Gemma to call a red mug red; the depth model doesn't care either way."""
+    """Take a lens's colour cast off a frame: the old lens left it pink (its UV layer put the camera's auto white
+    balance out of range: Lab 5 fixed it at the source with fixed gains, see README), the one fitted on 2026-12-02
+    leaves it deep blue (blue 2-3x green), and the segmenter then saw neither sidewalk nor road, so navigation's
+    grass rule had nothing to go on. Gray-world on the ground: scale each channel so the lower half of the disc
+    averages neutral (the upper half is often sky, which really is blue). Only a red or blue cast is corrected; a
+    frame that is mostly green is left as it is (a lawn is green, and the grass check needs that)."""
     from PIL import Image
 
     thumb = np.asarray(image.convert("RGB").resize((96, 72), Image.BILINEAR), dtype=np.float32)  # the check is cheap
     h, w, _ = thumb.shape
+    yy, xx = np.mgrid[0:h, 0:w]
     if circle is not None and circle[2] < 0.5:
-        yy, xx = np.mgrid[0:h, 0:w]
         inside = ((xx - circle[0] * w) / (circle[2] * w)) ** 2 + ((yy - circle[1] * h) / (circle[2] * w)) ** 2 <= 0.9
+        ground = inside & (yy >= circle[1] * h)
     else:
         inside = np.ones((h, w), dtype=bool)
-    means = thumb[inside].reshape(-1, 3).mean(axis=0) + 1e-3
-    if means[0] < PINK_RATIO * means[1]:  # not pink (the camera node's fixed gains are on): leave the colors alone
+        ground = yy >= h // 2
+    if ground.sum() < 50:
+        ground = inside
+    means = thumb[ground].reshape(-1, 3).mean(axis=0) + 1e-3
+    if means[0] < PINK_RATIO * means[1] and means[2] < BLUE_RATIO * means[1]:  # no red or blue cast: leave it alone
         return image
-    gains = np.clip(means.mean() / means, 0.5, 3.0)
+    gains = np.clip(means.mean() / means, 0.25, 4.0)
     arr = np.asarray(image.convert("RGB"), dtype=np.float32)
     return Image.fromarray(np.clip(arr * gains, 0, 255).astype(np.uint8))
 
