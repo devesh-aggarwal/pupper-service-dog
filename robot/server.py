@@ -204,7 +204,10 @@ def tool_list():
 
 @app.post("/tools/{name}")
 async def tool_call(name: str, args: dict = Body(default={})):
-    waiting = bool(behaviors.nav.ROUTE.get("question")) and not behaviors.nav.ROUTE.get("running")
+    if name == "door":  # waiting at a closed door, Pupper asked for it to be opened: "it's open" is the answer
+        waiting = bool(getattr(behaviors, "DOOR", {}).get("waiting"))
+    else:
+        waiting = bool(behaviors.nav.ROUTE.get("question")) and not behaviors.nav.ROUTE.get("running")
     if not attention.allowed(name, args, waiting_on_person=waiting):
         # The transcript can arrive just after the call it led to: give it a moment.
         end = asyncio.get_event_loop().time() + attention.WAIT_FOR_WORDS_S

@@ -241,6 +241,7 @@ class Robot:
         self.gamepad_estop_at = 0.0  # monotonic time of the last gamepad e-stop
         # Tilt e-stops: the controller that latched one, until a safe stand-up clears it.
         self.fallen: str | None = None
+        self.falls = 0  # how many falls (tilt e-stops) since start: a route being taught is lost by one (lab/indoor_nav.py)
         self.imu: collections.deque = collections.deque()  # (monotonic t, tilt deg, gyro rad/s)
         self.yaw_deg: float | None = None  # the IMU's latest yaw (navigation's compass), and when
         self.yaw_time = 0.0
@@ -305,6 +306,7 @@ class Robot:
         if self.fallen:
             return
         self.fallen = controller
+        self.falls += 1
         await self.immediate_stop()
         self.state_now = self.state_after_queue = FALLEN
         log.warning("tilt e-stop in %s: the robot fell over; waiting for a safe stand-up", controller)

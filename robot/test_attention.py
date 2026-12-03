@@ -58,6 +58,17 @@ def main() -> int:
           a.allowed("navigation", {"action": "continue"}, now=311.0, waiting_on_person=True))
     check("... but not much later: an answer needs a person's words in the last 10 s",
           not a.allowed("navigation", {"action": "continue"}, now=325.0, waiting_on_person=True))
+    a.heard("It's open.", now=400.0)
+    check("at a door Pupper asked about: 'it's open' without the name opens it (door, waiting on the person)",
+          a.allowed("door", {"action": "open"}, now=401.0, waiting_on_person=True)
+          and not a.allowed("door", {"action": "open"}, now=401.0))
+    a.heard("Pupper, we're at a door.", now=500.0)
+    a.heard("아니, 딸.", now=524.0)
+    check("teach_route end needs the name just now: not on a follow-up 24 s later (it saved half a route once)",
+          not a.allowed("teach_route", {"action": "end"}, now=524.5)
+          and a.allowed("teach_route", {"action": "door"}, now=524.5), "")
+    a.heard("Okay Pupper, we've reached the bathroom.", now=600.0)
+    check("... but 'Pupper, we've reached the bathroom' ends it", a.allowed("teach_route", {"action": "end"}, now=600.5))
     os.environ["PUPPER_WAKE_WORD"] = "off"
     check("PUPPER_WAKE_WORD=off: everything is allowed", a.allowed("move", {}, now=1e9))
     del os.environ["PUPPER_WAKE_WORD"]

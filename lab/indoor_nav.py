@@ -19,9 +19,10 @@ Teach and repeat, not a map:
                              goes through slowly with the door frame's narrower room, and carries on.
   door(action)               "it's open" while Pupper waits at a door; "status" says what it is doing.
 
-Where: dead reckoning drifts, about a metre over a room and more over a long walk. The planner slides along walls to
-the next opening (it heads for the next point through whatever is open), and each door it goes through puts it back
-where the route says it is (a doorway is a narrow, known place). Never stairs, never an elevator.
+Where: dead reckoning drifts, about a metre over a room and more over a long walk. So it follows the taught path
+rather than each corner (PathTracker: the point LOOKAHEAD_M on along it, a corner passed once it is behind), skips on
+once when stuck, and each door it goes through puts it back where the route says it is, side to side (a doorway is a
+narrow, known place). Never stairs, never an elevator.
 """
 
 from __future__ import annotations
@@ -47,33 +48,46 @@ log = logging.getLogger("nav")
 ROUTES_FILE = Path(os.environ.get("PUPPER_ROUTES_FILE", str(Path.home() / ".config" / "gemini-pupper" / "routes.json")))
 SIMPLIFY_M = 0.3  # a taught walk is kept as the corners that matter: points off a straight line by more than this
 MIN_ROUTE_M = 1.0
-POINT_TOL_M = 0.6  # a point of the route is passed this close
-END_TOL_M = 0.5
-LEG_MAX_S = 90.0  # one leg (point to point) at most this long, standing included
+END_TOL_M = 0.5  # the end of the route is reached this close
+DOOR_TOL_M = 0.3  # ... and the place before a door this close (0.5 m to the side, and the doorway was missed)
+LOOKAHEAD_M = 1.0  # it steers for the point this far ahead along the taught path (not for each corner in turn:
+#                    a corner the odometry put inside a wall or a desk could never be reached, and the walk ended)
+PROJECT_BACK_M, PROJECT_AHEAD_M = 0.5, 3.0  # where along the path it is: searched this far back and ahead of the last
+SKIP_AFTER_M = 1.0  # stuck: skip on to the next corner, once; again only after this much progress since the last skip
 LEAD_SPEED = guide_mode.SPEED_LEVELS[-1]  # m/s with a person on the handle
 ALONE_SPEED = 0.4
-LEAD_CLEAR_M, LEAD_SIDE_M = guide_mode.CLEAR_M, guide_mode.SIDE_M  # room for the person (guide mode's)
-# The doorway: about 0.8-0.9 m wide. Guide mode's room for the person refuses it, so the door frame gets less, slower.
+MIN_WALK = guide_mode.SPEED_LEVELS[0]  # the walking policy barely steps slower than this (drive's min_walk)
+# Room to walk, indoors: a direction open at least CLEAR_M, its neighbouring strips at least SIDE_M. Guide mode's (1.2 m,
+# 0.8 m: room for the person in the open) refused most hallways and every gap between furniture, so the walk turned in
+# place to look and ended "not getting closer". The person is behind Pupper, on the handle, where Pupper has been.
+LEAD_CLEAR_M, LEAD_SIDE_M = 0.9, 0.4
+ALONE_CLEAR_M, ALONE_SIDE_M = 0.8, 0.35
+STOP_MARGIN_M = 0.45  # drive's speed reaches 0 with this much clear ahead (outdoors 0.6): indoors at <= 0.4 m/s
+# The doorway: about 0.8-0.9 m wide. The door frame gets less room than the open, and goes slower.
 DOOR_CLEAR_M = 0.9
 DOOR_SIDE_M = 0.2
 DOOR_SPEED = 0.2
-DOOR_BEFORE_M = 0.5  # walk to this far before where the door was noted (taught following, Pupper is ~1 m behind
-#                      the person, so the door itself is about a metre past its mark), face through it, then:
-DOOR_NEAR_M = 0.7  # ... walk up slowly until something is this close straight ahead (a closed door),
-DOOR_SEEK_M = 2.5  # ... or this far (then it was open: nothing stopped it)
+DOOR_SHIFT_M = 0.8  # taught following, Pupper is about a metre behind the person: "we're at a door" is said with
+#                     Pupper still short of it. The door is put this much further along the walked path (around the
+#                     corner, for a door off a hallway that the person turned into).
+DOOR_NEAR_M = 1.1  # stop this far from a closed door (a door that opens toward Pupper swings about 0.9 m)
+DOOR_BEFORE_M = DOOR_NEAR_M + 0.3  # walk the path to this far before the door, face through it, then:
+DOOR_SEEK_M = 2.5  # ... walk up slowly until something is DOOR_NEAR_M ahead (a closed door), or this far (open)
 DOOR_THROUGH_M = 1.2  # ... and through it this far past the door, slowly, before the open pace again
-DOOR_OPEN_M = 1.3  # straight ahead open this far (standing DOOR_NEAR_M from it): the door is open
+DOOR_OPEN_M = DOOR_NEAR_M + 0.6  # straight ahead open this far (standing DOOR_NEAR_M from it): the door is open
+DOOR_PARTLY_M = DOOR_NEAR_M + 0.3  # ... this far, once the person said it is open: open enough (it swung away)
 DOOR_OPEN_HOLD_S = 1.5  # ... for this long (one frame isn't it)
-DOOR_CHECK_S = 2.0  # "it's open": the depth sense has this long to see it open too, before "I still see it closed"
+DOOR_CHECK_S = 2.0  # "it's open": the depth sense has this long to see it open too, before it asks once more
 DOOR_ASK_AGAIN_S = 30.0
 DOOR_WAIT_S = 180.0
 RELOCATE_MAX_M = 1.5  # through a door, the position is put back where the route says, if it was at most this off
 TURN_SAY_DEG = 50.0  # a corner sharper than this is said ("Turning left.") and buzzed
+TURN_SAY_M = 0.7  # ... this far before it
 ASK_DOOR = "Hey! I'm currently at a door, can you open it for me? Tell me when it is open."
 
 ROUTES: dict = {}
-TEACH: dict = {"name": "", "start_n": 0, "start": None, "marks": []}
-DOOR: dict = {"waiting": False, "open_said": False, "place": ""}
+TEACH: dict = {"name": "", "start_n": 0, "start": None, "marks": [], "falls": 0}
+DOOR: dict = {"waiting": False, "open_said": False, "place": "", "told_open": 0}
 GOING: dict = {"place": "", "stops": -1, "leg": "", "doors": 0}
 
 
@@ -133,6 +147,16 @@ def simplify(points: list, keep: set[int], tol: float = SIMPLIFY_M) -> list[int]
     return out
 
 
+def along(pts: list, k: int, metres: float) -> int:
+    """The index of the point about ``metres`` further along the path from point k (back, if negative), at most the ends."""
+    step = 1 if metres >= 0 else -1
+    walked, i = 0.0, k
+    while 0 <= i + step < len(pts) and walked < abs(metres):
+        walked += math.hypot(pts[i + step][0] - pts[i][0], pts[i + step][1] - pts[i][1])
+        i += step
+    return i
+
+
 def to_world(route: dict, start: tuple[float, float, float]) -> list[tuple[float, float]]:
     """The route's points (relative to where it was taught from, facing +x) from a start pose now."""
     x0, y0, h0 = start
@@ -156,13 +180,21 @@ def teach(robot: Robot, action: str, name: str = "", note: str = "") -> Result:
         place = place_name(name)
         if not place:
             return Result(False, "where to? e.g. teach_route(action='start', name='the bathroom')")
-        TEACH.update(name=place, start_n=o.get("trail_n", 0), start=(o["x"], o["y"], o["heading"]), marks=[])
+        TEACH.update(name=place, start_n=o.get("trail_n", 0), start=(o["x"], o["y"], o["heading"]), marks=[],
+                     falls=getattr(robot, "falls", 0))
         return Result(True, f"Recording the way to the {place} from here, facing the way I face now (start from this"
                             " same spot, facing the same way, when you want me to take you). Now call follow so I"
                             " follow the person (or walk me there). At each door, the person says so: call teach_route"
                             " with action door. At the end: teach_route with action end")
     if not TEACH["name"]:
         return Result(False, "I'm not learning a route: start with teach_route(action='start', name='the bathroom')")
+    if getattr(robot, "falls", 0) != TEACH["falls"] or robot.fallen:
+        # Fallen, then stood up (or carried) somewhere: the odometry no longer knows where Pupper is on the way.
+        place = TEACH["name"]
+        TEACH.update(name="", marks=[])
+        return Result(False, f"I fell over while learning the way to the {place}, so I lost track of where we are:"
+                             " nothing saved. Put me back where we started, facing the same way, and start again"
+                             f" (teach_route start, name '{place}')")
     if action in ("door", "landmark"):
         TEACH["marks"].append({"kind": action, "n": o.get("trail_n", 0), "at": (o["x"], o["y"]), "note": note[:80]})
         doors = sum(m["kind"] == "door" for m in TEACH["marks"])
@@ -183,17 +215,29 @@ def teach(robot: Robot, action: str, name: str = "", note: str = "") -> Result:
     if length < MIN_ROUTE_M:
         return Result(False, f"I've only walked {length:.1f} m since we started: walk me there (follow mode, or move)"
                              " first, then end it")
-    # Each mark at the point nearest where it was said; keep those points; the rest simplified to its corners.
+    # Each mark at the point nearest where it was said (a door DOOR_SHIFT_M further on along the path, where the
+    # person was); keep those points; the rest simplified to its corners.
     marks = []
     for m in TEACH["marks"]:
         k = min(range(len(pts)), key=lambda i: math.hypot(pts[i][0] - m["at"][0], pts[i][1] - m["at"][1]))
+        if m["kind"] == "door":
+            k = max(1, along(pts, k, DOOR_SHIFT_M)) if len(pts) > 1 else k
         marks.append((k, m))
     keep = simplify(pts, {k for k, _ in marks})
     x0, y0, h0 = TEACH["start"]
     c, s = math.cos(math.radians(-h0)), math.sin(math.radians(-h0))
     rel = [((pts[i][0] - x0) * c - (pts[i][1] - y0) * s, (pts[i][0] - x0) * s + (pts[i][1] - y0) * c) for i in keep]
+
+    def mark(k: int, m: dict) -> dict:
+        out = {"kind": m["kind"], "i": keep.index(k), "note": m["note"]}
+        if m["kind"] == "door":  # which way the path went through it (the metre after it), relative to the start
+            a, b = pts[k], pts[along(pts, k, 1.0)]
+            if (a[0], a[1]) != (b[0], b[1]):
+                out["dir"] = round((math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) - h0 + 180.0) % 360.0 - 180.0, 1)
+        return out
+
     route = {"name": TEACH["name"], "points": [[round(px, 2), round(py, 2)] for px, py in rel],
-             "marks": [{"kind": m["kind"], "i": keep.index(k), "note": m["note"]} for k, m in marks],
+             "marks": [mark(k, m) for k, m in marks],
              "length_m": round(length, 1), "taught": time.time()}
     load()[route["name"]] = route
     save()
@@ -224,6 +268,63 @@ class OdomPose:
         self.dx, self.dy = self.dx + x - self.x, self.dy + y - self.y
         self.update(0.0, None)
         return moved
+
+
+class PathTracker:
+    """Where Pupper is along a taught path, and the point LOOKAHEAD_M ahead of that to steer for (pure pursuit).
+    Progress only goes forward, and is searched near where it was, so a path that doubles back on itself isn't
+    skipped. A corner counts as passed once Pupper is past it along the path, however far to its side."""
+
+    def __init__(self, pts: list) -> None:
+        self.pts = [tuple(p) for p in pts]
+        self.cum = [0.0]
+        for a, b in zip(self.pts, self.pts[1:]):
+            self.cum.append(self.cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+        self.length = self.cum[-1]
+        self.s = 0.0
+
+    def at(self, s: float) -> tuple[float, float]:
+        s = max(0.0, min(self.length, s))
+        for i in range(1, len(self.pts)):
+            if s <= self.cum[i] or i == len(self.pts) - 1:
+                L = (self.cum[i] - self.cum[i - 1]) or 1e-9
+                f = max(0.0, min(1.0, (s - self.cum[i - 1]) / L))
+                (x0, y0), (x1, y1) = self.pts[i - 1], self.pts[i]
+                return x0 + f * (x1 - x0), y0 + f * (y1 - y0)
+        return self.pts[-1]
+
+    def update(self, x: float, y: float) -> None:
+        best = None
+        for i in range(1, len(self.pts)):
+            if self.cum[i] < self.s - PROJECT_BACK_M or self.cum[i - 1] > self.s + PROJECT_AHEAD_M:
+                continue
+            (x0, y0), (x1, y1) = self.pts[i - 1], self.pts[i]
+            ex, ey = x1 - x0, y1 - y0
+            L2 = ex * ex + ey * ey
+            f = 0.0 if L2 < 1e-12 else max(0.0, min(1.0, ((x - x0) * ex + (y - y0) * ey) / L2))
+            d = math.hypot(x - (x0 + f * ex), y - (y0 + f * ey))
+            s = self.cum[i - 1] + f * math.sqrt(L2)
+            if s > self.s + PROJECT_AHEAD_M:
+                continue
+            if best is None or d < best[0] - 1e-9:
+                best = (d, s)
+        if best is not None:
+            self.s = max(self.s, best[1])
+
+    def carrot(self) -> tuple[float, float]:
+        return self.at(self.s + LOOKAHEAD_M)
+
+    def remaining(self) -> float:
+        return max(0.0, self.length - self.s)
+
+    def skip(self) -> bool:
+        """On to the next corner (or SKIP_AFTER_M on, on the last stretch). False if there is nothing left to skip."""
+        nxt = [c for c in self.cum[1:-1] if c > self.s + 0.3]
+        to = nxt[0] if nxt else self.s + SKIP_AFTER_M
+        if to >= self.length - END_TOL_M:
+            return False
+        self.s = to
+        return True
 
 
 def compass(robot: Robot) -> float:
@@ -278,6 +379,7 @@ async def go_to_place(robot: Robot, place: str, lead: bool = True) -> Result:
     then = state if walker != LOCOMOTION_CONTROLLER else LOCOMOTION
     o = odom(robot)
     pts = to_world(route, (o["x"], o["y"], o["heading"]))
+    start_heading = o["heading"]
     doors = {m["i"]: m for m in route["marks"] if m["kind"] == "door"}
     name = route["name"]
     stops = robot.stops
@@ -291,13 +393,52 @@ async def go_to_place(robot: Robot, place: str, lead: bool = True) -> Result:
         tell_gemini(text, for_gemini or f"The walk to the {name} ended: {text}. Tell the person in one short sentence.")
         return Result(ok, text)
 
-    async def leg(pose: OdomPose, goal: tuple, tol: float, *, door_frame: bool = False) -> dict:
-        return await nav_agent.drive(
-            robot, pose, lambda: goal, speed=DOOR_SPEED if door_frame else spd, max_s=LEG_MAX_S, tol=tol, line=None,
-            still_ours=lambda: robot.stops == stops, heading=compass,
-            clear_m=DOOR_CLEAR_M if door_frame else (LEAD_CLEAR_M if lead else nav_agent.CLEAR_M),
-            side_m=DOOR_SIDE_M if door_frame else (LEAD_SIDE_M if lead else nav_agent.SIDE_M),
-            speed_window_deg=10.0 if door_frame else 30.0)
+    def drive_to(pose: OdomPose, goal, tol: float, *, door_frame: bool = False, to_go=None, on_tick=None,
+                 max_s: float = 90.0):
+        return nav_agent.drive(
+            robot, pose, goal, speed=DOOR_SPEED if door_frame else spd, max_s=max_s, tol=tol, line=None,
+            still_ours=lambda: robot.stops == stops, heading=compass, to_go=to_go, on_tick=on_tick,
+            clear_m=DOOR_CLEAR_M if door_frame else (LEAD_CLEAR_M if lead else ALONE_CLEAR_M),
+            side_m=DOOR_SIDE_M if door_frame else (LEAD_SIDE_M if lead else ALONE_SIDE_M),
+            speed_window_deg=10.0 if door_frame else 30.0, stop_margin_m=STOP_MARGIN_M, min_walk=MIN_WALK)
+
+    async def follow_path(pose: OdomPose, path: list, tol: float, what: str) -> str | None:
+        """Walk a stretch of the taught path to its end (pure pursuit on PathTracker, through drive's planner and
+        supervisor). Stuck: skip on to the next corner once (it may be in a wall: the odometry drifts), and again
+        only after progress. None when there, else why not."""
+        tr = PathTracker(path)
+        said: set[int] = set()
+
+        def tick() -> None:
+            tr.update(pose.x, pose.y)
+            for i in range(1, len(tr.pts) - 1):
+                if i not in said and tr.s >= tr.cum[i] - TURN_SAY_M:
+                    said.add(i)
+                    w = turn_word(tr.pts[i - 1], tr.pts[i], tr.pts[i + 1])
+                    if w and lead:
+                        say(f"Turning {w}.")
+                        nav_agent.HAPTIC.sender.cue(w)
+
+        def goal() -> tuple[float, float]:
+            tr.update(pose.x, pose.y)
+            return tr.carrot()
+
+        skipped_at = None
+        while True:
+            GOING["leg"] = f"{what}, {tr.remaining():.0f} m to go"
+            out = await drive_to(pose, goal, tol, to_go=tr.remaining, on_tick=tick,
+                                 max_s=tr.remaining() / max(MIN_WALK, min(spd, 0.3)) * 3.0 + 60.0)
+            if out["outcome"] == "reached":
+                return None
+            detail = out.get("detail", out["outcome"])
+            if out["outcome"] != "stuck" or (skipped_at is not None and tr.s - skipped_at < SKIP_AFTER_M):
+                return detail
+            if not tr.skip():
+                return detail
+            skipped_at = tr.s
+            log.info("indoor route: stuck (%s); skipping on along the path to %.1f m of %.1f", detail, tr.s, tr.length)
+            if lead:
+                say("Something is in my way. I'll try a little further along.")
 
     async def stand(seconds: float) -> None:
         end = robot.now() + seconds
@@ -334,7 +475,7 @@ async def go_to_place(robot: Robot, place: str, lead: bool = True) -> Result:
     async def door_wait(k: int) -> str | None:
         """At a door: wait until it is open (the person says so, or the depth sense sees it). None: go on; else why not."""
         open_since = check_until = None
-        DOOR.update(waiting=True, open_said=False, place=name)
+        DOOR.update(waiting=True, open_said=False, place=name, told_open=0)
         say(ASK_DOOR)
         nav_agent.HAPTIC.sender.cue("stop")
         tell_gemini("asked for the door to be opened", f"I'm at a closed door on the way to the {name} and asked the person"
@@ -354,13 +495,19 @@ async def go_to_place(robot: Robot, place: str, lead: bool = True) -> Result:
                 if DOOR["open_said"] and check_until is None:
                     check_until = robot.now() + DOOR_CHECK_S  # the depth sense a moment to see it too
                 if check_until is not None:
-                    if is_open:
+                    # Said open: open enough is enough (a door that swung away, part open), and the second time they
+                    # say so it is believed: the person holding it, or standing in the doorway, closes the view
+                    # (the detector's person counts as 0.5 m), and it would never have gone. The door frame's drive
+                    # still stops for anything close.
+                    if is_open or ahead_open_m() >= DOOR_PARTLY_M or DOOR["told_open"] >= 2:
                         DOOR["open_said"], check_until = False, None
                         say("Thanks! Going through the door.")
                         return None
                     if robot.now() >= check_until:
                         DOOR["open_said"], check_until = False, None
-                        say("I still see the door closed in front of me. Is it open all the way?")
+                        say("I still see the door closed in front of me, or someone in the doorway. Is it open all"
+                            " the way? If you're in the doorway, please hold the door and step to the side, then tell"
+                            " me again.")
                         asked_at = robot.now()
                 elif open_since is not None and robot.now() - open_since >= DOOR_OPEN_HOLD_S:
                     say("Thanks! The door is open. Going through.")
@@ -383,62 +530,69 @@ async def go_to_place(robot: Robot, place: str, lead: bool = True) -> Result:
             if lead:
                 say(f"Let's go to the {name}.")
                 nav_agent.HAPTIC.sender.cue("go")
-            for k in range(1, len(pts)):
+            cur = 0  # the stretch of the path from here
+            for d in sorted(k for k in doors if k >= 1) + [None]:
                 if robot.stops != stops:
                     return ended(False, "a person stopped me")
-                p, q = pts[k - 1], pts[k]
-                if k in doors:
-                    # The door: walk to just before where it was noted, face through it, walk up to it; closed: ask, wait
-                    # until it is open, then through slowly with the door frame's narrower room.
-                    GOING["leg"] = f"to door {GOING['doors'] + 1}"
-                    L = math.hypot(q[0] - p[0], q[1] - p[1]) or 1e-9
-                    ux, uy = (q[0] - p[0]) / L, (q[1] - p[1]) / L
-                    if L > DOOR_BEFORE_M:
-                        out = await leg(pose, (q[0] - ux * DOOR_BEFORE_M, q[1] - uy * DOOR_BEFORE_M), POINT_TOL_M)
-                        if out["outcome"] != "reached":
-                            return ended(False, f"I couldn't get to the door: {out.get('detail', out['outcome'])}")
-                    await face(pose, (pose.x + ux * 3.0, pose.y + uy * 3.0))
-                    crept = await walk_up_to_door()
-                    closed = ahead_open_m() < DOOR_OPEN_M
-                    if closed:
-                        why = await door_wait(k)
-                        if why:
-                            return ended(False, f"I'm stopped at a door: {why}",
-                                         f"I'm stopped at a door on the way to the {name}: {why}. Ask the person what to"
-                                         " do: open it and call go_to_place again, or stop.")
-                    GOING["leg"] = f"through door {GOING['doors'] + 1}"
-                    pose.update(0.0, None)
-                    ahead = DOOR_NEAR_M if closed or crept < DOOR_SEEK_M - 0.05 else 0.0  # how far the door still is
-                    through = (pose.x + ux * (ahead + DOOR_THROUGH_M), pose.y + uy * (ahead + DOOR_THROUGH_M))
-                    if lead:
-                        say("We're going through a doorway now. It's narrow: stay right behind me.")
-                    out = await leg(pose, through, 0.35, door_frame=True)
-                    if out["outcome"] != "reached":
-                        return ended(False, f"I couldn't get through the door: {out.get('detail', out['outcome'])}")
-                    # Through a doorway Pupper is where the taught route went through it, side to side: put the
-                    # position back onto the route's line there (how far along it is left as dead reckoning has it).
-                    e = (pose.x - q[0]) * -uy + (pose.y - q[1]) * ux
-                    if abs(e) <= RELOCATE_MAX_M:
-                        pose.relocate(pose.x + uy * e, pose.y - ux * e)
-                        if abs(e) > 0.05:
-                            log.info("through the door: position put back %.2f m onto the route", abs(e))
-                    GOING["doors"] += 1
-                    if lead:
-                        say("We're through the door.")
-                    continue
-                if lead and k >= 2:
-                    w = turn_word(pts[k - 2], p, q)
-                    if w:
-                        say(f"Turning {w}.")
-                        nav_agent.HAPTIC.sender.cue(w)
-                GOING["leg"] = f"leg {k} of {len(pts) - 1}"
-                last = k == len(pts) - 1
-                out = await leg(pose, q, END_TOL_M if last else POINT_TOL_M)
+                if d is None:  # the last stretch: to the end of the route
+                    why = await follow_path(pose, [(pose.x, pose.y)] + pts[cur + 1:], END_TOL_M, "the last stretch") \
+                        if cur < len(pts) - 1 else None
+                    if why:
+                        return ended(False, f"stopped on the way to the {name}: {why}",
+                                     f"The walk to the {name} stopped: {why}. Ask the person what to do (clear the way"
+                                     " and call go_to_place again, or stop).")
+                    break
+                # A door: the path to just before it, face through it (the way the taught path went through), walk
+                # up to it; closed: ask, wait until it is open, then through slowly with the door frame's room.
+                door_pt = pts[d]
+                dirw = doors[d].get("dir")
+                if dirw is None:  # (a route taught before doors had a direction: the way the path came to it)
+                    p = pts[d - 1]
+                    dirw = math.degrees(math.atan2(door_pt[1] - p[1], door_pt[0] - p[0]))
+                else:
+                    dirw = dirw + start_heading
+                ux, uy = math.cos(math.radians(dirw)), math.sin(math.radians(dirw))
+                before = (door_pt[0] - ux * DOOR_BEFORE_M, door_pt[1] - uy * DOOR_BEFORE_M)
+                # the path's points up to the door, less those within DOOR_BEFORE_M of it (they'd lead past "before")
+                way = [q for q in pts[cur + 1:d] if math.hypot(q[0] - door_pt[0], q[1] - door_pt[1]) > DOOR_BEFORE_M]
+                n_door = GOING["doors"] + 1
+                if math.hypot(before[0] - pose.x, before[1] - pose.y) > DOOR_TOL_M:
+                    why = await follow_path(pose, [(pose.x, pose.y)] + way + [before], DOOR_TOL_M, f"to door {n_door}")
+                    if why:
+                        return ended(False, f"I couldn't get to the door: {why}")
+                await face(pose, (door_pt[0] + ux * 1.0, door_pt[1] + uy * 1.0))  # the doorway, from wherever it stands
+                GOING["leg"] = f"at door {n_door}"
+                crept = await walk_up_to_door()
+                closed = ahead_open_m() < DOOR_OPEN_M
+                if closed:
+                    why = await door_wait(d)
+                    if why:
+                        return ended(False, f"I'm stopped at a door: {why}",
+                                     f"I'm stopped at a door on the way to the {name}: {why}. Ask the person what to"
+                                     " do: open it and call go_to_place again, or stop.")
+                GOING["leg"] = f"through door {n_door}"
+                pose.update(0.0, None)
+                ahead = DOOR_NEAR_M if closed or crept < DOOR_SEEK_M - 0.05 else 0.0  # how far the door still is
+                # Through it, onto the taught line: how far along it as Pupper stands (the odometry's distance is the
+                # uncertain one), side to side where the taught path went through.
+                along_m = (pose.x - door_pt[0]) * ux + (pose.y - door_pt[1]) * uy + ahead + DOOR_THROUGH_M
+                through = (door_pt[0] + ux * along_m, door_pt[1] + uy * along_m)
+                if lead:
+                    say("We're going through a doorway now. It's narrow: stay right behind me.")
+                out = await drive_to(pose, lambda: through, 0.35, door_frame=True)
                 if out["outcome"] != "reached":
-                    detail = out.get("detail", out["outcome"])
-                    return ended(False, f"stopped on the way to the {name}: {detail}",
-                                 f"The walk to the {name} stopped: {detail}. Ask the person what to do (clear the way and"
-                                 " call go_to_place again, or stop).")
+                    return ended(False, f"I couldn't get through the door: {out.get('detail', out['outcome'])}")
+                # Through a doorway Pupper is where the taught route went through it, side to side: put the
+                # position back onto the route's line there (how far along it is left as dead reckoning has it).
+                e = (pose.x - door_pt[0]) * -uy + (pose.y - door_pt[1]) * ux
+                if abs(e) <= RELOCATE_MAX_M:
+                    pose.relocate(pose.x + uy * e, pose.y - ux * e)
+                    if abs(e) > 0.05:
+                        log.info("through the door: position put back %.2f m onto the route", abs(e))
+                GOING["doors"] += 1
+                if lead:
+                    say("We're through the door.")
+                cur = d
             robot.send_speed(0, 0, 0)
             nav_agent.HAPTIC.arrived()
             text = f"We're at the {name}."
@@ -468,6 +622,7 @@ def door(robot: Robot, action: str) -> Result:
             return Result(False, "I'm not waiting at a door" + (f" (I'm {GOING['leg']} on the way to the {GOING['place']})"
                                                                  if GOING["place"] else ""))
         DOOR["open_said"] = True
+        DOOR["told_open"] = DOOR.get("told_open", 0) + 1
         return Result(True, "Thanks: I'm checking the doorway myself, then going through. Don't say anything else yet")
     if action == "status":
         if DOOR["waiting"]:

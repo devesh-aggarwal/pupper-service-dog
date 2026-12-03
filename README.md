@@ -962,31 +962,47 @@ walked again from the same start.
 
 - **Teaching** (`teach_route`): `start` with the place's name records from where Pupper stands and the way it faces;
   the person walks there with Pupper in follow mode (or drives it); `door` at each door (the person says "this is a
-  door"), `landmark` for a corner worth noting, `end` at the place. The walk is kept as its corners (Douglas-Peucker,
-  30 cm) with the doors pinned, relative to the start, in `~/.config/gemini-pupper/routes.json`
-  (`PUPPER_ROUTES_FILE`). `list` says which places it knows; `cancel` drops a teach.
+  door"), `landmark` for a corner worth noting, `end` at the place. Following, Pupper is about a metre behind the
+  person, so a door is put 0.8 m further along the walked path than where it was said (around the corner, for a door
+  off a hallway the person turned into), with the way the path went through it (the metre after it). The walk is kept
+  as its corners (Douglas-Peucker, 30 cm) with the doors pinned, relative to the start, in
+  `~/.config/gemini-pupper/routes.json` (`PUPPER_ROUTES_FILE`). `list` says which places it knows; `cancel` drops a
+  teach. A fall while teaching loses the teach (the odometry no longer knows where Pupper is): `end` says so and saves
+  nothing. `end` needs "Pupper" in the last 10 s ("Pupper, we're here"), not just a follow-up: a misheard phrase once
+  ended a route halfway and saved it.
 - **Going** (`go_to_place`, `lead=true` by default: a person on the handle): from the same start, facing the same
-  way. Each leg is navigation's local planner and supervisor (`nav_agent.drive`, with the odometry for the position
-  and heading instead of GPS and the compass): it curves around people and things, slides along a wall to the next
-  opening, turns to look at what it can't see, and never steps without fresh depth. Leading, it walks at guide mode's
-  pace and room for the person, says "Turning left." at each corner, and buzzes the leash.
-- **A door**: it walks to just before where the door was noted, faces through it and walks up slowly until something
-  is 0.7 m ahead (a closed door) or 2.5 m walked (it was open). Closed: it says "Hey! I'm currently at a door, can you
-  open it for me? Tell me when it is open.", buzzes STOP, and waits (asking again every 30 s, giving up after 3
-  minutes and telling Gemini to ask the person). Gemini calls `door` with `open` when the person says so; Pupper then
-  checks for itself (the way ahead open 1.3 m within 2 s, else "I still see the door closed in front of me"); a door
-  opened without a word is seen too. Through the doorway it goes slowly with the door frame's narrower room (0.9 m
-  ahead, 0.2 m beside, only straight ahead setting the speed), says "We're going through a doorway now", and puts
-  its position back onto the route's line there.
+  way. It follows the taught path, not each corner in turn: it steers for the point 1 m ahead along the path (pure
+  pursuit), and a corner counts as passed once Pupper is past it along the path, however far to its side (a corner
+  the odometry put inside a wall or a desk used to end the walk). Under that is navigation's local planner and
+  supervisor (`nav_agent.drive`, with the odometry for the position and heading instead of GPS and the compass): it
+  curves around people and things, turns to look at what it can't see, and never steps without fresh depth. Indoors
+  it needs less room than guide mode in the open: a way 0.9 m open with 0.4 m beside it when leading (0.8 m and
+  0.35 m alone; guide mode's 1.2 m and 0.8 m refused most hallways and every gap between furniture), its speed reaching
+  0 at 0.45 m clear, and it steps at 0.2 m/s or not at all (slower commands left the legs standing while the odometry
+  counted them walking). Stuck (not getting closer for 15 s), it skips on to the next corner once, says "Something is
+  in my way. I'll try a little further along.", and again only after a metre of progress. Leading, it walks at guide
+  mode's pace, says "Turning left." before each sharp corner, and buzzes the leash.
+- **A door**: it follows the path to 1.4 m before the door (within 0.3 m), faces the doorway and walks up slowly until
+  something is 1.1 m ahead (a closed door: one that opens toward Pupper swings about 0.9 m) or 2.5 m walked (it was
+  open). Closed: it says "Hey! I'm currently at a door, can you open it for me? Tell me when it is open.", buzzes STOP,
+  and waits (asking again every 30 s, giving up after 3 minutes and telling Gemini to ask the person). While it
+  waits, "it's open" needs no "Pupper" (like an answer to navigation's road question). Gemini calls `door` with `open`;
+  Pupper then checks for itself: the way ahead open 1.7 m, or 1.4 m (part open), within 2 s. Else it says "I still see
+  the door closed in front of me, or someone in the doorway", asks them to hold the door and step aside, and the
+  second "it's open" is believed (the person holding the door closes the view: the detector's person counts as
+  0.5 m). A door opened without a word is seen too. Through the doorway it goes slowly with the door frame's narrower
+  room (0.9 m ahead, 0.2 m beside, only straight ahead setting the speed) onto the taught line, says "We're going
+  through a doorway now", and puts its position back onto the route's line there.
 
 **Where it is** is the odometry (`robot_api`'s `odom`): dead reckoning from what the legs are told (cmd_vel_mux's
 `/cmd_vel`, so follow mode and the gamepad count), with the IMU's yaw for the turning. It drifts: about a metre over
-a room. The planner slides along walls to the next opening, and each doorway puts it back side to side. Never stairs
-or elevators; long featureless hallways and doors that swing toward it are the risks to rehearse.
+a room, and a start a few degrees off the taught heading adds about 1.7 m per 5 degrees over 20 m. Mark the start
+spot and direction. Each doorway puts it back side to side. Never stairs or elevators.
 
 Tests: `python3 lab/test.py indoor` (a simulated floor: two rooms and a doorway with a door; teach the way to the
 bathroom, then lead there with the door closed: asked, opened, through, arrived; the door opened without a word;
-already open; "it's open" while still closed; odometry reading 8% short).
+already open; "it's open" while still closed; odometry reading 8% short; a door turned into off a hallway; a hallway
+1 m wide; a corner beyond a wall; stuck and skipping; someone in the doorway; a fall while teaching).
 
 ## Room memory
 

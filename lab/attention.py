@@ -66,8 +66,12 @@ def allowed(name: str, args: dict | None = None, now: float | None = None, waiti
     now = time.monotonic() if now is None else now
     if name == "navigation" and (args or {}).get("action") == "stop":
         return True
-    if name == "navigation" and waiting_on_person and now - STATE["heard_at"] <= ANSWER_S:
-        return True  # someone answered Pupper's question (a person's words, not its own voice heard back)
+    if name in ("navigation", "door") and waiting_on_person and now - STATE["heard_at"] <= ANSWER_S:
+        return True  # someone answered Pupper's question (a road on a route; "it's open" at a door it asked about)
+    if name == "teach_route" and str((args or {}).get("action", "")).strip().lower() == "end":
+        # Ending a route saves it: only on "Pupper, we're here", not on a follow-up. On 2026-12-03 a misheard
+        # phrase 24 s after "Hey Pupper" ended one halfway, and saved it.
+        return now - STATE["addressed_at"] <= ANSWER_S
     return addressed(now)
 
 

@@ -47,6 +47,7 @@ class Building:
         self.opens_after_s, self.says_open = opens_after_s, says_open
         self.asked_at = None
         self.asked = 0
+        self.asked_from_m = None  # how far from the door Pupper stood when it first asked
         self.clearance = float("inf")
         self.path = [(x, y)]
         self._publish = rig.robot.publish
@@ -92,6 +93,8 @@ class Building:
             if self.asked_at is None:
                 self.asked_at = now
                 self.asked += 1
+                if self.asked_from_m is None:
+                    self.asked_from_m = round(DOOR[0][0] - self.x, 2)
             if self.door_closed and self.opens_after_s is not None and now - self.asked_at >= self.opens_after_s:
                 self.door_closed = False
                 if self.says_open:
@@ -130,6 +133,161 @@ async def teach_bathroom(rig, b: Building) -> object:
     end = await tb.call(rig, "teach_route", action="end")
     b.door_closed = door_open
     return res, end
+
+
+async def teach_office(rig, b: Building) -> object:
+    """A door off a hallway, turned into: Pupper walks north from (4, 0.4), the person turns right at (4, 2) into the
+    doorway at x = 5; the person says "door" with Pupper still in the hallway at (4, 1.4), short of the corner."""
+    await tb.call(rig, "teach_route", action="start", name="the office")
+    b.door_closed = False
+    await tb.call(rig, "move", direction="forward", duration=2.5)  # 1 m north: to (4, 1.4)
+    await tb.call(rig, "teach_route", action="door")
+    await tb.call(rig, "move", direction="forward", duration=1.5)  # to (4, 2)
+    await tb.call(rig, "turn", direction="right", angle=90)
+    await tb.call(rig, "move", direction="forward", duration=7.5)  # east, through the door, to (7, 2)
+    await tb.call(rig, "turn", direction="left", angle=90)
+    await tb.call(rig, "move", direction="forward", duration=7.5)  # to (7, 5)
+    return await tb.call(rig, "teach_route", action="end")
+
+
+def at_start(rig) -> None:
+    rig.ts.odom.update(x=0.0, y=0.0, heading=0.0, at=None)
+
+
+async def fix_tests(rig) -> None:
+    """The fixes after the first walks on the robot (2026-12-03)."""
+    # A door turned into, off a hallway: the door is put where the person was, and faced the way the path went through
+    at_start(rig)
+    b = Building(rig, 4.0, 0.4, 90.0)
+    end = await teach_office(rig, b)
+    route = indoor.ROUTES.get("office")
+    door = next((m for m in (route or {}).get("marks", []) if m["kind"] == "door"), {})
+    check("a door turned into: saved with the way through it (east, -90 deg from the start facing north)",
+          end.ok and door.get("dir") is not None and abs(door["dir"] + 90.0) < 25.0, f"{end.message}; {door}")
+    b.close()
+    at_start(rig)
+    b = Building(rig, 4.0, 0.4, 90.0, door_closed=True, opens_after_s=6.0)
+    before = deaf.EVENTS.last_id
+    await tb.call(rig, "go_to_place", place="the office")
+    said = [e["text"] for e in deaf.EVENTS.since(before) if e["kind"] == "nav_say"]
+    check("... walked back: it finds the door around the corner, asks, goes through and arrives",
+          b.asked == 1 and math.hypot(b.x - 7.0, b.y - 5.0) < 0.8 and b.clearance > 0.05,
+          f"at ({b.x:.2f}, {b.y:.2f}); asked {b.asked}; closest {b.clearance:.2f} m; {said[-3:]}")
+    check("... asking from about 1.1 m back (a door that opens toward it swings ~0.9 m)",
+          b.asked_from_m is not None and b.asked_from_m >= 0.95, str(b.asked_from_m))
+    b.close()
+
+    # A hallway 1 m wide, leading: guide mode's room (1.2 m ahead, 0.8 m beside) refused it; the indoor room doesn't
+    def hallway() -> Building:
+        at_start(rig)
+        h = Building(rig, 1.0, 2.0, 0.0, door_closed=False)
+        h.walls += [((1.5, 1.5), (4.0, 1.5)), ((1.5, 2.5), (4.0, 2.5))]
+        h.sense()
+        return h
+
+    indoor.ROUTES["hall end"] = {"name": "hall end", "points": [[0.0, 0.0], [3.2, 0.0]], "marks": [], "length_m": 3.2}
+    b = hallway()
+    res = await tb.call(rig, "go_to_place", place="hall end")
+    check("a hallway 1 m wide, leading a person: it walks down it to the end",
+          res.ok and math.hypot(b.x - 4.2, b.y - 2.0) < 0.6 and b.clearance > 0.05,
+          f"at ({b.x:.2f}, {b.y:.2f}); closest {b.clearance:.2f} m")
+    b.close()
+    real = indoor.LEAD_CLEAR_M, indoor.LEAD_SIDE_M
+    indoor.LEAD_CLEAR_M, indoor.LEAD_SIDE_M = 1.2, 0.8
+    b = hallway()
+    await tb.call(rig, "go_to_place", place="hall end")
+    indoor.LEAD_CLEAR_M, indoor.LEAD_SIDE_M = real
+    check("... (with guide mode's room it would have stopped before the end: the test sees the difference)",
+          math.hypot(b.x - 4.2, b.y - 2.0) >= 0.6, f"at ({b.x:.2f}, {b.y:.2f})")
+    b.close()
+
+    # A corner the odometry put beyond a wall: it can't be reached, so it is passed by, and the walk goes on
+    indoor.ROUTES["printer"] = {"name": "printer", "points": [[0.0, 0.0], [1.5, 2.6], [3.0, 0.0]], "marks": [],
+                                "length_m": 6.0}
+    at_start(rig)
+    b = Building(rig, 1.0, 2.0, 0.0, door_closed=False)
+    before = deaf.EVENTS.last_id
+    res = await tb.call(rig, "go_to_place", place="printer")
+    told = [e.get("for_gemini", "") for e in deaf.EVENTS.since(before) if e["kind"] == "route"]
+    check("a corner beyond a wall (odometry drift): it goes on past it and arrives",
+          math.hypot(b.x - 4.0, b.y - 2.0) < 0.8 and any("arrived at the printer" in t for t in told)
+          and b.clearance > 0.05, f"at ({b.x:.2f}, {b.y:.2f}); {told[-1:]}")
+    b.close()
+
+    # The person who opened the door stands in the doorway: "it's open" twice, and it goes
+    at_start(rig)
+    b = Building(rig, 1.0, 2.0, 0.0, door_closed=True, opens_after_s=4.0)
+    real_sense = b.sense
+    again = {"said": False}
+
+    def sense_with_person():
+        real_sense()
+        if indoor.DOOR["waiting"] and not b.door_closed:
+            tb.see(("person", tb.box(0.5, 0.3, 0.7, bottom=0.99)))  # right in front, close
+            if indoor.DOOR["told_open"] == 1 and not indoor.DOOR["open_said"] and not again["said"]:
+                again["said"] = True  # it asked them to step aside; they say it's open again
+                indoor.door(rig.ts, "open")
+
+    b.sense = sense_with_person
+    before = deaf.EVENTS.last_id
+    await tb.call(rig, "go_to_place", place="bathroom")
+    said = [e["text"] for e in deaf.EVENTS.since(before) if e["kind"] == "nav_say"]
+    check("someone in the doorway: it says so and asks them to step aside, then the second 'it's open' is believed",
+          any("someone in the doorway" in t for t in said) and "Thanks! Going through the door." in said
+          and math.hypot(b.x - 7.0, b.y - 5.0) < 0.8, f"{said}; at ({b.x:.2f}, {b.y:.2f})")
+    b.close()
+
+    # The path tracker: progress along the path, a corner passed to its side, the skip
+    tr = indoor.PathTracker([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0)])
+    tr.update(1.0, 0.4)
+    check("path tracker: progress is how far along the path (1 m), and it steers for a point 1 m on",
+          abs(tr.s - 1.0) < 0.05 and math.hypot(tr.carrot()[0] - 2.0, tr.carrot()[1]) < 0.05, f"s={tr.s:.2f} {tr.carrot()}")
+    tr.update(2.6, 0.8)  # cut the corner 0.6 m to its side: the corner is passed
+    tr.update(0.5, 0.0)  # (a bad reading behind: progress never goes back)
+    check("... a corner is passed once it is behind, however far to its side; progress never goes back",
+          tr.s > 2.5 and tr.remaining() < 1.5, f"s={tr.s:.2f}")
+    tr = indoor.PathTracker([(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (4.0, 2.0)])
+    check("... skip: on to the next corner; on the last stretch 1 m on; nothing to skip near the end",
+          tr.skip() and abs(tr.s - 2.0) < 1e-6 and tr.skip() and abs(tr.s - 4.0) < 1e-6
+          and tr.skip() and abs(tr.s - 5.0) < 1e-6 and not tr.skip(), f"s={tr.s}")
+
+    # Stuck on the way (a corner it can't reach): it skips on once and says so; stuck again right away, it stops
+    real_drive = agent.drive
+    outcomes = iter([{"outcome": "stuck", "detail": "not getting closer for 15 s"}, {"outcome": "reached"}])
+
+    async def fake_drive(robot, pose, goal, **kw):
+        return next(outcomes)
+
+    agent.drive = fake_drive
+    at_start(rig)
+    b = Building(rig, 1.0, 2.0, 0.0, door_closed=False)
+    before = deaf.EVENTS.last_id
+    await tb.call(rig, "go_to_place", place="printer")
+    said = [e["text"] for e in deaf.EVENTS.since(before) if e["kind"] == "nav_say"]
+    told = [e.get("for_gemini", "") for e in deaf.EVENTS.since(before) if e["kind"] == "route"]
+    check("stuck on the way: it skips on along the path once, says so, and goes on",
+          "Something is in my way. I'll try a little further along." in said and any("arrived" in t for t in told),
+          f"{said}; {told[-1:]}")
+    outcomes = iter([{"outcome": "stuck", "detail": "not getting closer for 15 s"}] * 3)
+    before = deaf.EVENTS.last_id
+    await tb.call(rig, "go_to_place", place="printer")
+    told = [e.get("for_gemini", "") for e in deaf.EVENTS.since(before) if e["kind"] == "route"]
+    agent.drive = real_drive
+    check("... stuck again with no progress since: it stops and tells Gemini why",
+          any("stopped" in t and "not getting closer" in t for t in told), str(told[-1:]))
+    b.close()
+
+    # A fall while learning: the route is lost, nothing saved
+    at_start(rig)
+    b = Building(rig, 1.0, 2.0, 0.0, door_closed=False)
+    await tb.call(rig, "teach_route", action="start", name="the kitchen")
+    await tb.call(rig, "move", direction="forward", duration=5.0)
+    rig.ts.falls += 1  # the tilt e-stop tripped (and Pupper was stood up again)
+    res = await tb.call(rig, "teach_route", action="end")
+    check("a fall while learning a route: end refuses, says it fell and to start again, saves nothing",
+          not res.ok and "fell" in res.message and "start" in res.message and "kitchen" not in indoor.ROUTES,
+          res.message)
+    b.close()
 
 
 async def main_tests() -> None:
@@ -245,6 +403,8 @@ async def main_tests() -> None:
           b.asked == 1 and math.hypot(b.x - 7.0, b.y - 5.0) < 1.2 and b.clearance > 0.05,
           f"at ({b.x:.2f}, {b.y:.2f}); asked {b.asked}; closest {b.clearance:.2f} m")
     b.close()
+
+    await fix_tests(rig)
 
     res = await tb.call(rig, "teach_route", action="end")
     check("teach_route end with nothing being taught: refused with how to start", not res.ok and "start" in res.message,

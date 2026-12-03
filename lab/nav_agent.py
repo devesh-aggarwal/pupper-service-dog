@@ -479,7 +479,8 @@ def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.
 async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: float,
                 line: nav.Line | None, still_ours, to_go=None, on_tick=None, sidewalk_only: bool = False,
                 no_grass: bool = False, until=None, heading=None, clear_m: float = CLEAR_M,
-                side_m: float = SIDE_M, speed_window_deg: float = 30.0) -> dict:
+                side_m: float = SIDE_M, speed_window_deg: float = 30.0, stop_margin_m: float = STOP_MARGIN_M,
+                min_walk: float = 0.0) -> dict:
     """Walk toward goal() -> (x, y) until within tol, through the local planner, under the supervisor.
     speed: m/s, or a function giving it (read every tick, so "slower" takes effect at once). line: the
     route's line, for the geofence (None: no geofence). to_go() -> metres left, for the progress watchdog
@@ -496,7 +497,9 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     lab/indoor_nav.py gives the odometry's). clear_m, side_m: how open a way and its sides must be (indoors, leading a
     person through a doorway asks for less at the door frame, more in the open). speed_window_deg: what is within this
     of the way it steers sets the speed (a doorway: only straight ahead, or the frame beside it would stop it; the
-    supervisor's stop still sees the frame if it comes close)."""
+    supervisor's stop still sees the frame if it comes close). stop_margin_m: the clear space ahead at which the
+    speed reaches 0 (indoors, at a person's walking pace, less than outdoors). min_walk: a step is at least this fast,
+    or none (the walking policy barely moves below about 0.2 m/s); 0 leaves the speed law as it is."""
     speeds = robot.speeds()
     limits = speeds.limits
     start = robot.now()
@@ -675,10 +678,10 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             steer = choice if steer is None or abs(choice - steer) > 45.0 else steer + STEER_SMOOTH * (choice - steer)
             # Speed: the clear space in the way it goes, the depth sense's age, and how hard it curves.
             clear = min([ranges.get(0.0, OPEN_M)] + [r for b, r in ranges.items() if abs(b - steer) <= speed_window_deg])
-            v = spd * max(0.0, min(1.0, (clear - STOP_MARGIN_M) / (OPEN_M - STOP_MARGIN_M)))
+            v = spd * max(0.0, min(1.0, (clear - stop_margin_m) / (OPEN_M - stop_margin_m)))
             if v < spd:
                 slowed = f"something {clear:.1f} m ahead"
-            cap = (clear - STOP_MARGIN_M) / (max(0.0, age) + REACT_S)  # what it could stop in, given the look's age
+            cap = (clear - stop_margin_m) / (max(0.0, age) + REACT_S)  # what it could stop in, given the look's age
             if cap < v:
                 v, slowed = cap, f"depth {age:.1f} s old"
             if age > DEPTH_SLOW_AGE_S and v > CRAWL_SPEED:
@@ -690,6 +693,10 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
                 if v * c < v:
                     v, slowed = v * c, slowed or "curving"
             wz = max(-MAX_STEER_DEG_S, min(MAX_STEER_DEG_S, -STEER_GAIN * steer))
+            if min_walk and 0.05 < v < min_walk:
+                # The walking policy barely steps below min_walk: a slower command left Pupper standing while the
+                # odometry counted it walking (indoor routes). Step at min_walk if it could stop in time, else don't.
+                v = min_walk if cap >= min_walk else 0.0
             if v <= 0.05:  # no room to step (it used to creep on at CRAWL_SPEED anyway): turn toward the way instead
                 want, slowed = 0.0, f"something {clear:.1f} m ahead: turning, not stepping"
                 wz = -math.copysign(speeds.turn / 2, steer) if abs(steer) > 5.0 else 0.0
