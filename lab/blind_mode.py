@@ -401,13 +401,19 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
             """Go around what is in the way: turn to the more open side, walk a little, then look again.
             False if there is no side to go to (or the robot fell)."""
             nonlocal aim, walked, walked_since, moving, look_after, turning
-            r = sector_ranges(vision.fresh_freespace())
+            robot.send_speed(0, 0, 0)
+            r = await ranges_while_still(robot)
             left = max(r.get("left", 0.0), r.get("center-left", 0.0))
             right = max(r.get("right", 0.0), r.get("center-right", 0.0))
             if max(left, right) <= BLOCKED_M:
                 return False
-            # the more open side; on a tie, the side the thing is on (aim > 0: right)
-            go_right = right > left + 0.2 or (abs(right - left) <= 0.2 and aim > 0)
+            # What the detector names in the way (a chair, a bin): on a tie, go around the side away from it;
+            # failing that, the side the thing we want is on (aim > 0: right).
+            ahead = [d for d in vision.fresh() or [] if abs(bearing_deg(d["box"])) <= vision.AHEAD_DEG
+                     and d.get("label") not in (name, thing_name(name))]
+            nearest = max(ahead, key=lambda d: fisheye_geom.box_nearness(d["box"]), default=None)
+            lean = -bearing_deg(nearest["box"]) if nearest else aim  # > 0: go right
+            go_right = right > left + 0.2 or (abs(right - left) <= 0.2 and lean > 0)
             side = "right" if go_right else "left"
             log.info("walk-up %s: %s; going around it on the %s (left %.1f m, right %.1f m open)",
                      name, blocked.split(";")[0], side, left, right)
@@ -594,6 +600,46 @@ def sector_ranges(strips: list[dict] | None) -> dict[str, float]:
     return out
 
 
+STILL_DEPTH_WAIT_S = 10.0  # standing, wait this long for a depth summary from a frame taken after we stopped
+
+
+async def depth_while_still(robot: Robot) -> list[dict] | None:
+    """The depth strips to choose a way by, standing still: a summary from a frame taken after we stopped
+    counts however long it took to arrive. On the Pi under load (2026-12-03) the CPU's depth came 5-7 s after
+    its frame, never "fresh" (2.5 s), and the roam said "boxed in: nothing open in any direction" in an open
+    room. None if none comes (then detector_ranges)."""
+    stopped, end = time.time(), robot.now() + STILL_DEPTH_WAIT_S
+    while True:
+        strips = vision.fresh_freespace()
+        if strips is not None:
+            return strips
+        if vision.FREESPACE["time"] >= stopped - 0.2 and vision.FREESPACE["strips"]:
+            return vision.FREESPACE["strips"]
+        if robot.now() >= end - 1e-6:
+            return None
+        robot.send_speed(0, 0, 0)
+        await robot.sleep(1.0 / LLM_CMD_RATE)
+
+
+def detector_ranges() -> dict[str, float]:
+    """No depth at all: each direction counts as open 1 m, unless a thing the detector names (a chair, a bin, a
+    person) stands in it close by. Walking then stops only for named things too (vision.path_blocked)."""
+    out = {name: 1.0 for name, _ in SECTORS}
+    for d in vision.fresh() or []:
+        if fisheye_geom.box_nearness(d["box"]) < vision.BLOCK_NEARNESS - 0.12:  # far off: not in this leg's way
+            continue
+        b = bearing_deg(d["box"])
+        for name, centre in SECTORS:
+            if abs(b - centre) <= 25.0:
+                out[name] = 0.0
+    return out
+
+
+async def ranges_while_still(robot: Robot) -> dict[str, float]:
+    strips = await depth_while_still(robot)
+    return sector_ranges(strips) if strips is not None else detector_ranges()
+
+
 def choose_direction(ranges: dict[str, float], pose: DeadReckoning, chooser: random.Random = rng) -> tuple[float, float] | None:
     """(bearing to turn to, how far to walk) or None when nothing ahead is worth it.
 
@@ -714,7 +760,7 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
                     robot.send_speed(0, 0, 0)
                     continue
                 # 3. then roam: choose a direction
-                choice = choose_direction(sector_ranges(vision.fresh_freespace()), pose)
+                choice = choose_direction(await ranges_while_still(robot), pose)
                 if choice is None:  # nothing ahead worth it: turn about and look again (a dead end counts as a failed leg)
                     bearing, leg = (TURN_AROUND_DEG + rng.uniform(-30.0, 30.0)) * rng.choice((-1.0, 1.0)), 0.0
                     failed += 1

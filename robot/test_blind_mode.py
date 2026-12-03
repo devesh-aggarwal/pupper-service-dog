@@ -109,7 +109,7 @@ def see(*dets: tuple[str, list[float]]) -> None:
     vision.update_detections([{"label": label, "score": 0.9, "box": b} for label, b in dets], 640, 480)
 
 
-def depth(**per_strip) -> None:
+def depth(lag_s: float = 0.0, **per_strip) -> None:
     """Post a free-space summary: depth(center=0.3) in metres, depth(center=("near", 0.6)) relative,
     or depth(center=("row", 0.7)) as Lab 5's row, as the eyes service posts it."""
     strips, mode = [], "metric"
@@ -122,7 +122,7 @@ def depth(**per_strip) -> None:
             strips.append({"name": name, "closest_m": None, "near_frac": v[1]})
         else:
             strips.append({"name": name, "closest_m": 2.0 if v is None else v, "near_frac": 0.05 if v is None else 0.9})
-    vision.update_freespace(strips, mode, "http://eyes.test:8100")
+    vision.update_freespace(strips, mode, "http://eyes.test:8100", frame_age_s=lag_s)
 
 
 async def call(rig: Rig, tool: str, **args):
@@ -224,7 +224,8 @@ class Room:
     THING_R = 0.05
 
     def __init__(self, rig: Rig, w: float, h: float, x: float, y: float, heading: float, things: dict, coco: bool = True,
-                 blocks: list | None = None):
+                 blocks: list | None = None, depth_lag_s: float = 0.0):
+        self.depth_lag_s = depth_lag_s  # each depth summary arrives this long after its frame (the CPU's, under load)
         self.rig, self.w, self.h, self.x, self.y, self.heading = rig, w, h, x, y, heading
         self.blocks = blocks or []  # (x, y, radius): things in the way the detector can't name (depth only)
         self.min_block = 9.0  # the nearest the robot's centre came to a block's edge
@@ -273,7 +274,7 @@ class Room:
         return d <= self.SEE_M and abs(b) <= 80.0
 
     def sense(self) -> None:
-        depth(**self.strips())
+        depth(self.depth_lag_s, **self.strips())
         dets = []
         for name in self.things:
             if self.coco and self.visible(name):
@@ -729,6 +730,18 @@ async def find_tests() -> None:
     check("... and stop always ends it at once", res.ok and not blind.beaconing())
     check("... ending in locomotion with nothing wanted", rig.robot.controllers[LOCOMOTION_CONTROLLER] == "active"
           and blind.EXPLORING["name"] == "" and blind.WANTED["name"] == "")
+
+    reset()
+    depth()
+    room = Room(rig, 6.0, 5.0, 4.5, 2.5, 0.0, {"chair": (1.0, 2.5)}, depth_lag_s=5.0)  # behind it; depth 5 s late
+    start = len(rig.records)
+    await call(rig, "find", what="a chair", max_seconds=150)
+    room.close()
+    outcomes = rig.outcomes(start)
+    check("depth arriving 5 s after its frame (the Pi's CPU under load): the roam still finds the chair, not 'boxed in'",
+          any("found the chair after" in o for o in outcomes) and not any("boxed in" in o for o in outcomes), str(outcomes))
+    check("... never nearer a wall than 0.2 m", room.min_wall >= 0.2, f"{room.min_wall:.2f} m")
+    await call(rig, "stop")
 
     check("'your bag', 'their keys': the thing is 'bag', 'keys' (Gemini passed 'your bag' on the robot)",
           blind.thing_name("your bag") == "bag" and blind.thing_name("Their keys.") == "keys")
