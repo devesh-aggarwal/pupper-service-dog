@@ -50,6 +50,7 @@ import urllib.error
 import urllib.request
 
 import collapse_watch
+import fisheye_geom
 import haptic_leash
 import nav_intent
 import nav_narration
@@ -196,7 +197,8 @@ class NavLog:
     off when that isn't set (the desk tests)."""
 
     FRAME_EVERY_S = 2.0
-    MAX_FRAMES = 3000  # a day's frames at most (about 150 MB at the stream's size)
+    MAX_FRAMES = 3000  # a day's frames at most (about 60 MB at SNAP_PX)
+    SNAP_PX = 480  # frames saved this wide, the detector's boxes drawn on (the stream's 1400 px was about 50 KB each)
 
     def __init__(self) -> None:
         d = os.environ.get("PUPPER_NAV_LOG_DIR", "")
@@ -204,6 +206,7 @@ class NavLog:
         self.on = bool(self.dir)
         self.frame_at = -1e9
         self.frames = 0
+        self.snap_at: dict[str, float] = {}
 
     def write(self, kind: str, **fields) -> None:
         if not self.on:
@@ -235,14 +238,45 @@ class NavLog:
 
                 name = f"{_time.strftime('%Y%m%d-%H%M%S')}-{self.frames:04d}.jpg"
                 self.frames += 1
-                asyncio.ensure_future(asyncio.to_thread(self._save, name, jpeg))
+                asyncio.ensure_future(asyncio.to_thread(self._save, name, jpeg, vision.fresh() or []))
                 self.write("frame", file=f"frames/{name}", grass=grass, ranges={f"{b:+.0f}": round(r, 1) for b, r in ranges.items()})
 
-    def _save(self, name: str, jpeg: bytes) -> None:
+    def snap(self, robot, kind: str, every: float = 0.0, **fields) -> None:
+        """For guide mode and the fall watch: a line of ``kind`` with ``fields``, and the camera frame now (its
+        name in the line's "file"); at most one of each kind every ``every`` seconds."""
+        if not self.on or robot.now() - self.snap_at.get(kind, -1e9) < every:
+            return
+        self.snap_at[kind] = robot.now()
+        jpeg = collapse_watch.latest_frame(robot) if self.frames < self.MAX_FRAMES else None
+        if jpeg:
+            import time as _time
+
+            name = f"{_time.strftime('%Y%m%d-%H%M%S')}-{self.frames:04d}-{kind}.jpg"
+            self.frames += 1
+            fields["file"] = f"frames/{name}"
+            asyncio.ensure_future(asyncio.to_thread(self._save, name, jpeg, vision.fresh() or []))
+        self.write(kind, **fields)
+
+    def _save(self, name: str, jpeg: bytes, boxes: list = ()) -> None:
+        path = os.path.join(self.dir, "frames", name)
         try:
-            os.makedirs(os.path.join(self.dir, "frames"), exist_ok=True)
-            with open(os.path.join(self.dir, "frames", name), "wb") as f:
-                f.write(jpeg)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:  # SNAP_PX wide, with the detector's boxes and labels on it
+                import io
+
+                from PIL import Image, ImageDraw
+
+                im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+                im.thumbnail((self.SNAP_PX, self.SNAP_PX))
+                draw, (w, h) = ImageDraw.Draw(im), im.size
+                for d in boxes:
+                    x, y, bw, bh = d["box"]
+                    draw.rectangle([x * w, y * h, (x + bw) * w, (y + bh) * h], outline=(255, 64, 0), width=2)
+                    draw.text((x * w + 2, y * h + 1), f"{d['label']} {d['score']:.2f}", fill=(255, 255, 0))
+                im.save(path, "JPEG", quality=70)
+            except Exception:  # no PIL, or a frame PIL can't read: the frame as it came
+                with open(path, "wb") as f:
+                    f.write(jpeg)
         except OSError:
             pass
 
@@ -401,9 +435,8 @@ def side_ranges(max_age_s: float = 4.0) -> dict[float, float] | None:
             continue
         if st.get("closest_m") is not None:
             out[b] = min(SIDE_RANGE_CAP_M, st["closest_m"])
-        elif st.get("nearness") is not None:  # Lab 5's row of the nearest base: metres for a level camera 0.22 m up
-            lat = st["nearness"] * 180.0 - 90.0
-            out[b] = SIDE_RANGE_CAP_M if lat < 1.0 else min(SIDE_RANGE_CAP_M, 0.22 / math.tan(math.radians(lat)))
+        elif st.get("nearness") is not None:  # Lab 5's row of the nearest base -> metres (the measured camera)
+            out[b] = min(SIDE_RANGE_CAP_M, fisheye_geom.floor_m(st["nearness"]))
     return out or None
 
 

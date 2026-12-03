@@ -84,6 +84,7 @@ def fresh(*answers: dict) -> Rig:
     rig = Rig()
     MOVES.clear()
     cw.WATCHING, cw._stage, cw._task, cw._seen_in_row, cw._quiet_until = True, "", None, 0, 0.0
+    cw.NO_ANSWER_S = 0.0  # waits for the answer as long as it takes (the no-answer test sets it)
     deaf_mode.clear_display()
     eyes()
     rig.ts.vision = FakeVision(*answers)
@@ -160,6 +161,28 @@ async def collapse_tests() -> None:
           calling is not None and "emergency contact" in calling["for_gemini"], str(calling and calling["for_gemini"]))
     res = await cw.look_once(rig.ts)
     check("afterwards it is quiet for a while (no alarm again at once)", res == "quiet for now", res)
+    rig.close()
+
+    # No answer in NO_ANSWER_S (they are out cold): it says it is calling 911, then goes to get help.
+    rig = fresh(CLOSE)
+    cw.NO_ANSWER_S = 12.0
+    before = deaf_mode.EVENTS.last_id
+    await spot(rig)
+    await asyncio.wait_for(cw._task, timeout=10)
+    evs = deaf_mode.EVENTS.since(before)
+    texts = [(e["display"] or {}).get("text") for e in evs if e["kind"] == "emergency"]
+    nine = next((e for e in evs if (e["display"] or {}).get("text") == "CALLING 911"), None)
+    check("no answer: FALL DETECTED, then CALLING 911, then SOMEONE NEEDS HELP",
+          texts == ["FALL DETECTED", "CALLING 911", "SOMEONE NEEDS HELP"], str(texts))
+    check("... the app says 'No response. Calling 911. I'm going to get help.' and Gemini is told not to repeat it",
+          nine is not None and nine["display"].get("say") == cw.NO_ANSWER_SAY and "Don't" in nine["for_gemini"],
+          str(nine))
+    check("... and it is off to get help (the search task runs; the watch won't walk back meanwhile)",
+          cw._task is not None and not cw._task.done() and not cw._stage
+          and (await cw.look_once(rig.ts)) == "quiet for now", f"{cw._stage} {cw._task}")
+    await cw._cancel(rig.ts)
+    await rig.ts.immediate_stop()  # the 180-degree turn it had queued
+    await rig.settle()
     rig.close()
 
     # Not running people over: it only walks on a fresh look that says the way is clear.
@@ -300,12 +323,12 @@ async def collapse_tests() -> None:
     prompt = tt.system_prompt()
     check("the prompt tells Gemini about emergency_response and the emergency contact",
           "emergency_response" in prompt and "emergency contact" in prompt)
-    said = " ".join(str(e.get("for_gemini", "")) + str(e.get("display") or "") for e in deaf_mode.EVENTS.events)
+    said = [str(e.get("for_gemini", "")) + str(e.get("display") or "") for e in deaf_mode.EVENTS.events]
     rig = Rig()
     tool_text = " ".join(d["description"] for d in tools.declarations(rig.ts))
     rig.close()
-    check("no emergency number is ever mentioned: not in the prompt, the tools, or anything shown or said",
-          "911" not in prompt and "911" not in tool_text and "911" not in said)
+    check("911 is only in the no-answer line (only said: nothing is called): not in the prompt, the tools or anything else",
+          "911" not in prompt and "911" not in tool_text and all("911" not in s or cw.NO_ANSWER_SAY in s for s in said))
 
 
 if __name__ == "__main__":

@@ -44,14 +44,14 @@ def main() -> None:
         im = Image.open(f)
         c = eyes.find_circle(im)
         im = eyes.white_balance(im, c)
-        crop, geom = eyes.crop_to_circle(im, c)
+        crop, _ = eyes.undistort(im)
         print("==", f.name)
         for name, d in models:
             y, metric = d.closeness(crop)
             h, w = y.shape
             feet = float(np.median(y[int(h * .85):int(h * .95), int(w * .4):int(w * .6)]))
             horizon = float(np.median(y[int(h * .45):int(h * .55), int(w * .4):int(w * .6)]))
-            st = eyes.freespace_from_closeness(y, metric, eyes.HFOV_DEG, eyes.ellipse_mask(h, w), 0.22, geom, im.size)
+            st = eyes.freespace_from_closeness(y, metric, eyes.HFOV_DEG, None, 0.22)
             print(f"   {name:<28} closeness at the feet {feet:.3f}, at the horizon {horizon:.3f}")
             print(f"   {'':<28} {strips_line(st)}")
     for _, d in models:

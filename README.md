@@ -225,7 +225,10 @@ and walking, and compare.
 ### With uv, and the Mac's mic as Pupper's mic
 
 Python packages go in a uv venv that still sees ROS 2 (numpy stays at 1.26, which ROS 2 Jazzy
-needs; `run_pupper.sh`'s own `pip install mediapipe` now pulls numpy 2, so use `robot/start.sh`):
+needs, and so do the Hailo's Python bindings: on 2026-12-02 a `pip install mediapipe` pulled numpy 2.4.6 and the
+Hailo detector failed on every frame, "Input buffer size 0 is different than expected", so `find` saw nothing.
+`vision/requirements.txt` and `run_pupper.sh` now pin `numpy<2`; to repair a Pupper:
+`python3 -m pip install --user --break-system-packages "numpy==1.26.4"`, then restart):
 
 ```bash
 uv venv --system-site-packages --python /usr/bin/python3 && uv pip install -r requirements.txt   # once, on the Pupper
@@ -425,7 +428,11 @@ kept by dead reckoning from the speeds sent), turns that way, walks one leg of a
 looks again, until found, out of time (`max_seconds`, default 120, at most 300) or boxed in. Found,
 it says so (a `[search result]` Gemini hears) and walks up to the thing: it turns toward it, walks,
 slows near it, and stops at arm's length, when the thing's base reaches Lab 5's stop row
-(`STOP_BOTTOM` 454 of 572, `lab/fisheye_geom.py`). Every walk checks the obstacle rule on every tick
+(`STOP_BOTTOM` 454 of 572, `lab/fisheye_geom.py`). Where metres are wanted from a row (how far a depth strip is
+open, a thing's row after walking toward it), `fisheye_geom.floor_m` gives them from the camera as measured on
+2026-12-02: the lens centre 0.15 m up while standing, and the lens model's horizon 7.4 degrees too high (toes 3 ft
+ahead sat at row 339; the old 0.22 m and no offset read that as 0.73 m, and 2 m as about 1 m). The rule rows
+themselves didn't move. Every walk checks the obstacle rule on every tick
 and stops for anything close in the way: a thing the detector can name ("a chair is right in front
 of me"), or anything the depth sense sees ("something low"). The rule runs only inside `find`; the
 lab's `move`, `turn` and `arc` are unchanged. `stop` cancels a search like any job. Every box the eyes post
