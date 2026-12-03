@@ -526,8 +526,14 @@ iPhone: Record3D with its live streaming (USB) feature; plug the phone into the 
 USB stream in the app. `robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
 log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`; `--save ~/pupper-logs/phone` also
 keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on real point clouds.
-**Mounting it.** Ours is horizontal (landscape: about 69 deg across, all three middle strips), 3 cm left of the
-middle and 8 cm behind the front: `robot/start.sh` sets `PUPPER_PHONE_RIGHT_M=-0.03` and `PUPPER_PHONE_FORWARD_M=-0.08`
+**Mounting it.** Ours is upright, 3 cm left of the middle and 8 cm behind the front, and Pupper's own body fills
+the bottom ~60% of its view (5 cm off, where the LiDAR can't measure: it reads that part at 0.42-0.6 m, mostly with
+low confidence). So the driver leaves out every pixel the LiDAR is unsure of or reads under 30 cm in most recent
+frames (`BodyMask`, learnt as it goes), and always the bottom `PUPPER_PHONE_MASK_BOTTOM` of the picture (0.6 in
+`robot/start.sh`), and finds the ground in what is left (on the robot: 0.33 m down, tilted 31 deg; nothing nearer
+than the chair and the feet 1.1-1.5 m off; `robot/fixtures/phone_live_2026-12-02.npz` is that frame, depth only, for
+the tests). Each strip's cover is what it really sees at 0.8-2 m (a strip under 60% counts only with the fisheye's).
+`robot/start.sh` sets `PUPPER_PHONE_RIGHT_M=-0.03` and `PUPPER_PHONE_FORWARD_M=-0.08`
 (from the fisheye camera at the front, which every other distance on Pupper is measured from). Which way is down in
 the picture Record3D sends is found by itself (`orient`: of the four rotations, the one whose ground has the most
 points; re-checked every 50 frames), and anything behind Pupper's front is Pupper itself, never an obstacle. Upright

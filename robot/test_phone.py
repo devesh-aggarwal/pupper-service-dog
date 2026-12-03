@@ -64,6 +64,12 @@ def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False, size=Non
     return depth
 
 
+def vision_cover_alone() -> float:
+    import vision
+
+    return vision.PHONE_COVER_ALONE
+
+
 def run(**kw):
     return pd.strips(scene(**kw), F, F, W / 2, H / 2)
 
@@ -143,12 +149,48 @@ def main() -> int:
               and abs(r["strips"]["center"]["closest_m"] - 1.2) < 0.12, f"{g} {r['strips']}")
     pd.ORIENT.update(deg=None, frames=0)
 
+    # ---- 70% of the view blocked by Pupper's own body (the mount, as on the robot): it learns the mask and uses the rest
+    view = scene(walls=[(1.3, -3, 3, 1.0)])
+    blocked_view = view.copy()
+    blocked_view[:, : int(W * 0.7)] = 0.06  # the left 70% of the picture: Pupper's body, 6 cm off
+    body = pd.BodyMask()
+    for _ in range(25):
+        m = body.update(blocked_view)
+    pd.ORIENT.update(deg=None, frames=0)
+    r = pd.strips(blocked_view, F, F, W / 2, H / 2, mask=m)
+    s = r["strips"]
+    check("70% of the view blocked: the mask learns it (about 70% of the pixels)", 0.65 <= m.mean() <= 0.75, f"{m.mean():.2f}")
+    check("... the ground is still found in what is left", r["ground"] is not None, str(r["ground"]))
+    check("... and the wall 1.3 m ahead is read where it can see (the right side)",
+          any(abs(x["closest_m"] - 1.3) < 0.15 for x in s.values()), str(s))
+    check("... and the blocked side isn't reported as seen (center-left: not posted, or only a little of it)",
+          s.get("center-left", {}).get("cover", 0.0) < vision_cover_alone(), str({n: x["cover"] for n, x in s.items()}))
+    plain = pd.strips(view, F, F, W / 2, H / 2)
+    check("... (without the body in the way: the center fully, the diagonals enough to count alone)",
+          plain["strips"]["center"]["cover"] == 1.0 and all(x["cover"] >= vision_cover_alone() for x in plain["strips"].values()),
+          str({n: x["cover"] for n, x in plain["strips"].items()}))
+
+    # ---- a real frame from the robot (2026-12-02): the phone upright on its mount, the bottom ~60% of the view
+    # Pupper's own body (5 cm off, the LiDAR reads it about 0.45 m with low confidence; its top edge 0.6 m, medium)
+    fx = np.load(HERE / "fixtures" / "phone_live_2026-12-02.npz")
+    body = pd.BodyMask(0.6)
+    for dd in fx["depths"]:
+        m = body.update(dd.astype(np.float32), fx["conf"])
+    pd.ORIENT.update(deg=None, frames=0)
+    r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m)
+    check("real frame, body in the bottom of the view: the ground found in the top part (about 0.33 m down, 31 deg)",
+          r["ground"] is not None and abs(r["ground"]["height_m"] - 0.33) < 0.05 and abs(r["ground"]["tilt_deg"] - 31) < 5,
+          str(r["ground"]))
+    check("... and Pupper's own body isn't an obstacle (nothing nearer than 1 m; the body read 0.45-0.6 m)",
+          r["strips"] and all(x["closest_m"] >= 1.0 for x in r["strips"].values()), str(r["strips"]))
+
     # ---- the phone upright (portrait: 55 deg across), and mounted off Pupper's middle
     r = pd.strips(scene(height=0.26, tilt_deg=20.0, size=(PW, PH, PF)), PF, PF, PW / 2, PH / 2)
     s = r["strips"]
-    check("upright: the center strip fully, the diagonals' inner part (about 40%), each with how much it saw",
-          s["center"]["cover"] == 1.0 and 0.3 <= s["center-left"]["cover"] < 0.5 and 0.3 <= s["center-right"]["cover"] < 0.5,
-          str({n: x["cover"] for n, x in s.items()}))
+    lim = vision_cover_alone()
+    check("upright: the center strip fully, the diagonals only partly (at 0.8-2 m), each with how much it saw, under"
+          " what counts alone", s["center"]["cover"] == 1.0 and 0.3 <= s["center-left"]["cover"] < lim
+          and 0.3 <= s["center-right"]["cover"] < lim, str({n: x["cover"] for n, x in s.items()}))
     r = pd.strips(scene(walls=[(1.0, 0.05, 0.25, 0.5)]), F, F, W / 2, H / 2, mount=(0.0, 0.0, 0.0))
     seen_mid = r["strips"]["center"]["closest_m"]
     r = pd.strips(scene(walls=[(1.0, 0.05, 0.25, 0.5)]), F, F, W / 2, H / 2, mount=(-0.12, 0.10, 0.0))

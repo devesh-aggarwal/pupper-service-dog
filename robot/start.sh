@@ -90,8 +90,10 @@ pkill -f "[v]ision/phone_depth.py" 2>/dev/null
 PHONE_PY=$HOME/.venvs/phone/bin/python
 if [ "${PUPPER_PHONE:-on}" = "on" ] && [ -x "$PHONE_PY" ] && "$PHONE_PY" -c "import record3d" 2>/dev/null; then
   # Where it sits on Pupper, from the fisheye camera at the front (vision/phone_depth.py reads these): our mount,
-  # horizontal, is 3 cm left of the middle and 8 cm behind the front. PUPPER_PHONE_YAW_DEG if it doesn't point ahead.
+  # upright, is 3 cm left of the middle and 8 cm behind the front. PUPPER_PHONE_YAW_DEG if it doesn't point ahead.
   export PUPPER_PHONE_RIGHT_M=${PUPPER_PHONE_RIGHT_M:--0.03} PUPPER_PHONE_FORWARD_M=${PUPPER_PHONE_FORWARD_M:--0.08}
+  # Pupper's body blocks the bottom 60% of the phone's (upright) view: always left out, besides what it learns.
+  export PUPPER_PHONE_MASK_BOTTOM=${PUPPER_PHONE_MASK_BOTTOM:-0.6}
   setsid nohup "$PHONE_PY" -u $REPO/vision/phone_depth.py > $LOG/phone.log 2>&1 < /dev/null &
   echo "      phone LiDAR: connects to an iPhone streaming over USB (log $LOG/phone.log)"
 fi

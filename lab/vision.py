@@ -205,7 +205,7 @@ def camera_height_m(robot) -> float:
 # eyes service would stand down for it). No phone posting: everything is as before.
 PHONE: dict = {"time": 0.0, "strips": {}, "ground": None, "fps": None}
 PHONE_FRESH_S = 0.6  # a phone summary older than this isn't used (it posts at 10 Hz)
-PHONE_COVER_ALONE = 0.5  # a strip the phone sees less of than this (a diagonal, the phone upright) counts only together
+PHONE_COVER_ALONE = 0.6  # a strip the phone sees less of than this (a diagonal, the phone upright) counts only together
 #                          with the fisheye's: alone, the part it doesn't see might hold anything (then: closed)
 
 
