@@ -198,6 +198,10 @@ class Robot:
 
         self.latest_image: queue.Queue[CompressedImage] = queue.Queue(maxsize=1)
         self.node.create_subscription(CompressedImage, "/camera/image_raw/compressed", self._on_image, 1)
+        # A frozen camera looks like a fresh one to everything downstream (the eyes time a frame from when they
+        # fetched it): on 2026-12-03 find steered on one old frame for a minute and turned in circles.
+        self.image_at: float | None = None  # monotonic time the last camera frame arrived
+        threading.Thread(target=self._watch_camera, daemon=True).start()
 
         # The state Pupper is in right now (set by switch_to, a fall, the e-stop),
         # and the one it will be in once everything queued so far has run (set by
@@ -262,11 +266,26 @@ class Robot:
             self.clip_status[controller] = (parts[0], parts[1] == "holding")
 
     def _on_image(self, msg: CompressedImage) -> None:
+        self.image_at = time.monotonic()
         try:
             self.latest_image.get_nowait()
         except queue.Empty:
             pass
         self.latest_image.put_nowait(msg)
+
+    def _watch_camera(self, stale_s: float = 3.0) -> None:
+        """Warn on the live screen when camera frames stop arriving, and again when they come back."""
+        frozen, tick = False, threading.Event()
+        while not tick.wait(1.0):  # (not time.sleep: the tests swap time for a fake clock)
+            if self.image_at is None:
+                continue
+            age = time.monotonic() - self.image_at
+            if age > stale_s and not frozen:
+                log.warning("CAMERA FROZEN: no new camera frame for %.0f s; find, guide and the fall watch are "
+                            "seeing an old picture. Stop moving Pupper.", age)
+            elif age <= stale_s and frozen:
+                log.warning("camera: frames are coming again")
+            frozen = age > stale_s
 
     def _on_imu(self, msg: Imu) -> None:
         q, w = msg.orientation, msg.angular_velocity
