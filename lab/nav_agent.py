@@ -50,6 +50,7 @@ import urllib.error
 import urllib.request
 
 import collapse_watch
+import haptic_leash
 import nav_intent
 import nav_narration
 import navigation as nav
@@ -183,6 +184,7 @@ RESERVE_PCT = 15.0  # what should be left at the end, for the walk's estimate
 BATTERY_EVERY_S = 10.0  # the walk reads the battery this often
 
 AGENT: dict = {"brain": None, "history": [], "task": None}  # what isn't JSON: kept out of nav.ROUTE
+HAPTIC = haptic_leash.NavHaptics()  # the cues felt in the leash handle (turns, roads, things in the way, arrival)
 _route_ids = 0
 
 
@@ -595,6 +597,8 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             side = math.copysign(1.0, choice)
         want = wz = 0.0
         why = ""
+        blocked = None
+        held_by = ""  # what in front of it holds it in place (no step forward): the leash's STOP
         slowed = ""
         if choice is None:
             why = "nothing open ahead" if not grass_since else "only grass ahead"
@@ -636,7 +640,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         elif want and sidewalk_only and sidewalk_toward(0.0) is False:
             # A step goes where it faces now, not where it is turning to: curving toward sidewalk on one side while
             # facing lawn walked onto the lawn (seen in the desk tests). Turn in place toward the sidewalk first.
-            want, held_at = 0.0, robot.now()
+            want, held_at, held_by = 0.0, robot.now(), "no sidewalk ahead"
             turn_to = choice if choice else 0.0
             if side and turn_to * side < 0:  # keep to the side it is already going around (else it rocks in place)
                 turn_to = side
@@ -647,6 +651,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             # The grass rule's supervisor: grass right in front of the feet. Turn (in place) toward the way the
             # planner chose, never step forward onto it.
             want, slowed, grass_held_at = 0.0, "grass at my feet", robot.now()
+            held_by = "grass"
             turn = choice if choice else (side or 1.0)
             wz = -math.copysign(speeds.turn, turn)
         if want:
@@ -670,6 +675,9 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         else:
             stuck_since = None
         vx = want
+        if not want and ranges.get(0.0, OPEN_M) < CLEAR_M:
+            held_by = held_by or "something close ahead"  # e.g. turning in place to find a way around it
+        HAPTIC.obstacle(bool(why or held_by), vx > 0, robot.now())
         robot.send_speed(vx, 0.0, wz)
         walked += vx * dt
         moved.append((robot.now(), vx * dt, head))
@@ -1357,6 +1365,7 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
 
         street = nav_narration.street_of(st) if needs_ok(st) else ""
         tell(f"We're at {street or 'a road'}. Wait here while I check for traffic.")
+        HAPTIC.road_wait()
         R["watching_road"] = True
         try:
             face = road_bearing()
@@ -1387,6 +1396,7 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
                         start = robot.now()  # the crossing starts this run's time (JOB_MAX_S) afresh, as it did when
                         #                      the person's go-ahead began a new run: no "keep going?" stop on a road
                         tell("It's clear. Crossing now.")
+                        HAPTIC.road_clear()
                         return None
                 elif verdict == "traffic":
                     clear = fails = 0
@@ -1519,10 +1529,12 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             if out["outcome"] in ("segment_done", "reached", "stuck", "no_sidewalk", "grass_ahead") and math.hypot(end[0] - pose.x, end[1] - pose.y) <= ARRIVE_M:
                 R["waypoint"] = i + 1
                 if R["waypoint"] >= len(R["steps"]):
+                    HAPTIC.arrived()
                     if narrator is not None:
                         narrator.on_arrived(R["destination"])
                     return {"outcome": "arrived", "detail": f"at {R['destination']}"}, None
                 nxt = R["steps"][R["waypoint"]]
+                HAPTIC.turn(nxt)
                 if narrator is not None and not needs_ok(nxt):  # a road: on_gate says it, at the stop
                     narrator.on_waypoint(nxt)
                 return {"outcome": "reached", "detail": f"end of step {i + 1}", "next_instruction": nxt["instruction"],
@@ -1612,10 +1624,12 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             if out["outcome"] == "step_end":
                 R["waypoint"] = i + 1
                 if last_step:
+                    HAPTIC.arrived()
                     if narrator is not None:
                         narrator.on_arrived(R["destination"])
                     return {"outcome": "arrived", "detail": f"at {R['destination']}"}, None
                 nxt = R["steps"][R["waypoint"]]
+                HAPTIC.turn(nxt)
                 if narrator is not None and not needs_ok(nxt):
                     narrator.on_waypoint(nxt)
                 return {"outcome": "reached", "detail": f"end of step {i + 1} (straight on)",
@@ -1800,6 +1814,7 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             narrator = AGENT.get("narrator")
             if nav.has_stairs(nxt):
                 return {"outcome": "stairs", "instruction": nxt["instruction"], "reroutes_left": REROUTES_MAX - R["reroutes"]}, None
+            HAPTIC.turn(nxt)
             if (needs_ok(nxt) and nxt_i not in R["approved"]) or R.get("crossing_seen") == i:
                 # A road or a crossing: before any step toward it, face it and check for traffic. Clear:
                 # follow_path walks the new step next (turning onto it first), with no decision in between.
@@ -2011,6 +2026,8 @@ async def run_agent(robot: Robot, route_id: int) -> Result:
             nav.ROUTE.clear()
             arrived = last["arrived"]
             narrator = AGENT.get("narrator")
+            if arrived:
+                HAPTIC.arrived()
             if arrived and narrator is not None and not narrator.last_text.startswith("We've arrived"):
                 narrator.on_arrived(dest)
             text = f"arrived at {dest}" if arrived else f"stopped navigating to {dest}: {last['summary']}"
@@ -2104,6 +2121,7 @@ async def navigate(robot: Robot, destination: str) -> Result:
     AGENT.update(brain=make_brain(), history=[],
                  narrator=nav_narration.Narrator(robot, needs_ok, AGENT.get("level", nav_narration.DEFAULT_LEVEL)))
     AGENT.pop("fallback", None)
+    HAPTIC.reset()
     brain = AGENT["brain"]
     if isinstance(brain, GeminiBrain):
         brain.tell(f"Take the person to {dest}. Google's route: {json.dumps(plan_summary())}")

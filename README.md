@@ -114,6 +114,7 @@ it after 3 s if Gemini doesn't. Messages from Pupper's own body are always spoke
 │   ├── reminders.py     remind: red screen, beep and said out loud when due
 │   ├── navigation.py    navigate, navigation: Google walking directions, GPS + IMU compass, a step at a time
 │   ├── guide_mode.py    guide, guiding: lead a person holding the handle to a thing in the room
+│   ├── haptic_leash.py  navigation's cues felt in the leash handle (right, left, stop, go, arrived)
 │   ├── test.py          python3 lab/test.py      (tests on a fake robot: the lab's and every mode's)
 │   └── chat.py          python3 lab/chat.py      (talk to Gemini in text)
 ├── tricks/              one folder per trick (policy.json + trick.yaml)
@@ -121,6 +122,7 @@ it after 3 s if Gemini doesn't. Messages from Pupper's own body are always spoke
 ├── robot/               the Robot API, robot server, launch files, setup/start/stop scripts
 │                        (test_tools.py: the lab's tests; test_deaf_mode.py, test_blind_mode.py,
 │                        test_collapse.py, test_navigation.py, test_guide.py: the modes'; debug.html: the debug page)
+├── leash/               the haptic leash's firmware (main.py, MicroPython on the Feather) and deploy.py
 ├── hearing/             the sound detector deaf mode uses: the meter, YAMNet, calibration
 ├── vision/              eyes.py: blind mode's eyes service (object detector, depth, Gemma through Google's API), beside the robot server;
 │                        gemini_vision.py: collapse watch's camera check
@@ -793,6 +795,49 @@ walking pace with no stop on an open route, the speed cap for old depth frames, 
 path between lawns and a path that ends at one ("the grass is fine"), the automatic sidesteps, "arrived" 50 m
 short, the camera seeing the turn while walking, the place lookup, the re-asked road question,
 a scripted Gemini (each result goes back as a functionResponse), Gemini being unreachable, and stop.
+
+## Haptic leash
+
+While navigating, Pupper tells the person what's coming through buzzes in the leash handle, so it needn't
+talk all the time. The handle holds an Adafruit Feather RP2040 ThinkInk running **MicroPython** (not
+CircuitPython: the Modulino Vibro buzzer, on the STEMMA QT plug at I2C 0x38, has no pull-ups, and only
+MicroPython turns on the chip's own) and a USB-C cable up the leash to the Pi carries power and serial.
+A short tap at power-on says the leash is alive.
+
+| Cue | Feels like | When |
+| --- | --- | --- |
+| RIGHT | 6 steady taps | the route turns right (also slight, sharp, keep, fork right) |
+| LEFT | 3 tight pairs of taps | the route turns left |
+| STOP | one long unbroken buzz (2 s) | Pupper stops at a road to check for traffic, or has stood 1 s because of something in the way (turning in place to find a way around counts) |
+| GO | a fast flutter | Pupper saw the road clear, or has walked on 1 s after something was in the way |
+| ARRIVED | 3 slow pulses | we're there |
+
+Every timing is in `PATTERNS` in `leash/main.py`, chosen by feel holding the handle. When a person gives the
+go-ahead at a road Pupper couldn't see, there is no GO: that was their call. The Feather cuts off a pattern
+when a new cue comes, so the Pi waits for each to finish (`PATTERN_S`, plus 0.3 s) before sending the next:
+at a road LEFT and STOP come together, and the person feels all of LEFT, then STOP. STOP drops a GO still
+waiting (it is no longer true).
+
+**How it works.** `lab/haptic_leash.py`'s `NavHaptics` (`nav_agent.HAPTIC`) decides when a cue is due, from
+`lab/nav_agent.py`'s walk; a background thread sends it, one word per line over serial, so walking never waits
+on USB. The Feather answers `OK RIGHT` (or `ERR ...`) at once. The leash is found by itself (an Adafruit
+board that answers `PING`); a leash that isn't plugged in is only logged, and looked for again every 10 s.
+`PUPPER_LEASH=off` turns it off (the tests do); `PUPPER_LEASH=/dev/ttyACM1` picks the port. Nothing here
+moves the robot.
+
+**Try it (nothing moves):**
+
+```bash
+python3 lab/haptic_leash.py ping                 # OK PING: the leash is there (no buzz)
+python3 lab/haptic_leash.py right left stop go arrived   # each cue, 3 s apart
+python3 leash/deploy.py                          # put leash/main.py on the Feather (backs up the old one
+                                                 # to leash/backups/ and main_backup.py on the Feather)
+python3 leash/deploy.py --restore FILE           # put a backup back
+```
+
+Stop anything else using the serial port before `deploy.py` (the robot server only opens it for a moment
+per cue). **Checks:** `python3 lab/test.py nav` starts with the leash: which cue each step gets, STOP and GO
+around obstacles and roads, no cue cut off by the next, and walks where each cue comes at the right place.
 
 ## Guide mode
 
