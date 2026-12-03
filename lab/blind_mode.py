@@ -57,7 +57,18 @@ GREEN, ORANGE = "#22c55e", "#f97316"
 HFOV_DEG = 180.0  # the fisheye: a box at the frame's edge is about 90 degrees off
 KP_TURN = 1.5  # deg/s of turn per degree of bearing
 AIM_DEG = 5.0  # facing it well enough: don't turn
-WALK_WITHIN_DEG = 20.0  # walk forward only when roughly facing it; otherwise turn first
+# Walk forward when roughly facing it, curving the rest of the way; otherwise turn first. It was 20: on the robot
+# (2026-12-03) a thing 20-25 degrees off got a turn in place of a few degrees that the legs never really made,
+# then a stand-and-look for a new box, over and over for 20 s. Walking while curving gets there.
+WALK_WITHIN_DEG = 35.0
+# Something not the thing in the way of the walk-up: go around it (at most DETOURS times): turn DETOUR_DEG to the
+# more open side, walk up to DETOUR_M (the obstacle rule on every tick), then look for the thing again.
+DETOUR_DEG = 60.0
+DETOUR_M = 0.8
+DETOURS = 2
+# Arrived: one beep from the robot (not a 30 s beacon), the leash's ARRIVED pulses, and the screen says so
+# for ARRIVED_CARD_S (for someone who is deaf as well).
+ARRIVED_CARD_S = 15.0
 # Arrival is Lab 5's rule, calibrated on the robot (lab/fisheye_geom.py): the row of the thing's base in
 # the undistorted image. STOP_NEARNESS (Lab 5's STOP_BOTTOM 454 of 572) is the follower's polite distance
 # at a person's feet; NEAR_NEARNESS is "about there": a thing whose base is this low while the way ahead
@@ -328,17 +339,16 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
     def done(ok: bool, text: str) -> Result:
         robot.send_speed(0, 0, 0)
         WANTED.update(name="", since=0.0)
-        beeping = start_beacon(robot, name) if ok and beacon else None
-        if beeping is not None and beeping.ok:
-            text += f"; {beeping.message}"
+        if ok and beacon:
+            asyncio.get_running_loop().create_task(PLAY())  # one beep, from right beside it
+            import nav_agent  # here: nav_agent imports a lot, and nothing here needs it but the leash
+            nav_agent.HAPTIC.arrived()  # the leash: three slow pulses
+            text += "; I beeped once and buzzed the leash handle, and my screen shows it"
             announce("goto", text, (
                 f"[robot, not the person speaking] {text}. Tell the person in one short sentence that the {name} is"
-                " right next to you and to walk toward the beeping. Keep beeping: don't call beacon now. Only later,"
-                " when the person says they have it ('got it', 'found it'), call beacon with enabled=false."),
-                name.upper(), "here: walk toward the beeping", GREEN, BEACON_S)
+                " right in front of me, at my nose. Don't call beacon."),
+                name.upper(), "right here, in front of me", GREEN, ARRIVED_CARD_S)
             return Result(ok, text)
-        if beeping is not None:
-            text += f" ({beeping.message})"
         announce("goto", text, f"[robot, not the person speaking] {text}. Tell the person in one short sentence;"
                  " don't ask them a question.", name.upper(), "reached" if ok else text[:60], GREEN if ok else ORANGE)
         return Result(ok, text)
@@ -385,6 +395,43 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
         gaps: list[float] = []  # the last few times between fixes coming in: how long "no new fix" is normal here
         look_after: float | None = None  # robot time a turn in place ended, until a fix from after it arrives
         turning = False
+        detours = 0
+
+        async def detour(blocked: str) -> bool:
+            """Go around what is in the way: turn to the more open side, walk a little, then look again.
+            False if there is no side to go to (or the robot fell)."""
+            nonlocal aim, walked, walked_since, moving, look_after, turning
+            r = sector_ranges(vision.fresh_freespace())
+            left = max(r.get("left", 0.0), r.get("center-left", 0.0))
+            right = max(r.get("right", 0.0), r.get("center-right", 0.0))
+            if max(left, right) <= BLOCKED_M:
+                return False
+            # the more open side; on a tie, the side the thing is on (aim > 0: right)
+            go_right = right > left + 0.2 or (abs(right - left) <= 0.2 and aim > 0)
+            side = "right" if go_right else "left"
+            log.info("walk-up %s: %s; going around it on the %s (left %.1f m, right %.1f m open)",
+                     name, blocked.split(";")[0], side, left, right)
+            wz = -speeds.turn if go_right else speeds.turn
+            for _ in range(max(1, round(DETOUR_DEG / speeds.turn * LLM_CMD_RATE))):
+                if robot.fallen:
+                    return False
+                robot.send_speed(0, 0.0, wz)
+                sent.append((robot.now(), wz / LLM_CMD_RATE, 0.0))
+                aim += wz / LLM_CMD_RATE
+                moving += 1.0 / LLM_CMD_RATE
+                await robot.sleep(1.0 / LLM_CMD_RATE)
+            gone = 0.0
+            while gone < DETOUR_M and not robot.fallen and not vision.path_blocked(speeds.walk, 0.0):
+                robot.send_speed(speeds.walk, 0.0, 0.0)
+                sent.append((robot.now(), 0.0, speeds.walk / LLM_CMD_RATE))
+                gone += speeds.walk / LLM_CMD_RATE
+                moving += 1.0 / LLM_CMD_RATE
+                await robot.sleep(1.0 / LLM_CMD_RATE)
+            walked += gone
+            robot.send_speed(0, 0, 0)
+            sent.append((robot.now(), 0.0, 0.0))
+            look_after, turning = robot.now(), False  # stand and look for it from here
+            return not robot.fallen
         while moving < max_s - 1e-6 and robot.now() - start < WALK_UP_MAX_S - 1e-6:
             if robot.fallen:
                 robot.send_speed(0, 0, 0)
@@ -467,7 +514,12 @@ async def walk_up(robot: Robot, name: str, *, beacon: bool = True, retries: int 
                     about_there = (near is not None and near >= NEAR_NEARNESS) or (near is None and abs(aim) <= AIM_DEG * 2)
                     if abs(aim) <= WALK_WITHIN_DEG and about_there:
                         return done(True, f"reached the {name}: stopped right in front of it ({blocked.split(';')[0]})")
-                    return done(False, f"stopped on the way to the {name}: {blocked}")
+                    if detours < DETOURS:
+                        detours += 1
+                        if await detour(blocked):
+                            continue
+                    return done(False, f"stopped on the way to the {name}: {blocked}"
+                                       + (f" (went around {detours - 1} thing(s) first)" if detours > 1 else ""))
             if walked + vx / LLM_CMD_RATE > limits.distance_max:
                 return done(False, f"stopped after {walked:.1f} m (at most {limits.distance_max} m in one go): the {name}"
                                    " is still ahead")

@@ -41,9 +41,9 @@ By voice (or text, with `lab/chat.py`):
   Pupper says is captioned on its face. If Pupper is standing, it also turns one slow circle so
   the screen can be seen from anywhere in the room. See [Deaf mode](#deaf-mode).
 - **Blind mode** (`find`, `beacon`): "where is my cup?", "find my keys". Pupper looks, turns a full
-  circle, roams the room if it must, walks up to the thing, and beeps beside it once a second so
-  the person can walk to the sound. "Got it" stops the beep. "Beep so I can find you" beeps on its
-  own. See [Blind mode](#blind-mode).
+  circle, roams the room if it must, walks up to the thing (going around what is in the way), and
+  stops in front of it: one beep, three slow pulses in the leash handle, and the thing's name on the
+  screen. "Beep so I can find you" beeps on its own. See [Blind mode](#blind-mode).
 - **Collapse watch** (`collapse_watch`, `emergency_response`), on from the start: if the camera
   sees someone collapsed on the floor, Pupper walks up to them and asks out loud, "Fall detected! Is
   everything alright? Do you want me to call your emergency contact?", its screen flashing FALL
@@ -460,13 +460,19 @@ search at a time: called again while one is running or queued, it says it is alr
 by the robot's queue, so after a `stop` a new search is fine). The desk tests run on the fake clock
 (`Wall` in `robot/test_blind_mode.py`), so boxes go stale in them as they do on the robot.
 
-**The beacon** (`beacon(enabled, seconds)`). On arrival Pupper beeps a short rising two-tone chirp
-once a second for 30 s, from its own speaker (`pw-play`, else `paplay`, else `aplay`).
-Gemini tells the person to walk toward the beeping and, when they say "got it", calls
-`beacon(enabled=false)`. For the first 6 s after `find` starts it, that call is refused (Gemini once
-read its instructions as "stop it now", and the beep ended before anyone heard it). Any motion,
-`stop`, the gamepad e-stop or the time running out also end it.
-"Beep so I can find you" starts it by hand (5-120 s). While it beeps, deaf mode ignores what it hears.
+**Arriving** (since 2026-12-03, for the demo). The walk-up ends with one short rising chirp from Pupper's own
+speaker (`pw-play`, else `paplay`, else `aplay`), the leash's ARRIVED cue (three slow pulses) and a green card
+with the thing's name for 15 s (`ARRIVED_CARD_S`), so someone who is deaf as well knows too; Gemini says it is
+right in front. It used to beep once a second for 30 s, which was too long.
+
+**Going around.** When something that is not the thing blocks the walk-up, Pupper turns 60 degrees to the more
+open side (by the depth strips; on a tie, the side the thing is on), walks up to 0.8 m with the obstacle rule on
+every tick, and looks for the thing again (`DETOUR_*`, at most twice). It walks while curving toward a thing up to
+35 degrees off (`WALK_WITHIN_DEG`; at 20 it stood turning a few degrees at a time). The detector must be surer of
+a bed (0.6, `vision.LABEL_MIN_SCORE`): it called the demo room's carpet a bed and stopped every walk-up short.
+
+**The beacon** (`beacon(enabled, seconds)`). "Beep so I can find you" beeps a short chirp once a second
+(5-120 s, default 30); "got it" (`beacon(enabled=false)`), any motion, `stop` or the e-stop end it. While it beeps, deaf mode ignores what it hears.
 
 **The eyes service** (`vision/eyes.py`). It fetches the raw camera frame the robot server serves
 (`GET /camera/raw`) and posts to it: the COCO object detector's boxes (80 everyday classes: cup,

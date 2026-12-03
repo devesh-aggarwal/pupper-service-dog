@@ -30,6 +30,9 @@ log = logging.getLogger("vision")
 
 FRESH_S = 2.0  # detections older than this are no eyes at all
 MIN_SCORE = 0.4
+# Some classes need more: on 2026-12-03 the detector called the demo room's carpet a "bed" (0.47), one box over
+# the whole floor ahead, and every walk-up stopped short at "a bed is right in front of me, right at my feet".
+LABEL_MIN_SCORE = {"bed": 0.6}
 VISION: dict = {"time": 0.0, "detections": [], "width": 0, "height": 0}
 
 # Free space: five strips, left to right, cut by bearing (the camera is a 180-degree fisheye, so the
@@ -447,7 +450,8 @@ def in_lens(box: list) -> float | None:
 def counts(d: dict) -> bool:
     """Does a detection count at all: sure enough, and mostly inside the image disc (not the black border)?"""
     frac = in_lens(d["box"])
-    return d["score"] >= MIN_SCORE and (frac is None or frac >= MIN_IN_LENS)
+    return (d["score"] >= LABEL_MIN_SCORE.get(d.get("label", ""), MIN_SCORE)
+            and (frac is None or frac >= MIN_IN_LENS))
 
 
 def fresh() -> list[dict] | None:

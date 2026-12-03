@@ -223,8 +223,11 @@ class Room:
     SEE_M = 2.5  # the detector sees a thing within this range and 80 degrees of straight on
     THING_R = 0.05
 
-    def __init__(self, rig: Rig, w: float, h: float, x: float, y: float, heading: float, things: dict, coco: bool = True):
+    def __init__(self, rig: Rig, w: float, h: float, x: float, y: float, heading: float, things: dict, coco: bool = True,
+                 blocks: list | None = None):
         self.rig, self.w, self.h, self.x, self.y, self.heading = rig, w, h, x, y, heading
+        self.blocks = blocks or []  # (x, y, radius): things in the way the detector can't name (depth only)
+        self.min_block = 9.0  # the nearest the robot's centre came to a block's edge
         self.things, self.coco = things, coco  # name -> (x, y); coco: the detector knows them (else only Gemma)
         self.min_wall = min(x, w - x, y, h - y)
         self.cells: set = set()
@@ -241,10 +244,10 @@ class Room:
                   (-self.y / dy) if dy else None, ((self.h - self.y) / dy) if dy else None):
             if t is not None and t > 0:
                 ts.append(t)
-        for tx, ty in self.things.values():
+        for tx, ty, rr in [(tx, ty, self.THING_R) for tx, ty in self.things.values()] + list(self.blocks):
             fx, fy = self.x - tx, self.y - ty
             b = 2 * (fx * dx + fy * dy)
-            c = fx * fx + fy * fy - self.THING_R ** 2
+            c = fx * fx + fy * fy - rr ** 2
             disc = b * b - 4 * c
             if disc >= 0:
                 t = (-b - math.sqrt(disc)) / 2
@@ -296,6 +299,8 @@ class Room:
         self.x += vx * math.cos(math.radians(self.heading)) * dt
         self.y += vx * math.sin(math.radians(self.heading)) * dt
         self.min_wall = min(self.min_wall, self.x, self.w - self.x, self.y, self.h - self.y)
+        for bx, by, br in self.blocks:
+            self.min_block = min(self.min_block, math.hypot(self.x - bx, self.y - by) - br)
         self.cells.add((int(self.x), int(self.y)))
         self.sense()
 
@@ -708,21 +713,34 @@ async def find_tests() -> None:
     evs = events_since(before)
     check("... Gemini hears it was found, and that Pupper is walking up to it", any(e["kind"] == "found" and "found the chair" in e["for_gemini"]
           and "walking up to it" in e["for_gemini"] for e in evs), str([e["for_gemini"][:80] for e in evs]))
-    check("... then walks up to it and beeps there, and says so", any("reached the chair" in o and "beeping" in o for o in outcomes), str(outcomes))
-    check("... Gemini is told to send the person toward the beeping, not to stop it now, and to stop it on 'got it'",
-          any(e["kind"] == "goto" and "walk toward the beeping" in e["for_gemini"] and "don't call beacon now" in e["for_gemini"]
-              and "enabled=false" in e["for_gemini"] for e in evs), str([e["for_gemini"][:80] for e in evs]))
-    res = await call(rig, "beacon", enabled=False)
-    check("... and if Gemini stops it right away anyway, the robot keeps beeping and says why", not res.ok
-          and blind.beaconing() and "only just started" in res.message and "got it" in res.message, res.message)
-    for _ in range(int(blind.AUTO_GRACE_S) + 2):  # the person walks over to it
-        await tt._real_sleep(0)
-    res = await call(rig, "beacon", enabled=False)
-    check("... once the person has had time, 'got it' stops it", res.ok and "stopped" in res.message and not blind.beaconing(), res.message)
+    check("... then walks up to it, beeps once and buzzes the leash there, and says so",
+          any("reached the chair" in o and "beeped once" in o and "leash" in o for o in outcomes), str(outcomes))
+    import nav_agent
+    check("... the leash got ARRIVED", "arrived" in nav_agent.HAPTIC.sender.history, str(nav_agent.HAPTIC.sender.history))
+    check("... one beep, not a 30 s beacon: nothing is left beeping", not blind.beaconing(), str(blind.BEACON))
+    check("... Gemini is told it is right in front, and not to call beacon",
+          any(e["kind"] == "goto" and "right in front of me" in e["for_gemini"] and "Don't call beacon" in e["for_gemini"]
+              for e in evs), str([e["for_gemini"][:80] for e in evs]))
+    check("... and the screen says so too (for someone who is deaf as well)",
+          any(e["kind"] == "goto" and (e.get("display") or {}).get("text") == "CHAIR" for e in evs), str([(e.get("kind"), e.get("display")) for e in evs]))
+    res = await call(rig, "beacon", enabled=True, seconds=10)
+    check("... 'beep so I can find it' still beeps by hand", res.ok and blind.beaconing(), res.message)
     res = await call(rig, "stop")
     check("... and stop always ends it at once", res.ok and not blind.beaconing())
     check("... ending in locomotion with nothing wanted", rig.robot.controllers[LOCOMOTION_CONTROLLER] == "active"
           and blind.EXPLORING["name"] == "" and blind.WANTED["name"] == "")
+
+    reset()
+    depth()
+    room = Room(rig, 6.0, 5.0, 1.0, 2.5, 0.0, {"chair": (3.4, 2.5)}, blocks=[(2.1, 2.5, 0.3)])  # a box between
+    start = len(rig.records)
+    res = await call(rig, "find", what="a chair", max_seconds=120)
+    room.close()
+    outcomes = rig.outcomes(start)
+    check("a box between the robot and the chair: the walk-up goes around it and reaches the chair",
+          any("reached the chair" in o for o in outcomes), str(outcomes))
+    check("... never touching the box", room.min_block > 0.05, f"{room.min_block:.2f} m from the box at the closest")
+    await call(rig, "stop")
     blind.stop_beacon()
 
     reset()
