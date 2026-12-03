@@ -94,6 +94,21 @@ async def odometry_tests() -> None:
           math.hypot(o["x"] - ox, o["y"] - oy) < 0.1 and abs(((o["heading"] - room.heading) + 180) % 360 - 180) < 5,
           f"odom ({o['x']:.2f}, {o['y']:.2f}, {o['heading']:.0f}) vs room ({ox:.2f}, {oy:.2f}, {room.heading:.0f})")
     room.close()
+    # Follow mode and the gamepad drive the legs through cmd_vel_mux, not send_speed: what the mux sends (/cmd_vel)
+    # counts, and then the speeds sent here aren't counted twice.
+    import robot_api
+
+    o = rig.ts.odom
+    x0, y0 = o["x"], o["y"]
+    cb = tt.ROBOT.subs["/cmd_vel"][0]
+    t = robot_api.Twist()
+    t.linear.x = 0.5
+    for _ in range(41):  # 2 s of the person follower walking at 0.5 m/s
+        cb(t)
+        rig.clock.now += 0.05
+        rig.ts.send_speed(0.0, 0.0, 0.0)  # Gemini's tools idle meanwhile: not counted over the follower's
+    check("follow mode's walking (/cmd_vel) counts: 2 s at 0.5 m/s is 1 m", abs(math.hypot(o["x"] - x0, o["y"] - y0) - 1.0) < 0.06,
+          f"{math.hypot(o['x'] - x0, o['y'] - y0):.2f} m")
     rig.close()
 
 

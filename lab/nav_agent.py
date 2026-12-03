@@ -478,7 +478,8 @@ def choose_heading(goal_rel: float, ranges: dict[float, float], side: float = 0.
 
 async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: float,
                 line: nav.Line | None, still_ours, to_go=None, on_tick=None, sidewalk_only: bool = False,
-                no_grass: bool = False, until=None) -> dict:
+                no_grass: bool = False, until=None, heading=None, clear_m: float = CLEAR_M,
+                side_m: float = SIDE_M, speed_window_deg: float = 30.0) -> dict:
     """Walk toward goal() -> (x, y) until within tol, through the local planner, under the supervisor.
     speed: m/s, or a function giving it (read every tick, so "slower" takes effect at once). line: the
     route's line, for the geofence (None: no geofence). to_go() -> metres left, for the progress watchdog
@@ -491,7 +492,11 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
     sense's last look is), it curves around things while walking and turns in place only for a sharp change of
     direction, and one noisy depth frame doesn't stop it. Reaching the goal, a segment's time and until()'s
     outcomes don't stop the legs: the next walking tool takes over within a tick (the run loop stops it before
-    any decision that takes time)."""
+    any decision that takes time). heading(robot) -> compass degrees (default: the IMU's, nav.heading_deg; indoors
+    lab/indoor_nav.py gives the odometry's). clear_m, side_m: how open a way and its sides must be (indoors, leading a
+    person through a doorway asks for less at the door frame, more in the open). speed_window_deg: what is within this
+    of the way it steers sets the speed (a doorway: only straight ahead, or the frame beside it would stop it; the
+    supervisor's stop still sees the frame if it comes close)."""
     speeds = robot.speeds()
     limits = speeds.limits
     start = robot.now()
@@ -517,7 +522,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         if not still_ours():
             return {"outcome": "ended", "detail": "the navigation was ended"}
         collapse_watch.hold_off(robot, 3.0)  # someone lying on a lawn is not an emergency here
-        head = nav.heading_deg(robot)
+        head = (heading or nav.heading_deg)(robot)
         pose.update(vx, head)
         if head is None:
             robot.send_speed(0, 0, 0)
@@ -628,7 +633,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             prefer = {b: (prefer or {}).get(b, 1.0) * (1.0 - (grass.get(n) or {}).get("ahead", 0.0))
                       for n, b in SECTORS}
         unknown = {b for n, b in SECTORS if n in vision.unknown_strips()}
-        choice = choose_heading(rel, plan_ranges, side, prefer, unknown=unknown)
+        choice = choose_heading(rel, plan_ranges, side, prefer, unknown=unknown, clear=clear_m, side_m=side_m)
         if grass and choice != choose_heading(rel, grass_ranges(ranges, None), side):
             grass_held_at = robot.now()
         if grass and choice is None and choose_heading(rel, ranges, side) is not None:  # only grass is open
@@ -659,7 +664,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         elif choice is None:
             why = "nothing open ahead" if not grass_since else "only grass ahead"
             steer = None
-        elif abs(choice) > TURN_IN_PLACE_DEG or (ranges.get(0.0, OPEN_M) < CLEAR_M and abs(choice) > 20.0):
+        elif abs(choice) > TURN_IN_PLACE_DEG or (ranges.get(0.0, OPEN_M) < clear_m and abs(choice) > 20.0):
             # A sharp change of way, or something close straight ahead while the way on is to one side: a step
             # goes where it faces, so turn in place first (curving on would walk into it).
             wz = -math.copysign(speeds.turn, choice)  # a right turn is a negative wz
@@ -669,7 +674,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
             # Steer: follow the planner's choice smoothly (one frame's flip doesn't jerk it); a big jump is a new way.
             steer = choice if steer is None or abs(choice - steer) > 45.0 else steer + STEER_SMOOTH * (choice - steer)
             # Speed: the clear space in the way it goes, the depth sense's age, and how hard it curves.
-            clear = min([ranges.get(0.0, OPEN_M)] + [r for b, r in ranges.items() if abs(b - steer) <= 30.0])
+            clear = min([ranges.get(0.0, OPEN_M)] + [r for b, r in ranges.items() if abs(b - steer) <= speed_window_deg])
             v = spd * max(0.0, min(1.0, (clear - STOP_MARGIN_M) / (OPEN_M - STOP_MARGIN_M)))
             if v < spd:
                 slowed = f"something {clear:.1f} m ahead"
@@ -731,7 +736,7 @@ async def drive(robot: Robot, pose: Pose, goal, *, speed, max_s: float, tol: flo
         else:
             stuck_since = None
         vx = want
-        if not want and ranges.get(0.0, OPEN_M) < CLEAR_M:
+        if not want and ranges.get(0.0, OPEN_M) < clear_m:
             held_by = held_by or "something close ahead"  # e.g. turning in place to find a way around it
         HAPTIC.obstacle(bool(why or held_by), vx > 0, robot.now())
         robot.send_speed(vx, 0.0, wz)

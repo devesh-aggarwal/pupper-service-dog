@@ -76,6 +76,11 @@ By voice (or text, with `lab/chat.py`):
   them there slowly, with room for the person, never under a table, saying "Turning left" before each turn, and
   stops just short of it: "We're at the chair. It's straight ahead, about 2 steps in front of you." It can't
   feel the handle yet. **Desk-tested only so far.** See [Guide mode](#guide-mode).
+- **Indoor routes** (`teach_route`, `go_to_place`, `door`, `lab/indoor_nav.py`): teach Pupper the way to a place in
+  the building once ("let me show you the way to the bathroom", then follow mode), then "walk me to the bathroom":
+  it leads the person there through rooms and hallways, and at a closed door says "Hey! I'm currently at a door, can
+  you open it for me? Tell me when it is open.", waits, checks the doorway itself, and goes through. **Desk-tested
+  only so far.** See [Indoor routes](#indoor-routes).
 - **Room memory** (`look_around`, `where_is`, `take_me_to`, `lab/room_memory.py`): "look around", then later
   "where are my keys?" -> "I saw the keys on the desk, about 2 m behind me on the left, 3 minutes ago", and "take me
   there" (it turns toward them, walks most of the way, then `find` walks up and beeps; or `guide` leads a person on the
@@ -944,6 +949,39 @@ python3 leash/deploy.py --restore FILE           # put a backup back
 Stop anything else using the serial port before `deploy.py` (the robot server only opens it for a moment
 per cue). **Checks:** `python3 lab/test.py nav` starts with the leash: which cue each step gets, STOP and GO
 around obstacles and roads, no cue cut off by the next, and walks where each cue comes at the right place.
+
+## Indoor routes
+
+`lab/indoor_nav.py`: teach and repeat, not a map. A place inside the building is learnt once by walking there, and
+walked again from the same start.
+
+- **Teaching** (`teach_route`): `start` with the place's name records from where Pupper stands and the way it faces;
+  the person walks there with Pupper in follow mode (or drives it); `door` at each door (the person says "this is a
+  door"), `landmark` for a corner worth noting, `end` at the place. The walk is kept as its corners (Douglas-Peucker,
+  30 cm) with the doors pinned, relative to the start, in `~/.config/gemini-pupper/routes.json`
+  (`PUPPER_ROUTES_FILE`). `list` says which places it knows; `cancel` drops a teach.
+- **Going** (`go_to_place`, `lead=true` by default: a person on the handle): from the same start, facing the same
+  way. Each leg is navigation's local planner and supervisor (`nav_agent.drive`, with the odometry for the position
+  and heading instead of GPS and the compass): it curves around people and things, slides along a wall to the next
+  opening, turns to look at what it can't see, and never steps without fresh depth. Leading, it walks at guide mode's
+  pace and room for the person, says "Turning left." at each corner, and buzzes the leash.
+- **A door**: it walks to just before where the door was noted, faces through it and walks up slowly until something
+  is 0.7 m ahead (a closed door) or 2.5 m walked (it was open). Closed: it says "Hey! I'm currently at a door, can you
+  open it for me? Tell me when it is open.", buzzes STOP, and waits (asking again every 30 s, giving up after 3
+  minutes and telling Gemini to ask the person). Gemini calls `door` with `open` when the person says so; Pupper then
+  checks for itself (the way ahead open 1.3 m within 2 s, else "I still see the door closed in front of me"); a door
+  opened without a word is seen too. Through the doorway it goes slowly with the door frame's narrower room (0.9 m
+  ahead, 0.2 m beside, only straight ahead setting the speed), says "We're going through a doorway now", and puts
+  its position back onto the route's line there.
+
+**Where it is** is the odometry (`robot_api`'s `odom`): dead reckoning from what the legs are told (cmd_vel_mux's
+`/cmd_vel`, so follow mode and the gamepad count), with the IMU's yaw for the turning. It drifts: about a metre over
+a room. The planner slides along walls to the next opening, and each doorway puts it back side to side. Never stairs
+or elevators; long featureless hallways and doors that swing toward it are the risks to rehearse.
+
+Tests: `python3 lab/test.py indoor` (a simulated floor: two rooms and a doorway with a door; teach the way to the
+bathroom, then lead there with the door closed: asked, opened, through, arrived; the door opened without a word;
+already open; "it's open" while still closed; odometry reading 8% short).
 
 ## Room memory
 
