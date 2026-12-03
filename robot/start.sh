@@ -93,9 +93,14 @@ export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-0
 sudo -n systemctl stop pupper-gui 2>/dev/null
 pkill -f "[g]emini-pupper-kiosk" 2>/dev/null; pkill -f "[r]obot/kiosk.py" 2>/dev/null; sleep 1
 amixer -q sset Master 100% 2>/dev/null; wpctl set-volume @DEFAULT_SINK@ 1.0 2>/dev/null
-setsid nohup chromium --ozone-platform=wayland --disable-features=WebRtcAllowInputVolumeAdjustment --kiosk --noerrdialogs --disable-infobars --no-first-run \
+# The app's window: maximized, with no address bar or tabs, but the desktop's top panel (its Wi-Fi menu, to join
+# another network) stays visible and usable while Pupper runs. --kiosk covered the whole screen and couldn't be
+# left, so a new network could only be joined with Pupper stopped. PUPPER_KIOSK_FULLSCREEN=on brings that back.
+if [ "${PUPPER_KIOSK_FULLSCREEN:-off}" = "on" ]; then APP="--kiosk http://localhost:8000"
+else APP="--app=http://localhost:8000 --start-maximized"; fi
+setsid nohup chromium --ozone-platform=wayland --disable-features=WebRtcAllowInputVolumeAdjustment $APP --noerrdialogs --disable-infobars --no-first-run \
   --password-store=basic --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required \
-  --remote-debugging-port=9222 --user-data-dir=$HOME/.cache/gemini-pupper-kiosk http://localhost:8000 \
+  --remote-debugging-port=9222 --user-data-dir=$HOME/.cache/gemini-pupper-kiosk \
   > $LOG/chromium.log 2>&1 < /dev/null &
 setsid nohup python3 -u $HERE/kiosk.py "$KEY_FILE" > $LOG/kiosk.log 2>&1 < /dev/null &
 sleep 12; tail -2 $LOG/kiosk.log

@@ -186,7 +186,13 @@ alerts) and outcome live. Ctrl+C stops everything (`robot/stop.sh`).
 | `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` | walks stop for the depth sense's unnamed obstacles too (`start.sh` turns them off: on clear floor in a new room it saw "something low" and stopped every walk short; named things like a person or a chair always stop a walk) |
 
 Under it, `robot/start.sh` starts the robot stack, the robot server, the eyes service and the app
-full-screen on Pupper's own screen (its mic and speaker): that kiosk is the default.
+on Pupper's own screen (its mic and speaker): that kiosk is the default. The app opens as a maximized window
+with no address bar, and the desktop's top panel stays visible, so its **Wi-Fi menu still works while Pupper
+runs** (to join a new network). `PUPPER_KIOSK_FULLSCREEN=on robot/start.sh` covers the whole screen instead,
+as it used to (then a network can only be joined with Pupper stopped). `robot/wifi.sh` joins one from a
+terminal or over SSH/Tailscale, running or not: `robot/wifi.sh` lists the networks in range,
+`robot/wifi.sh "Andrew"` joins a saved one, `robot/wifi.sh "Name" PASSWORD` a new one; if joining fails it
+goes back to the network it was on. Nothing in it moves the robot.
 `robot/start.sh --no-kiosk` leaves the screen alone, for debugging from a laptop: wait for
 `[3/3] ready`, then `ssh -N -L 8000:localhost:8000 pi@pupper5.local`, open http://localhost:8000,
 open **Settings**, paste your key and press **WAKE PUPPER**. The debug view shows every tool call
