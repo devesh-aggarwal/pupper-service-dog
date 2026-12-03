@@ -196,6 +196,36 @@ def nav_events(before: int) -> list[dict]:
 
 async def unit_tests() -> None:
     print("Navigation: the pieces")
+    saved = os.environ.pop("PUPPER_GPS", None)
+    try:
+        check("GPS source: the iPhone's GPS2IP on its hotspot by default", nav.gps_source() == "tcp://172.20.10.1:11123")
+        os.environ["PUPPER_GPS"] = "/dev/ttyACM1"
+        check("... and $PUPPER_GPS when it is set", nav.gps_source() == "/dev/ttyACM1")
+    finally:
+        os.environ.pop("PUPPER_GPS", None)
+        if saved is not None:
+            os.environ["PUPPER_GPS"] = saved
+    rig = Rig()
+    src, fix = dict(nav.GPS_SOURCE), dict(nav.GPS)
+    try:
+        nav.GPS_SOURCE.update(source=nav.PHONE_GPS, state="retrying", error="ConnectionRefusedError: refused")
+        nav.GPS.update(lat=None, lon=None, acc_m=None, time=0.0)
+        st = nav.gps_status(rig.ts)
+        check("GPS status: not connected, and says what to check", st["state"] == "not_connected" and "hotspot" in st["text"]
+              and "GPS2IP" in st["text"], str(st))
+        nav.GPS_SOURCE.update(state="reading", error="")
+        st = nav.gps_status(rig.ts)
+        check("... connected but no position yet", st["state"] == "no_fix" and "no position yet" in st["text"], str(st))
+        nav.update_gps(37.43, -122.17, 2.7, "nmea", now=rig.ts.now())
+        st = nav.gps_status(rig.ts)
+        check("... connected with a fresh position", st["state"] == "fix" and "about 3 m" in st["text"], str(st))
+        check("... and GET /gps carries it", nav.gps_state(rig.ts)["status"]["state"] == "fix")
+        nav.GPS_SOURCE.update(source="", state="off (PUPPER_GPS=off)")
+        check("... off", nav.gps_status(rig.ts)["state"] == "off")
+    finally:
+        nav.GPS_SOURCE.clear(); nav.GPS_SOURCE.update(src)
+        nav.GPS.clear(); nav.GPS.update(fix)
+        rig.close()
     try:
         import numpy as np
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vision"))

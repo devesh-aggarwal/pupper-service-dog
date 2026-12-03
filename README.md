@@ -780,15 +780,22 @@ These walks are longer than one `move` may be (`MoveLimits.distance_max`, 7 m): 
 many short ticks with the obstacle rule on each, capped per run (`JOB_MAX_S`, 900 s; 40 decisions). The
 speed and turn limits are unchanged.
 
-**Where it is: GPS.** The robot server reads NMEA from `$PUPPER_GPS` when it starts:
+**Where it is: GPS.** The robot server reads NMEA when it starts: by default from an iPhone running GPS2IP whose
+Personal Hotspot Pupper is on (`tcp://172.20.10.1:11123`, `PHONE_GPS` in `lab/navigation.py`), or from
+`$PUPPER_GPS` (`off` for none). It no longer reads `/dev/ttyACM0` on its own: on this Pupper that is the haptic
+leash's board.
 
 | Source | How |
 | --- | --- |
-| USB receiver (u-blox, e.g. a VK-162) | plug it into a black USB 2.0 port (USB 3 noise can stop a fix); it is read from `/dev/ttyACM0` with no setting |
-| iPhone with GPS2IP | in GPS2IP, turn on the TCP server (port 11123), then start with `PUPPER_GPS=tcp://<phone-ip>:11123`. Phone and Pupper must reach each other: the iPhone's Personal Hotspot is the reliable way (the phone is then `172.20.10.1`); campus Wi-Fi often blocks it. GPS2IP Lite sends a new fix only every 5-6 s (it repeats the old one in between; repeats are ignored, so a fix up to 8 s old counts, `GPS_STALE_S`), and its server stopped when the app was in the background: keep it open with the screen on |
+| iPhone with GPS2IP (the default) | in GPS2IP, turn on the TCP server (port 11123) and put Pupper on the iPhone's Personal Hotspot: no setting needed. A phone on other Wi-Fi: `PUPPER_GPS=tcp://<phone-ip>:11123` (campus Wi-Fi often blocks it). GPS2IP Lite sends a new fix only every 5-6 s (it repeats the old one in between; repeats are ignored, so a fix up to 8 s old counts, `GPS_STALE_S`), and its server stopped when the app was in the background: keep it open with the screen on |
+| USB receiver (u-blox, e.g. a VK-162) | plug it into a black USB 2.0 port (USB 3 noise can stop a fix) and start with `PUPPER_GPS=/dev/ttyACM1` (or whichever port it gets; the leash is usually `/dev/ttyACM0`) |
 | By hand or a phone page | `POST /gps` with `{"lat": .., "lon": .., "accuracy_m": ..}` |
 
-`curl localhost:8000/gps` shows the fix, its age, the source's state, the compass heading and the route.
+`curl localhost:8000/gps` shows the fix, its age, the source's state, the compass heading and the route, and
+`status`: `fix`, `no_fix` (connected, no fresh position), `not_connected` or `off`, with a line saying why. The
+app's **Settings** shows the same ("GPS & compass": a green, yellow, red or gray dot, the line and the heading,
+refreshed every 2 s while Settings is open) and has a **Recalibrate north** button (`POST /gps/facing_north`):
+point Pupper's nose north first.
 
 **Which way it faces: the IMU's compass, calibrated facing north at start-up.** The IMU's yaw is not fixed to
 north across boots: north read yaw -44 deg one day and +149 deg after a later boot (measured on the robot), so a

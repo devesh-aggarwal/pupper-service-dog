@@ -1,4 +1,4 @@
-import { MoveCommand, RobotEvent, ScreenDisplay, SystemStatus } from "../types";
+import { GpsState, MoveCommand, RobotEvent, ScreenDisplay, SystemStatus } from "../types";
 import { robotBaseUrl } from "../constants";
 
 // This service talks to the Python FastAPI backend running on the robot
@@ -165,6 +165,17 @@ class RobotBridge {
   async getDisplay(): Promise<ScreenDisplay | null> {
     const res = await this.request('/display', 'GET');
     return res && res.display ? (res.display as ScreenDisplay) : null;
+  }
+
+  /** Navigation's GPS and compass (GET /gps), or null when the robot can't be reached. */
+  async getGps(): Promise<GpsState | null> {
+    const res = await this.request('/gps', 'GET');
+    return res && res.status && typeof res.status.state === 'string' ? (res as GpsState) : null;
+  }
+
+  /** Pupper is facing north now: recalibrate the compass (POST /gps/facing_north). Moves nothing. */
+  async facingNorth(): Promise<{ success: boolean; message: string }> {
+    return await this.request('/gps/facing_north', 'POST', {});
   }
 
   /** What Pupper hears right now (YAMNet's top label), or null for silence or when sound alerts are off. */

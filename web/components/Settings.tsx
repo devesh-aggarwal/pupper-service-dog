@@ -1,6 +1,7 @@
 
-import React from 'react';
-import { AppConfig, EyeTrackingSource, CameraSource } from '../types';
+import React, { useEffect, useState } from 'react';
+import { AppConfig, EyeTrackingSource, CameraSource, GpsState } from '../types';
+import RobotBridge from '../services/robotBridge';
 import { MODEL_OPTIONS, TTS_MODEL_OPTIONS, VOICE_OPTIONS } from '../constants';
 import { isAudioOutputModel } from '../services/geminiLive';
 
@@ -9,10 +10,74 @@ interface SettingsProps {
   setApiKey: (key: string) => void;
   config: AppConfig;
   setConfig: React.Dispatch<React.SetStateAction<AppConfig>>;
+  robotBridge: RobotBridge;
   onClose: () => void;
 }
 
-const Settings: React.FC<SettingsProps> = ({ apiKey, setApiKey, config, setConfig, onClose }) => {
+const GPS_LOOK: Record<string, { dot: string; word: string }> = {
+  fix: { dot: 'bg-green-500', word: 'Connected' },
+  no_fix: { dot: 'bg-yellow-400', word: 'Connected, no position' },
+  not_connected: { dot: 'bg-red-500', word: 'Not connected' },
+  off: { dot: 'bg-gray-500', word: 'Off' },
+};
+
+/** Navigation's GPS (is Pupper getting a position?) and the compass's recalibration ("I'm facing north"). */
+const GpsSection: React.FC<{ bridge: RobotBridge }> = ({ bridge }) => {
+  const [gps, setGps] = useState<GpsState | null>(null);
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      const g = await bridge.getGps();
+      if (alive) { setGps(g); setChecked(true); }
+    };
+    poll();
+    const id = setInterval(poll, 2000);  // only while Settings is open
+    return () => { alive = false; clearInterval(id); };
+  }, [bridge]);
+
+  const recalibrate = async () => {
+    setBusy(true);
+    setNote('');
+    const res = await bridge.facingNorth();
+    setNote(res?.success ? `Recalibrated: ${res.message}.` : `Couldn't recalibrate: ${res?.message || 'no answer'}.`);
+    setBusy(false);
+  };
+
+  const look = gps ? GPS_LOOK[gps.status.state] ?? GPS_LOOK.off : null;
+  return (
+    <div className="border-t border-gray-700 pt-3">
+      <label className="block text-sm font-medium text-cyan-400 mb-2">GPS &amp; compass (navigation)</label>
+      <div className="flex items-center gap-2 mb-1" aria-live="polite">
+        <span className={`inline-block w-3 h-3 rounded-full ${look ? look.dot : 'bg-gray-600'}`} />
+        <span className="text-sm text-white font-medium">
+          {look ? look.word : checked ? "Can't reach the robot" : 'Checking...'}
+        </span>
+      </div>
+      {gps && <p className="text-[11px] text-gray-400 mb-2">{gps.status.text}</p>}
+      {gps && (
+        <p className="text-[11px] text-gray-400 mb-2">
+          Heading: {gps.heading_deg === null ? 'no compass (is the robot stack running?)' : `${Math.round(gps.heading_deg)}°`}
+          {gps.north_source ? ` · north: ${gps.north_source}` : ''}
+        </p>
+      )}
+      <button
+        onClick={recalibrate}
+        disabled={busy}
+        className="w-full bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-white text-sm px-3 py-2 rounded font-medium transition-colors"
+      >
+        {busy ? 'Recalibrating...' : 'Recalibrate north'}
+      </button>
+      <p className="mt-1 text-[11px] text-gray-500">Point Pupper's nose north first (check with a phone's compass). Nothing moves.</p>
+      {note && <p className="mt-1 text-[11px] text-cyan-300">{note}</p>}
+    </div>
+  );
+};
+
+const Settings: React.FC<SettingsProps> = ({ apiKey, setApiKey, config, setConfig, robotBridge, onClose }) => {
   const isRoboticsER = !isAudioOutputModel(config.modelName);
 
   return (
@@ -166,6 +231,8 @@ const Settings: React.FC<SettingsProps> = ({ apiKey, setApiKey, config, setConfi
 
              <p className="text-[11px] text-gray-500">Sound alerts come from the robot's own microphone and detector (hearing/); the robot decides what to show.</p>
           </div>
+
+          <GpsSection bridge={robotBridge} />
 
           <div>
             <label className="block text-sm font-medium text-gray-400 mb-1">Robot API URL</label>
