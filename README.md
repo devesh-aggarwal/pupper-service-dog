@@ -598,6 +598,11 @@ that holds the chip directly locks out everyone else, and the robot stack's own 
 (`hailo_detection`, for the face's eyes) does that. While it runs, the eyes service falls back to
 the CPU detector (and to none if `mediapipe` is missing). The eyes service closes the chip on every
 way out, SIGTERM included: leaving without that crashed `hailort.service` on the Pupper.
+**Follow mode gets the chip to itself.** The Lab 5 person follower (`follow`, `teach_route`) runs its own
+model on the Hailo. With the detector on the chip as well, the follower's inferences timed out and Pupper spun in
+place (2026-12-03). So while follow mode is on (`GET /vision` says `"following": true`), the eyes service closes its
+Hailo detector, and opens it again when follow mode ends. If that fails, it tries again every 5 s (`REOPEN_S`).
+Depth and Gemma keep running, and a CPU detector is left alone. While follow mode is on, `find` relies on Gemma.
 
 **The camera.** The robot server serves two views of the same frame. `GET /camera/image` is the
 fisheye undistorted to a normal-looking 700-pixel, 220-degree view (`robot/fisheye_converter.py`,

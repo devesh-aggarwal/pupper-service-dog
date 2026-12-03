@@ -544,7 +544,8 @@ def vision(source: str = ""):
     return {"detections": behaviors.VISION, "freespace": behaviors.FREESPACE, "target": behaviors.TARGET,
             "wanted": behaviors.WANTED, "attention": behaviors.attention_now(T()),
             "others_posting": behaviors.others_fresh(source) if source else False,
-            "phone_live": behaviors.phone_fresh()}  # the eyes' depth model stands down while the phone measures
+            "phone_live": behaviors.phone_fresh(),  # the eyes' depth model stands down while the phone measures
+            "following": T().following}  # the eyes' Hailo detector lets go of the chip for the person follower
 
 
 @app.get("/debug")

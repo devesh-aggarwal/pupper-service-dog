@@ -701,7 +701,7 @@ class HailoDetector(Detector):
         self.configured = self._ctx.__enter__()
         self.out_name = self.model.output().name
         self.out = np.empty(self.model.output().shape, dtype=np.float32)
-        self.score = score
+        self.hef, self.score = Path(hef), score
         self.names = set(YOLO_COCO)
         self.lock = threading.Lock()
         self.closed = False
@@ -721,6 +721,15 @@ class HailoDetector(Detector):
             except Exception as e:
                 log.warning("closing the Hailo detector: %s", e)
 
+    # The Lab 5 person follower (follow mode) runs its own model on the same chip; with both on it, the
+    # follower's inferences timed out and Pupper spun in place (2026-12-03). The eyes let go of the chip
+    # while follow mode is on (Eyes.share_hailo) and take it back with reopen() afterwards.
+    shares_hailo = True
+
+    def reopen(self) -> "HailoDetector":
+        """A fresh detector on the same model (after close())."""
+        return HailoDetector(self.hef, self.score)
+
     def detect(self, image) -> list[dict]:
         """[{label, score, box: [x, y, w, h] as fractions of the image}] for one PIL image."""
         from PIL import Image
@@ -733,6 +742,9 @@ class HailoDetector(Detector):
             b.input().set_buffer(x)
             self.configured.run([b], 5000)
             return hailo_nms_to_detections(b.output().get_buffer(), self.score)
+
+
+REOPEN_S = 5.0  # after a failed reopen, how long the detector waits before trying the Hailo again
 
 
 def make_detector(choice: str, model: Path, hef: Path):
@@ -1118,6 +1130,8 @@ class Eyes:
         self.state = "full"  # full | idle | standby, for /health
         self.detections: list[dict] = []  # the detector's latest boxes, in full-frame fractions
         self.detector_hit = 0.0  # when the detector last had a box for the wanted thing (else Gemma takes over)
+        self.parked = None  # the Hailo detector, closed while follow mode has the chip (share_hailo)
+        self.reopen_at = 0.0  # when to try taking the chip back again, after a failed reopen
         self.hz, self.describe_every, self.advertise, self.hfov_deg, self.wb = hz, describe_every, advertise, hfov_deg, wb
         # Without a detector the camera loop has nothing fast to feed: it fetches only as often as depth runs.
         self.detect_hz = detect_hz if detector else hz
@@ -1180,6 +1194,7 @@ class Eyes:
                 period = next_period(status, self.detect_hz)
                 self.state = "standby" if period is None else ("full" if status.get("attention") else "idle")
                 self.phone_live = bool(status.get("phone_live"))
+                self.share_hailo(bool(status.get("following")))
                 if period is None:  # another eyes service is posting: nothing to add, keep cool
                     self.nap(STANDBY_S)
                     continue
@@ -1213,6 +1228,22 @@ class Eyes:
                         self.detect(frame)
             if self.always or not self.robot:
                 self.nap(next_frame - time.time())
+
+    def share_hailo(self, following: bool) -> None:
+        """While follow mode is on, the Hailo detector lets go of the chip so the person follower has it to
+        itself; when follow mode ends, the detector takes it back (retrying every REOPEN_S if that fails).
+        A CPU detector never needs to: it keeps running."""
+        if following and getattr(self.detector, "shares_hailo", False):
+            self.parked, self.detector = self.detector, None
+            self.parked.close()
+            log.info("follow mode: the detector lets go of the Hailo for the person follower")
+        elif not following and self.parked is not None and time.time() >= self.reopen_at:
+            try:
+                self.detector, self.parked = self.parked.reopen(), None
+                log.info("follow mode over: the detector has the Hailo again")
+            except Exception as e:
+                self.reopen_at = time.time() + REOPEN_S
+                log.warning("the detector could not take the Hailo back (%s); trying again in %.0f s", e, REOPEN_S)
 
     def detect(self, f: Frame) -> None:
         """The object detector on one frame: post its boxes, and the wanted thing's box when it has a class."""
