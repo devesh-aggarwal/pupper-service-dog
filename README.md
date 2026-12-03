@@ -510,9 +510,11 @@ camera for this lens (as Lab 5 set for the old one) would be better still.
 tilted a little down, measures distance with its LiDAR, 10-60 times a second, in the dark too, out to about 5 m:
 the fisheye's depth is a guess from one picture about once every 1.7 s. The Record3D app streams it over USB to
 the Pi; the driver finds the ground in each frame (so the mount's height and tilt needn't be measured), and posts
-for the middle three strips (the phone sees about +-33 deg) the nearest thing standing on the ground (6 cm to
-1.9 m up: a curb stone ... a branch at a person's head) and **the nearest place the ground drops away** (7 cm or
-more: a curb down, stairs down, a ditch; the first drop sense Pupper has), at most 10 times a second
+for the middle three strips (the phone sees about +-33 deg) the nearest thing standing on the ground (from 3 cm
+up within 0.5 m, to a branch at a person's head, 1.9 m) and **the nearest place the ground drops away** (from
+5 cm down: a curb, stairs down, a ditch; the first drop sense Pupper has), at most 10 times a second. Farther out
+both thresholds rise 6 cm a metre (6 cm at 1 m, 12 cm at 2 m), so a ramp or a cambered path isn't read as a wall
+(a 5% ramp read as one 1.7 m off with a flat 3 cm); tall things count at every distance
 (`POST /vision/phone`). `lab/vision.py` merges it: each strip takes the nearer of the phone's and the fisheye's, a
 drop counts as something in the way, every strip neither sees is closed, and each strip keeps its own age for
 the distance-walked correction. In the desk test (a wall ahead, fisheye depth every 3 s) the first 5 m took 10 s
@@ -522,7 +524,8 @@ Set up once on the Pupper: `sudo apt install usbmuxd libusbmuxd-dev libusbmuxd-t
 `python3 -m venv --system-site-packages ~/.venvs/phone && ~/.venvs/phone/bin/pip install record3d`. On the
 iPhone: Record3D with its live streaming (USB) feature; plug the phone into the Pi, tap "Trust", and start the
 USB stream in the app. `robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
-log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`.
+log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`; `--save ~/pupper-logs/phone` also
+keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on real point clouds.
 Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down). The phone weighs
 about 200 g: check walking on the stand and slowly before a field test, and give it a bumper.
 

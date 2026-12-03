@@ -39,13 +39,18 @@ log = logging.getLogger("phone")
 
 STRIP_SPANS = {"center-left": (-45.0, -15.0), "center": (-15.0, 15.0), "center-right": (15.0, 45.0)}  # lab/vision.py's
 COVER_MIN = 0.5  # a strip is the phone's when at least this much of its bearing span is in the phone's view
-OBSTACLE_MIN_M, OBSTACLE_MAX_M = 0.06, 1.9  # above the ground: a curb stone ... a branch at a person's head
-DROP_M = 0.07  # this far below the ground: the ground drops away (a curb down is about 0.1-0.15 m)
+OBSTACLE_MIN_M, OBSTACLE_MAX_M = 0.03, 1.9  # above the ground: a 3 cm lip ... a branch at a person's head
+DROP_M = 0.05  # this far below the ground: the ground drops away (a curb down is about 0.1-0.15 m)
+# ... both within SLOPE_FROM_M; farther, each rises by SLOPE_TOL per metre, so a ramp or a cambered path (a 5% ramp
+# rises 5 cm a metre, against the one ground plane fitted near the feet) isn't read as a wall or a drop. Small
+# things are caught close (3 cm at 0.5 m, 6 cm at 1 m, 12 cm at 2 m), where Pupper stops for them anyway; tall ones
+# at every distance. The iPhone's LiDAR is good to about a centimetre up close.
+SLOPE_FROM_M, SLOPE_TOL = 0.5, 0.06
 NEAR_M, FAR_M = 0.15, 5.0  # points nearer than this are the phone's own mount; LiDAR reaches about this far
 DROP_FAR_M = 2.5  # drops are looked for this far ahead (beyond, the LiDAR's grazing angle is too low to trust)
 SEEN_M = 2.0  # a strip must have at least MIN_POINTS points within this (ground or not) to count as looked at
 MIN_POINTS = 12  # ... and a thing or a drop needs this many points to count (one stray return isn't a wall)
-GROUND_TOL_M = 0.03  # RANSAC: a point within this of the plane is ground
+GROUND_TOL_M = 0.02  # RANSAC: a point within this of the plane is ground
 CONF_MIN = 1  # the LiDAR's confidence map: 0 low, 1 medium, 2 high
 POST_HZ = 10.0
 ROBOT_URL = "http://localhost:8000"
@@ -128,8 +133,9 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
             continue
         inside = (bearing >= lo) & (bearing < hi)
         seen = int(np.sum(inside & (dist <= SEEN_M)))
-        obst = inside & (height >= OBSTACLE_MIN_M) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M)
-        drop = inside & (height <= -DROP_M) & (dist <= DROP_FAR_M)
+        slack = SLOPE_TOL * np.maximum(0.0, dist - SLOPE_FROM_M)
+        obst = inside & (height >= OBSTACLE_MIN_M + slack) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M)
+        drop = inside & (height <= -(DROP_M + slack)) & (dist <= DROP_FAR_M)
         st = {"points": seen, "closest_m": FAR_M, "drop_m": None}
         if obst.sum() >= MIN_POINTS:
             st["closest_m"] = round(float(np.percentile(dist[obst], 5)), 2)
@@ -192,6 +198,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--robot", default=ROBOT_URL)
     ap.add_argument("--once", action="store_true", help="print one frame's strips and exit")
+    ap.add_argument("--save", metavar="DIR", help="also save a raw frame (depth, confidence, lens) every --save-every s, "
+                    "as .npz, to tune the thresholds on real point clouds")
+    ap.add_argument("--save-every", type=float, default=2.0)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     stream = Stream()
@@ -205,7 +214,7 @@ def main() -> None:
             continue
         log.info("iPhone connected: streaming LiDAR depth")
         waiting_said = False
-        last_post, frames, t0 = 0.0, 0, time.time()
+        last_post, frames, t0, saved_at = 0.0, 0, time.time(), 0.0
         while not stream.stopped.is_set():
             f = stream.frame()
             if f is None:
@@ -213,6 +222,14 @@ def main() -> None:
             taken = time.time()
             res = strips(*f[:1], *f[2:], conf=f[1])
             frames += 1
+            if a.save and taken - saved_at >= a.save_every:
+                saved_at = taken
+                from pathlib import Path
+
+                Path(a.save).mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(Path(a.save) / time.strftime("%Y%m%d-%H%M%S.npz"), depth=f[0],
+                                    conf=f[1] if f[1] is not None else np.zeros(0), lens=np.array(f[2:]),
+                                    strips=json.dumps(res))
             if a.once:
                 print(json.dumps(res, indent=1))
                 return

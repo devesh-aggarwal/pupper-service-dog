@@ -92,7 +92,30 @@ def main() -> int:
     check("a curb down (15 cm) 1.0 m ahead: a drop at about 1 m, and nothing standing in the way",
           s["drop_m"] is not None and abs(s["drop_m"] - 1.0) < 0.2 and s["closest_m"] >= 4.9, str(r["strips"]))
     r = run(drop=(1.0, 0.03))
-    check("... a 3 cm lip isn't a drop (under DROP_M)", r["strips"]["center"]["drop_m"] is None, str(r["strips"]["center"]))
+    check("... a 3 cm lip down isn't a drop (under DROP_M)", r["strips"]["center"]["drop_m"] is None, str(r["strips"]["center"]))
+    r = run(walls=[(0.45, -0.15, 0.15, 0.035)])
+    check("a 3.5 cm lip up close (0.45 m): caught (the LiDAR is good to about a centimetre there)",
+          abs(r["strips"]["center"]["closest_m"] - 0.45) < 0.1, str(r["strips"]["center"]))
+    r = run(walls=[(1.0, -3, 3, 0.10)])
+    check("a 10 cm curb up 1.0 m ahead: caught at about 1 m", abs(r["strips"]["center"]["closest_m"] - 1.0) < 0.12,
+          str(r["strips"]["center"]))
+    up = scene()
+    v, u = np.mgrid[0:H, 0:W]  # a 5% ramp up from 1 m ahead: re-cast against a ground that rises 5 cm a metre there
+    d = np.stack([(u - W / 2 + 0.5) / F, (v - H / 2 + 0.5) / F, np.ones((H, W))], axis=-1)
+    t = math.radians(15.0)
+    upv = np.array([0.0, -math.cos(t), -math.sin(t)])
+    fwd = np.array([0.0, 0.0, 1.0]) - upv[2] * upv
+    fwd /= np.linalg.norm(fwd)
+    du, df = d @ upv, d @ fwd
+    with np.errstate(divide="ignore", invalid="ignore"):
+        tg = np.where(du < 0, -0.30 / du, np.inf)
+        on = tg * df > 1.0  # beyond 1 m: height(x) = 0.05 (x - 1) -> 0.30 + t du = 0.05 (t df - 1)
+        tr = (0.30 + 0.05) / (0.05 * df - du)
+        tg = np.where(on & (tr > 0), tr, tg)
+    ramp = np.where(np.isfinite(tg), tg * d[..., 2], 0.0).astype(np.float32)
+    r = pd.strips(ramp, F, F, W / 2, H / 2)
+    check("a 5% ramp up from 1 m (a wheelchair ramp): not read as a wall", r["strips"]["center"]["closest_m"] >= 2.5,
+          str(r["strips"]["center"]))
     r = run(empty=True)
     check("no returns at all (covered lens, the sun): no ground, no strips (it can't tell what is up)",
           r["ground"] is None and r["strips"] == {}, str(r))
