@@ -76,6 +76,10 @@ By voice (or text, with `lab/chat.py`):
   them there slowly, with room for the person, never under a table, saying "Turning left" before each turn, and
   stops just short of it: "We're at the chair. It's straight ahead, about 2 steps in front of you." It can't
   feel the handle yet. **Desk-tested only so far.** See [Guide mode](#guide-mode).
+- **Room memory** (`look_around`, `where_is`, `take_me_to`, `lab/room_memory.py`): "look around", then later
+  "where are my keys?" -> "I saw the keys on the desk, about 2 m behind me on the left, 3 minutes ago", and "take me
+  there" (it turns toward them, walks most of the way, then `find` walks up and beeps; or `guide` leads a person on the
+  handle). **Desk-tested only so far.** See [Room memory](#room-memory).
 
 **Only when called "Pupper"** (`lab/attention.py`). Gemini Live hears everyone near Pupper, and acted on
 bystanders' talk (an overheard "take two steps forward" walked it; "why is it dead?" stopped a route). Now a
@@ -940,6 +944,32 @@ python3 leash/deploy.py --restore FILE           # put a backup back
 Stop anything else using the serial port before `deploy.py` (the robot server only opens it for a moment
 per cue). **Checks:** `python3 lab/test.py nav` starts with the leash: which cue each step gets, STOP and GO
 around obstacles and roads, no cue cut off by the next, and walks where each cue comes at the right place.
+
+## Room memory
+
+`lab/room_memory.py`: Pupper remembers what it has seen in the room and where, so a person can ask later.
+
+- **`look_around`** turns a full circle in 45-degree steps. At each stop it remembers what the detector names (cup,
+  bottle, backpack, phone, book, laptop, chair, couch ...: its distance from where its base meets the floor, Lab 5's
+  rule) and asks the eyes service's Gemma what small things are in the picture (`POST /inventory` on port 8100: keys,
+  a wallet, glasses, anything, with what each is on). About 8 Gemma calls; without Gemma (no key, no internet) it
+  still remembers the detector's things.
+- **Everything the detector names while Pupper does anything else** is remembered too: `robot/server.py` calls
+  `remember_detections` on every detector post (not while turning fast: the box's direction is blurred then).
+- **`where_is(what)`** moves nothing: where it saw the thing, from where Pupper stands now, what it is on (Gemma's
+  words) or the nearest furniture ("by the couch"), and when. `what="everything"`: all it remembers.
+- **`take_me_to(what)`** turns toward where it saw it, walks most of the way (to about 2 m, at most 5 m, the obstacle
+  rule on every tick), then hands over to `find`, which looks, walks up to it and beeps. `lead=true` hands over to
+  `guide` instead (the person on the handle; it only turns first).
+
+People are never remembered (they move). The same thing seen again within 0.8 m is the same thing; at most 3 of one
+kind are kept (the newest). **Where**: there is no map. The position is dead reckoning from the speeds sent
+(`robot_api`'s `odom`, the IMU's yaw for the turning): good to about a metre across a room, worse after a long
+walk, and moves made with the gamepad aren't counted. So `take_me_to` never claims it has arrived from memory:
+`find` or `guide` does the last metres by looking. The memory lasts until the robot server restarts.
+
+Tests: `python3 lab/test.py memory` (the simulated room: a cup and a couch the detector sees, keys only a fake
+Gemma names; look around, walk away, where is, take me to the cup and beep there, the rules).
 
 ## Guide mode
 

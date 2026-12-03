@@ -100,6 +100,8 @@ LEG_CONTROLLERS = {
 }
 
 LLM_CMD_RATE = 20.0  # Hz; cmd_vel_mux drops a source that is quiet for 500 ms
+ODOM_HOLD_S = 0.5  # cmd_vel_mux forgets a speed after this long: dead reckoning walks one at most this long
+ODOM_YAW_FRESH_S = 0.5  # an IMU yaw older than this isn't used for the turning
 
 # Standing up again after a tilt e-stop: the body must be this level and this still
 # (all IMU samples over SAFE_STILL_S) before a controller is restarted.
@@ -240,6 +242,10 @@ class Robot:
         self.imu: collections.deque = collections.deque()  # (monotonic t, tilt deg, gyro rad/s)
         self.yaw_deg: float | None = None  # the IMU's latest yaw (navigation's compass), and when
         self.yaw_time = 0.0
+        # Where Pupper roughly is since the server started (lab/room_memory.py remembers things by it): dead reckoning
+        # from every speed sent here (each one walked until the next, at most ODOM_HOLD_S, as cmd_vel_mux does), the
+        # turning from the IMU's yaw when it is fresh. x, y metres, heading degrees counter-clockwise, from the start.
+        self.odom = {"x": 0.0, "y": 0.0, "heading": 0.0, "vx": 0.0, "vy": 0.0, "wz": 0.0, "at": None, "yaw": None}
         self.node.create_subscription(Imu, "/imu_sensor_broadcaster/imu", self._on_imu, 10)
         self.node.create_subscription(Log, "/rosout", self._on_rosout, 100)
         log.info("tool server ready: %d tricks, locomotion controller %s", len(self.tricks), LOCOMOTION_CONTROLLER)
@@ -479,6 +485,22 @@ class Robot:
         t = Twist()
         t.linear.x, t.linear.y, t.angular.z = float(vx), float(vy), float(wz_deg) / 57.2958
         self.cmd_pub.publish(t)
+        self._odometry(float(vx), float(vy), float(wz_deg))
+
+    def _odometry(self, vx: float, vy: float, wz_deg: float) -> None:
+        """The last speed sent, walked until now (dead reckoning; see self.odom), then the new one."""
+        o, now = self.odom, self.now()
+        yaw = self.yaw_deg if self.yaw_deg is not None and now - self.yaw_time <= ODOM_YAW_FRESH_S else None
+        if o["at"] is not None:
+            dt = max(0.0, min(ODOM_HOLD_S, now - o["at"]))
+            if yaw is not None and o["yaw"] is not None:
+                o["heading"] += (yaw - o["yaw"] + 180.0) % 360.0 - 180.0  # the IMU measured the turn
+            else:
+                o["heading"] += o["wz"] * dt
+            h = math.radians(o["heading"])
+            o["x"] += (o["vx"] * math.cos(h) - o["vy"] * math.sin(h)) * dt
+            o["y"] += (o["vx"] * math.sin(h) + o["vy"] * math.cos(h)) * dt
+        o.update(vx=vx, vy=vy, wz=wz_deg, at=now, yaw=yaw)
 
     async def _adopt_running_state(self) -> None:
         """A restarted server finds the legs as the last one left them: start from

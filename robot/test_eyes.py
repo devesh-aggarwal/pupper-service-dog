@@ -235,6 +235,16 @@ def main() -> int:
     first = min((t for t, _, _ in robot.freespace), default=None)
     check("the phone stopping: the depth model is back within a moment", first is not None and len(robot.freespace) >= 4,
           f"{len(robot.freespace)} depth posts")
+    # ---- 2c. /inventory (room memory's look_around): Gemma's list, cleaned; a bad answer is nothing, not a crash
+    g = eyes.Gemma("test-key")
+    g.ask = lambda *a, **k: ('{"objects": [{"name": "Car  Keys", "x": 250, "bottom": 800, "on": "on the  desk"},'
+                             ' {"name": "", "x": 1}, {"x": 500}, {"name": "glasses", "x": 900}]}')
+    inv = g.inventory(b"")
+    check("inventory: each thing's name (cleaned), a box where its base is, and what it is on",
+          [i["name"] for i in inv] == ["car keys", "glasses"] and abs(inv[0]["box"][1] + inv[0]["box"][3] - 0.8) < 1e-6
+          and inv[0]["on"] == "on the desk" and inv[0]["bottom_known"] and not inv[1]["bottom_known"], str(inv))
+    g.ask = lambda *a, **k: "not json"
+    check("... a reply that isn't JSON: nothing (no crash)", g.inventory(b"") == [])
     from PIL import Image
 
     img = Image.new("RGB", (56, 56), (120, 120, 120))
