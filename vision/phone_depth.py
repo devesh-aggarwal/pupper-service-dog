@@ -255,7 +255,13 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
     bearing = np.degrees(np.arctan2(across, along))
     # How much of each strip it really sees: the share of its bearing span (in COVER_BIN_DEG bins) with points
     # (ground or anything) between COVER_NEAR_M and SEEN_M. The lens's nominal width would count what the body blocks.
-    seen_pts = (dist >= COVER_NEAR_M) & (dist <= SEEN_M)
+    # A thing standing nearer than COVER_NEAR_M counts too: it is what that way holds, and it hides everything behind
+    # it (on 2026-12-03 a chair under 0.8 m away hid the floor beyond, every strip went unposted, and find walked into
+    # the chair: a wall at 0.7 m dropped the center strip, at 0.5 m all three).
+    slack = SLOPE_TOL * np.maximum(0.0, dist - SLOPE_FROM_M)
+    mine = along < SELF_M  # behind Pupper's front: Pupper's own head and body, seen from a phone mounted behind it
+    standing = (height >= OBSTACLE_MIN_M + slack) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M) & ~mine
+    seen_pts = ((dist >= COVER_NEAR_M) & (dist <= SEEN_M)) | (standing & (dist < COVER_NEAR_M))
     out = {}
     for name, (lo, hi) in STRIP_SPANS.items():
         bins = np.arange(lo, hi, COVER_BIN_DEG)
@@ -265,9 +271,7 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
             continue
         inside = (bearing >= lo) & (bearing < hi)
         seen = int(np.sum(inside & (dist <= SEEN_M)))
-        slack = SLOPE_TOL * np.maximum(0.0, dist - SLOPE_FROM_M)
-        mine = along < SELF_M  # behind Pupper's front: Pupper's own head and body, seen from a phone mounted behind it
-        obst = inside & (height >= OBSTACLE_MIN_M + slack) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M) & ~mine
+        obst = inside & standing
         drop = inside & (height <= -(DROP_M + slack)) & (dist <= DROP_FAR_M) & ~mine
         st = {"points": seen, "closest_m": FAR_M, "drop_m": None, "cover": round(cover, 2)}
         if obst.sum() >= MIN_POINTS:

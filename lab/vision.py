@@ -546,12 +546,15 @@ def detection_blocked(vx: float, vy: float) -> str | None:
 def path_blocked(vx: float, vy: float) -> str | None:
     """None if nothing close is in the way of a move at (vx, vy), else why not. The detector names
     what it knows (a chair, a person); the depth sense catches anything else without naming it."""
-    return detection_blocked(vx, vy) or (freespace_blocked(vx, vy) if USE_DEPTH else None)
+    return detection_blocked(vx, vy) or (freespace_blocked(vx, vy) if USE_DEPTH or phone_fresh() else None)
 
 
 # The depth sense can see "something low" on clear floor (it did in a new room, and every walk stopped
 # short). PUPPER_DEPTH_OBSTACLES=off (robot/start.sh sets it) leaves only the detector's named things
-# (a person, a chair) to stop a walk; the depth sense still picks roam directions and ranges.
+# (a person, a chair) to stop a walk; the depth sense still picks roam directions and ranges. That was the
+# fisheye's depth, a guess from one picture: the phone's LiDAR measures, so while it streams its strips always
+# stop a walk, whatever this says (on 2026-12-03, with them left out, find walked straight into a chair the
+# LiDAR saw, and never went around it: the detector named it only when it was touching, as an "airplane").
 USE_DEPTH = os.environ.get("PUPPER_DEPTH_OBSTACLES", "on") != "off"
 
 

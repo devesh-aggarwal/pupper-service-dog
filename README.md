@@ -192,7 +192,7 @@ alerts) and outcome live. Ctrl+C stops everything (`robot/stop.sh`).
 | `robot/stop.sh` | the same stop, from another terminal (also if Pupper overheats) |
 | `PUPPER_EYES_GEMMA=off ./run_pupper.sh` | blind mode's eyes send nothing to Google (detector and depth only) |
 | `PUPPER_EYES=off ./run_pupper.sh` | no eyes service at all (`find` then only turns) |
-| `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` | walks stop for the depth sense's unnamed obstacles too (`start.sh` turns them off: on clear floor in a new room it saw "something low" and stopped every walk short; named things like a person or a chair always stop a walk) |
+| `PUPPER_DEPTH_OBSTACLES=on robot/start.sh` | walks stop for the depth sense's unnamed obstacles too (`start.sh` turns them off: on clear floor in a new room it saw "something low" and stopped every walk short; named things like a person or a chair always stop a walk). The phone's LiDAR measures, so while it streams its strips stop a walk whatever this says: on 2026-12-03, left out, `find` walked into a chair the LiDAR saw instead of going around it |
 
 Under it, `robot/start.sh` starts the robot stack, the robot server, the eyes service and the app
 on Pupper's own screen (its mic and speaker): that kiosk is the default. The app opens as a maximized window
@@ -564,7 +564,7 @@ low confidence). So the driver leaves out every pixel the LiDAR is unsure of or 
 frames (`BodyMask`, learnt as it goes; `PUPPER_PHONE_MASK_BOTTOM` would also always drop that share of the raw
 picture's bottom rows, which only means the bottom when the phone is upright), and finds the ground in what is left
 (upright on the robot: 0.33 m down, tilted 31 deg; nothing nearer than the chair and the feet 1.1-1.5 m off;
-`robot/fixtures/phone_live_2026-12-02.npz` is that frame, depth only, for the tests). Each strip's cover is what it really sees at 0.8-2 m (a strip under 60% counts only with the fisheye's).
+`robot/fixtures/phone_live_2026-12-02.npz` is that frame, depth only, for the tests). Each strip's cover is what it really sees at 0.8-2 m, or what stands nearer than that in it (a strip under 60% counts only with the fisheye's). A thing close in front hides the floor beyond it: on 2026-12-03 a chair under 0.8 m away left every strip unposted, so the closer it got the less the LiDAR reported it, and `find` walked into it. Now a wall at 0.7 m or 0.5 m closes all three strips at that distance.
 `robot/start.sh` sets `PUPPER_PHONE_RIGHT_M=-0.03` and `PUPPER_PHONE_FORWARD_M=-0.08`
 (from the fisheye camera at the front, which every other distance on Pupper is measured from). Which way is down in
 the picture Record3D sends is found by itself (`orient`: of the four rotations, the one whose ground has the most

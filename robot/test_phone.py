@@ -444,6 +444,40 @@ def main() -> int:
     vision.update_phone([{"name": "center", "closest_m": 3.0, "drop_m": None, "cover": 1.0}], frame_age_s=0.05)
     fish({})
     check("with the fisheye's depth back, nothing is unknown", vision.unknown_strips() == set(), str(vision.unknown_strips()))
+
+    # ---- a thing close in front (2026-12-03: a chair under 0.8 m hid the floor beyond it, the phone posted no strips
+    # at all, and find walked into the chair): what stands close is what that way holds, and is posted
+    for dist_m in (0.7, 0.5):
+        pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+        r = pd.strips(scene(walls=[(dist_m, -3, 3, 1.0)], tilt_deg=30.0), F, F, W / 2, H / 2)
+        check(f"a wall {dist_m} m ahead (nothing seen beyond it): all three strips posted, closed at {dist_m} m",
+              set(r["strips"]) == {"center-left", "center", "center-right"}
+              and abs(r["strips"]["center"]["closest_m"] - dist_m) < 0.05, str(r["strips"]))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    r = pd.strips(scene(walls=[(0.5, 0.0, 0.45, 0.45)], tilt_deg=30.0), F, F, W / 2, H / 2)
+    s = r["strips"]
+    check("a chair-sized box 0.5 m ahead on the right: the strips it is in close at 0.5 m, the left stays open",
+          abs(s["center"]["closest_m"] - 0.5) < 0.05 and s["center-right"]["closest_m"] < 0.6
+          and s["center-left"]["closest_m"] >= 4.9, str(s))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+
+    # ---- the phone's strips always stop a walk (lab/vision.py path_blocked), even with PUPPER_DEPTH_OBSTACLES=off
+    # (start.sh: the fisheye's guessed depth saw "something low" on clear floor); without the phone, as before
+    real_use = vision.USE_DEPTH
+    vision.USE_DEPTH = False
+    vision.VISION.update(time=0.0, detections=[])
+    vision.FREESPACE["time"] = time.time() - 10
+    vision.update_phone([{"name": "center", "closest_m": 0.3, "drop_m": None, "cover": 1.0},
+                         {"name": "center-left", "closest_m": 5.0, "drop_m": None, "cover": 1.0},
+                         {"name": "center-right", "closest_m": 5.0, "drop_m": None, "cover": 1.0}], frame_age_s=0.05)
+    why = vision.path_blocked(0.3, 0.0)
+    check("depth obstacles off, the phone streaming: a thing 0.3 m ahead it sees stops a walk forward",
+          bool(why) and "right in front of me" in why, str(why))
+    fish({"center": 0.3})
+    vision.PHONE["time"] = time.time() - 5
+    check("... no phone: the fisheye's 0.3 m doesn't (depth obstacles off, as before)", vision.path_blocked(0.3, 0.0) is None,
+          str(vision.path_blocked(0.3, 0.0)))
+    vision.USE_DEPTH = real_use
     vision.PHONE.update(time=0.0, strips={})
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
