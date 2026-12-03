@@ -885,6 +885,38 @@ class Gemma:
             self.failed = True
             return None, 0.0, False
 
+    INVENTORY_MAX = 8
+
+    def inventory(self, image_jpeg: bytes) -> list[dict]:
+        """The small things a person might look for later that are clearly in the frame (keys, a wallet, glasses, a
+        phone, a cup, a bag ...), each with where it is and what it is on or next to: [{name, box, bottom_known, on}],
+        the box as fractions like locate's. Not people, furniture, walls or the floor (the detector and the depth sense
+        have those). Nothing on failure: no answer is not 'nothing there'."""
+        prompt = (f"List the small objects clearly visible in this image that a person might later look for (for example"
+                  f" keys, a wallet, glasses, a phone, a cup, a bottle, a bag, a remote, a book, a laptop), at most"
+                  f" {self.INVENTORY_MAX}. Not people, furniture, walls, the floor or the robot. JSON only: "
+                  '{"objects": [{"name": "keys", "x": 0-1000, "bottom": 0-1000, "on": "on the table"}]}: name in one to'
+                  " three plain words; x is its centre from the left edge; bottom is its lowest visible point from the top;"
+                  " on says what it is on or next to, in a few words. Only things you are sure of; none: an empty list.")
+        try:
+            data = json.loads(self.ask(image_jpeg, prompt, json_mode=True, max_tokens=60 * self.INVENTORY_MAX))
+        except (ValueError, TypeError, urllib.error.URLError, OSError) as e:
+            log.warning("inventory failed: %s", e)
+            return []
+        out = []
+        for it in (data.get("objects") if isinstance(data, dict) else None) or []:
+            try:
+                name = " ".join(str(it["name"]).lower().split())[:40]
+                x = max(0.0, min(1000.0, float(it["x"]))) / 1000.0
+                bottom = it.get("bottom")
+                b = max(0.0, min(1000.0, float(bottom))) / 1000.0 if bottom is not None else 0.5
+            except (KeyError, TypeError, ValueError):
+                continue
+            if name:
+                out.append({"name": name, "box": [max(0.0, x - 0.03), max(0.0, b - 0.06), 0.06, 0.06],
+                            "bottom_known": bottom is not None and b > 0.0, "on": " ".join(str(it.get("on") or "").split())[:60]})
+        return out[:self.INVENTORY_MAX]
+
     def describe(self, image_jpeg: bytes) -> str:
         prompt = (FRAME + " "
                   "Describe only what is really in the picture, in two short plain sentences, no preamble: first "
@@ -1389,6 +1421,17 @@ class Eyes:
         found = self.gemma.exists(disc_jpeg(f), name)
         return {"found": found, "source": "gemma", "frame_age_s": round(age, 1), "ms": round((time.time() - t0) * 1000)}
 
+    # ---- /inventory: what small things are in the frame, and where (room memory's look_around asks at each stop)
+    def inventory(self) -> dict:
+        f = self.newest()
+        if f is None:
+            return {"objects": [], "error": "no camera frame yet"}
+        if not self.gemma:
+            return {"objects": [], "error": "Gemma is off (--no-gemma, or no Gemini key)"}
+        t0, age = time.time(), time.time() - f.taken
+        return {"objects": self.gemma.inventory(disc_jpeg(f)), "frame_age_s": round(age, 1),
+                "ms": round((time.time() - t0) * 1000)}
+
     # ---- /look
     def look(self, question: str) -> dict:
         f = self.newest()
@@ -1440,7 +1483,12 @@ class Eyes:
                         return self._send(200, eyes.exists(str(payload.get("name", ""))))
                     except Exception as e:
                         return self._send(500, {"found": False, "error": f"{type(e).__name__}: {e}"})
-                self._send(404, {"error": "POST /look or POST /exists"})
+                if self.path.startswith("/inventory"):
+                    try:
+                        return self._send(200, eyes.inventory())
+                    except Exception as e:
+                        return self._send(500, {"objects": [], "error": f"{type(e).__name__}: {e}"})
+                self._send(404, {"error": "POST /look, POST /exists or POST /inventory"})
 
         server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()

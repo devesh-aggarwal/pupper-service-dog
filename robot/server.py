@@ -481,6 +481,11 @@ class TuningIn(BaseModel):
 def vision_detections(req: DetectionsIn):
     """The eyes service's object detector: what is in the camera frame."""
     n = behaviors.update_detections(req.detections, req.width, req.height, req.frame_age_s)
+    if tools is not None:
+        try:
+            behaviors.remember_detections(tools)  # room memory: what is where, whatever Pupper is doing
+        except Exception:
+            log.exception("room memory failed; detections kept")
     return {"success": True, "message": f"{n} detections"}
 
 
