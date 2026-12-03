@@ -117,7 +117,9 @@ amixer -q sset Master 100% 2>/dev/null; wpctl set-volume @DEFAULT_SINK@ 1.0 2>/d
 # left, so a new network could only be joined with Pupper stopped. PUPPER_KIOSK_FULLSCREEN=on brings that back.
 if [ "${PUPPER_KIOSK_FULLSCREEN:-off}" = "on" ]; then APP="--kiosk http://localhost:8000"
 else APP="--app=http://localhost:8000 --start-maximized"; fi
-setsid nohup chromium --ozone-platform=wayland --disable-features=WebRtcAllowInputVolumeAdjustment $APP --noerrdialogs --disable-infobars --no-first-run \
+# --use-fake-ui-for-media-stream lets the app use the microphone without a click; Chromium 141 shows a banner about
+# it ("You are using an unsupported command-line flag") over the face. --test-type hides that banner.
+setsid nohup chromium --test-type --ozone-platform=wayland --disable-features=WebRtcAllowInputVolumeAdjustment $APP --noerrdialogs --disable-infobars --no-first-run \
   --password-store=basic --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required \
   --remote-debugging-port=9222 --user-data-dir=$HOME/.cache/gemini-pupper-kiosk \
   > $LOG/chromium.log 2>&1 < /dev/null &
