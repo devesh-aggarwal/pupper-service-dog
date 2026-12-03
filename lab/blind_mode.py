@@ -793,11 +793,13 @@ def behind_what(words: str) -> tuple[str, str]:
     return words[:m.start()], " ".join(thing_name(BEHIND_ENDS.sub("", m.group(1))).split()[:4])
 
 
-def heard_behind(since: float) -> str:
+def heard_behind(since: float | None = None) -> str:
     """The thing the person just said it is behind ("... I think they're behind the trash cans"), from the
     transcript the robot server hears (attention.heard), or "". Only words heard after ``since`` (the
     clock is time.monotonic), and each transcript only once: a later plain find is a plain find."""
     at = attention.STATE["heard_at"]
+    if since is None:  # (guide mode: anything said in the last BEHIND_HEARD_S)
+        since = time.monotonic() - BEHIND_HEARD_S
     if at < since or at == BEHIND_USED["heard_at"]:
         return ""
     blocker = behind_what(attention.STATE["last_words"])[1]
@@ -980,9 +982,9 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
                      if looks else f"could not get to its {which} side{stopped}")
         if side != BEHIND_SIDES[-1]:  # back the way it came: beside its front, then where the path began
             await tell(f"Not there. Going back to try the other side of the {blocker}.")
-            if beside(side):
+            if beside(side):  # straight back along its side, then in front of it again
                 await go_to(face, side * BEHIND_SIDE_M)
-            await go_to(0.0, side * BEHIND_SIDE_M)  # straight back along its side, then in front of it again
+                await go_to(0.0, side * BEHIND_SIDE_M)
             await go_to(0.0, 0.0)
             await turn_to(h0)
     return None, "", tried

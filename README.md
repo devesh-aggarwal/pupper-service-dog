@@ -1112,6 +1112,8 @@ one. On 2026-12-03 the version before this turned a full circle at the trash can
 backpack behind them. Nothing behind the landmark: it says so and stops. While leading it keeps to the one it
 set off toward (by score, two chairs swap places). Collapse watch waits while guide mode walks and is on again
 the moment a guide ends.
+The path stops for the phone's LiDAR whenever it measures, also with `PUPPER_DEPTH_OBSTACLES=off` (`blocked_round`).
+If Gemini leaves `near` out, guide reads "behind the trash cans" from the person's own words of the last 20 s, as `find` does.
 For "next to", "by", "near" and the like it looks from the landmark without going around.
 A gap in the depth sense (the phone losing the floor) is waited out, standing, or turning in place toward the
 thing when it is off to one side; only 20 s without depth (`NO_DEPTH_S`) stops it.

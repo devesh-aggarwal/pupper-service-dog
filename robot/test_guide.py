@@ -308,9 +308,9 @@ async def lead_tests() -> None:
           f"gap at tick {room.gap_at}; {[e['text'] for e in evs]}")
     # 2026-12-03 on the robot: "guide me to the bag behind the trash can". Pupper turned a full circle at the can and
     # led the person to a backpack behind them. Now it only looks across the back of the can: a backpack elsewhere in
-    # the room (here behind the start, on the left) is not the one, and it says so instead of going there.
+    # the room (here in front of the can, off to the right, in plain view from beside it) is not the one, and it says so instead of going there.
     rig = fresh_rig()
-    room = GuideRoom(rig, 6.0, 4.0, 0.6, 2.0, 0.0, {"trash can": (2.6, 2.0), "backpack": (0.8, 3.4)},
+    room = GuideRoom(rig, 6.0, 4.0, 0.6, 2.0, 0.0, {"trash can": (2.6, 2.0), "backpack": (1.2, 1.2)},
                      unnamed={"trash can"}, pointed="trash can", metric=True, hides={"trash can"}, sizes={"trash can": 0.3})
     vision.ask_eyes, eyes_url = gemma, vision.eyes_url
     vision.eyes_url = lambda: "http://eyes"
@@ -325,6 +325,28 @@ async def lead_tests() -> None:
     check("... it tried the can's left side, then its right, and said so", any("on the left" in w for w in words)
           and any("on the right" in w for w in words) and any("can't see the backpack behind" in w for w in words), str(words))
     check("... and never turned to look around the room", not any("look around" in w.lower() for w in words), str(words))
+    # On the robot the fisheye's depth guess doesn't stop walks (robot/start.sh: PUPPER_DEPTH_OBSTACLES=off), the
+    # phone's LiDAR always does: the path round a landmark stops for it too
+    use_depth, vision.USE_DEPTH = vision.USE_DEPTH, False
+    tb.reset()
+    vision.update_phone([{"name": "center", "closest_m": 0.3, "drop_m": None, "cover": 1.0}], frame_age_s=0.05)
+    why = guide.blocked_round("trash can", "bag")
+    check("going round a landmark with depth obstacles off (as on the robot): the phone's LiDAR 0.3 m ahead still stops it",
+          bool(why) and "blocked" in why, str(why))
+    vision.update_phone([{"name": n, "closest_m": 3.0, "drop_m": None, "cover": 1.0} for n in vision.STRIPS],
+                        frame_age_s=0.05)
+    check("... and open floor on the LiDAR doesn't", guide.blocked_round("trash can", "bag") is None,
+          str(guide.blocked_round("trash can", "bag")))
+    vision.PHONE.update(time=0.0, strips={})
+    vision.USE_DEPTH = use_depth
+    # Gemini left near out, but the person said it: guide reads "behind the trash cans" from their words, as find does
+    tb.attention.heard("Pupper, guide me to the bag. I think it's behind the trash cans.")
+    rig = fresh_rig()
+    res = await tb.call(rig, "guide", what="the bag")
+    check("guide without near, the person having just said 'behind the trash cans': it goes to the trash cans first",
+          res.ok and "trash cans first" in res.message, res.message)
+    await tb.call(rig, "stop")
+    rig.close()
     check("where_is reads the landmark from near, or from what alone",
           guide.where_is("the chair", "behind the trash cans") == ("chair", "behind", "trash cans")
           and guide.where_is("the chair behind the trash cans") == ("chair", "behind", "trash cans")

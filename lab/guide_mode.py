@@ -187,6 +187,16 @@ def blocked_ahead(name: str, depth: bool = True) -> str | None:
     return None
 
 
+def blocked_round(landmark: str, name: str) -> str | None:
+    """The supervisor for the path round a landmark (blind.peek_behind): what blocked_ahead says, the landmark
+    and the thing itself left out, and the phone's LiDAR whenever it measures (as every other walk: robot/start.sh
+    leaves the fisheye's depth guess out of stopping walks, never the LiDAR). Why not, or None."""
+    why = blocked_ahead(landmark) and blocked_ahead(name)  # in the way for both: neither of the two
+    if not why and vision.phone_fresh():
+        why = vision.freespace_blocked(0.1, 0.0)
+    return why
+
+
 def side_words(bearing: float) -> str:
     return ("straight ahead" if abs(bearing) <= 12 else
             f"a little to your {'right' if bearing > 0 else 'left'}" if abs(bearing) <= 35 else
@@ -222,6 +232,10 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
     name, rel, landmark = where_is(what, near)
     if not name:
         return Result(False, "what should I take you to? e.g. guide(what='the chair')")
+    if not landmark:  # Gemini left "behind the trash cans" out: the person's own words, as find reads them
+        said = blind.heard_behind()
+        if said and blind.thing_name(said) != name:
+            rel, landmark = "behind", blind.thing_name(said)
     if guiding_now(robot):
         return Result(True, f"already taking you to the {GUIDE['name']}; you will be told when we get there. To go"
                             " somewhere else instead, call stop first")
@@ -549,7 +563,7 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
                     ahead = [vision.strip_metres(st) for st in vision.fresh_freespace() or [] if st["name"] == "center"]
                     hit, which, tried = await blind.peek_behind(
                         robot, name, landmark, walk=speed(), turn=turn, wz_min=limits.wz_min, ask=ask, say=say,
-                        cue_s=CUE_S, blocked=lambda: blocked_ahead(landmark) and blocked_ahead(name),  # neither is in the way
+                        cue_s=CUE_S, blocked=lambda: blocked_round(landmark, name),
                         face=ahead[0] if ahead and math.isfinite(ahead[0]) else None)
                     if robot.fallen:
                         return done(False, FELL_MESSAGE)
