@@ -201,6 +201,47 @@ def main() -> int:
           abs(r["strips"]["center-right"]["closest_m"] - 1.5) < 0.2 and r["strips"].get("center", {}).get("closest_m", 9) >= 4.9,
           str(r["strips"]))
 
+    # ---- the driver's own loop (main), with a fake phone: many frames in a row, each posted (on the robot the
+    # posting's variable once replaced the body mask, and the second frame crashed the driver)
+    import threading
+
+    frames_left = {"n": 30}
+    posts: list = []
+
+    class FakeStream:
+        def __init__(self):
+            self.stopped = threading.Event()
+            self.connected = False
+
+        def connect(self, wait_s=5.0):
+            if self.connected:
+                raise SystemExit  # the second connect: the test is over
+            self.connected = True
+            return True
+
+        def frame(self, timeout=1.0):
+            if frames_left["n"] <= 0:
+                self.stopped.set()
+                return None
+            frames_left["n"] -= 1
+            return scene(walls=[(1.2, -3, 3, 1.0)]), None, F, F, W / 2, H / 2
+
+    real_stream, real_post, real_hz, real_argv = pd.Stream, pd.post, pd.POST_HZ, sys.argv
+    pd.Stream, pd.post, pd.POST_HZ = FakeStream, lambda url, body: posts.append(body), 1e6
+    sys.argv = ["phone_depth.py"]
+    crashed = None
+    try:
+        pd.main()
+    except SystemExit:
+        pass
+    except Exception as e:
+        crashed = e
+    finally:
+        pd.Stream, pd.post, pd.POST_HZ, sys.argv = real_stream, real_post, real_hz, real_argv
+    check("the driver's loop: 30 frames in a row, every one posted, no crash", crashed is None and len(posts) == 30
+          and all(any(st["name"] == "center" and abs(st["closest_m"] - 1.2) < 0.15 for st in p["strips"]) for p in posts),
+          f"{crashed!r}, {len(posts)} posts")
+
     # ---- the merge (lab/vision.py): each strip takes the nearer; a drop is in the way; unknown is closed
     import vision
 

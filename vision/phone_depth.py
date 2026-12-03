@@ -356,10 +356,10 @@ def main() -> None:
             if taken - last_post < 1.0 / POST_HZ:
                 continue
             last_post = taken
-            body = {"ground": res["ground"], "fps": round(frames / max(1e-3, taken - t0), 1),
+            payload = {"ground": res["ground"], "fps": round(frames / max(1e-3, taken - t0), 1),
                     "strips": [{"name": n, **st} for n, st in res["strips"].items()], "frame_age_s": time.time() - taken}
             try:
-                post(a.robot + "/vision/phone", body)
+                post(a.robot + "/vision/phone", payload)
             except Exception as e:  # the server restarting: keep going
                 log.debug("post failed: %s", e)
         log.info("the iPhone stream stopped; waiting for it again")
