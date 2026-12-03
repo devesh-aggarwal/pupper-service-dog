@@ -49,6 +49,14 @@ class Page:
         return r.get("result", {}).get("value")
 
 
+async def mic_ready(p) -> bool:
+    """Can the page open the microphone right now? (Opened and closed again at once.)"""
+    r = await p.call("Runtime.evaluate", {"awaitPromise": True, "returnByValue": True, "expression":
+                     "navigator.mediaDevices.getUserMedia({audio: true})"
+                     ".then(s => { s.getTracks().forEach(t => t.stop()); return true; }).catch(() => false)"})
+    return bool((r or {}).get("result", {}).get("value"))
+
+
 async def main(key_file):
     key = open(key_file).read().strip()
     setup = f"""(() => {{ try {{
@@ -75,6 +83,13 @@ async def main(key_file):
                         print(time.strftime("%H:%M:%S"), f"kiosk: reloading the app: {why}", flush=True)
                         await p.call("Page.reload", {"ignoreCache": False})
                         await asyncio.sleep(5)
+                    # No microphone yet (on 2026-12-03 the wireless mic's receiver came up after the app: Wake was
+                    # pressed, "Requested device not found", and Pupper was deaf until a reload): wait for it
+                    if await p.ev("!!document.querySelector('button') && [...document.querySelectorAll('button')]"
+                                  ".some(b => b.textContent.includes('WAKE PUPPER'))") and not await mic_ready(p):
+                        print(time.strftime("%H:%M:%S"), "kiosk: no microphone yet; waiting before Wake", flush=True)
+                        await asyncio.sleep(3)
+                        continue
                     if await p.ev("""(() => { const b = [...document.querySelectorAll('button')]
                             .find(b => b.textContent.includes('WAKE PUPPER'));
                             if (b) { b.click(); return true; } return false; })()"""):
