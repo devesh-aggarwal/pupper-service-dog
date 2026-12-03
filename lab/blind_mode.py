@@ -108,6 +108,23 @@ MIN_LEG_M = 0.1  # a leg shorter than this did not start
 EXPLORING: dict = {"name": "", "since": 0.0, "stops": -1}
 rng = random.Random()
 
+# find(behind=...): "the bag is behind the box". The camera sees only the landmark's front face, so its
+# far side is a guess (LANDMARK_DEPTH_M). Pupper walks a planned path around one side, on the odometry,
+# with the obstacle rule every tick, turns to face the spot behind it, and looks; then the other side.
+PEEK_SIDE_M = 0.5  # walk this far out from the landmark's side edge (Pupper is about 0.3 m wide)
+PEEK_BEFORE_M = 0.3  # the first waypoint: this far short of its front face, out to the side
+LANDMARK_DEPTH_M = 0.4  # how deep the landmark is taken to be, front face to back
+PEEK_PAST_M = 0.35  # the peek spot: this far past the landmark's back, out to the side (level with it, its back
+#                    corner was half a metre off the way to the thing, and the walk-up's obstacle rule stopped there)
+HIDDEN_M = 0.6  # where the hidden thing is looked for: this far past the landmark's back
+PEEK_MORE_M = 0.4  # not seen from the first peek spot: step this much further past, and look again
+FRONT_M = 0.7  # changing sides: by a point this far in front of the landmark, never across it
+WAYPOINT_TOL_M = 0.15  # a waypoint this close counts as reached
+WALK_TURN_DEG = 25.0  # walk toward a waypoint only when facing within this; otherwise turn in place first
+WAYPOINT_KP = 1.5  # deg/s of steering per degree off, while walking to a waypoint
+LANDMARK_HALF_W = (0.15, 0.8)  # the landmark's half-width, metres, is clamped to this
+LANDMARK_DIST = (0.4, 3.0)  # ... and its distance
+
 # beacon: the beep
 BEACON_S = 30.0  # how long it beeps when nobody says how long
 BEACON_MAX_S = 120.0
@@ -562,6 +579,58 @@ def choose_direction(ranges: dict[str, float], pose: DeadReckoning, chooser: ran
     return best[1], best[2]
 
 
+def odom_pose(robot: Robot) -> tuple[float, float, float]:
+    """(x, y, heading) from robot_api's odometry: metres, degrees counter-clockwise (+ left)."""
+    o = getattr(robot, "odom", None) or {}
+    return o.get("x", 0.0), o.get("y", 0.0), o.get("heading", 0.0)
+
+
+def landmark_size(box: list, fallback_m: float | None = None) -> tuple[float, float, float]:
+    """A landmark's (bearing, distance to its front face, half-width), from its box. The distance is Lab 5's
+    row of its base (fisheye_geom.floor_m), else the depth strip that way, else fallback_m or 1 m."""
+    from guide_mode import box_span_deg  # here: guide_mode imports this module
+
+    bearing = bearing_deg(box)
+    near = fisheye_geom.box_nearness(box)
+    dist = fisheye_geom.floor_m(near) if near is not None else None
+    if dist is None or dist >= fisheye_geom.FAR_M:
+        dist = strip_range_m(bearing) or fallback_m or 1.0
+    dist = max(LANDMARK_DIST[0], min(LANDMARK_DIST[1], dist))
+    a, b = box_span_deg(box)
+    half_w = dist * math.tan(math.radians(min(abs(b - a), 150.0) / 2.0))
+    return bearing, dist, max(LANDMARK_HALF_W[0], min(LANDMARK_HALF_W[1], half_w))
+
+
+def peek_plan(pose: tuple[float, float, float], bearing: float, dist: float, half_w: float) -> dict:
+    """The waypoints around a landmark seen at ``bearing`` (+ right), ``dist`` metres to its front face,
+    ``half_w`` wide each side, from ``pose`` (odometry x, y, heading). For each side ("left", "right"):
+    start (short of the front corner, out to the side), peek (just past its back), further (a step past);
+    plus hidden (the spot behind it to face) and front (the way from one side to the other)."""
+    x, y, h = pose
+    t = math.radians(h - bearing)  # the line from Pupper to the landmark, in the odometry's frame
+    ux, uy = math.cos(t), math.sin(t)
+    lx, ly = -uy, ux  # Pupper's left of that line
+
+    def at(along: float, left: float) -> tuple[float, float]:
+        return (x + ux * (dist + along) + lx * left, y + uy * (dist + along) + ly * left)
+
+    lat = half_w + PEEK_SIDE_M
+    plan = {"hidden": at(LANDMARK_DEPTH_M + HIDDEN_M, 0.0), "front": at(-FRONT_M, 0.0)}
+    for side, s in (("left", 1.0), ("right", -1.0)):
+        plan[side] = {"start": at(-PEEK_BEFORE_M, s * lat), "peek": at(LANDMARK_DEPTH_M + PEEK_PAST_M, s * lat),
+                      "further": at(LANDMARK_DEPTH_M + PEEK_PAST_M + PEEK_MORE_M, s * lat)}
+    return plan
+
+
+def side_order(ranges: dict[str, float], asked: str = "") -> list[str]:
+    """Which side to try first: the one the person named, else the more open one (the depth strips)."""
+    if asked in ("left", "right"):
+        return [asked, "right" if asked == "left" else "left"]
+    left = ranges.get("left", 0.0) + ranges.get("center-left", 0.0)
+    right = ranges.get("right", 0.0) + ranges.get("center-right", 0.0)
+    return ["left", "right"] if left >= right else ["right", "left"]
+
+
 def thing_name(what: str) -> str:
     name = " ".join(what.split()).lower().strip(".!?")
     for lead in ("the ", "a ", "an ", "my ", "some "):
@@ -571,10 +640,17 @@ def thing_name(what: str) -> str:
 
 
 async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAULT, *, retries: int = RETRIES,
-               again: bool = False) -> Result:
+               again: bool = False, behind: str = "", side: str = "") -> Result:
     name = thing_name(looking_for)
     if not name:
         return Result(False, "what should I look for? e.g. find(what='the red mug')")
+    landmark = thing_name(behind or "")
+    side = (side or "").strip().lower()
+    if side not in ("", "left", "right"):
+        return Result(False, f"side must be 'left' or 'right' (or left out), not {side!r}")
+    if landmark and landmark == name:
+        return Result(False, f"the {name} can't be behind itself: behind names the thing hiding it, e.g."
+                             " find(what='bag', behind='box')")
     # One search at a time: on the robot Gemini called find three times while one ran, and the queue grew to
     # 413 s of searches and walk-ups. Judged by the queue itself, not by EXPLORING/WANTED: a stop that clears
     # a queued search before it starts leaves those set. (again: the walk-up looking again by itself.)
@@ -625,6 +701,96 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
         pose.move(vx, wz, 1.0 / LLM_CMD_RATE)
         await robot.sleep(1.0 / LLM_CMD_RATE)
 
+    async def look(pose: DeadReckoning, what: str) -> dict | None:
+        """Stand still LOOK_S so the senses settle, then: is it in view?"""
+        end = robot.now() + LOOK_S
+        while robot.now() < end - 1e-6 and not robot.fallen:
+            await tick(0.0, 0.0, pose)
+        return await vision.seen_now(what)
+
+    async def face(pose: DeadReckoning, point: tuple[float, float]) -> None:
+        """Turn in place (always allowed) to face a point on the odometry."""
+        end = robot.now() + 360.0 / speeds.turn + 2.0
+        while robot.now() < end and not robot.fallen:
+            x, y, h = odom_pose(robot)
+            err = (math.degrees(math.atan2(point[1] - y, point[0] - x)) - h + 180.0) % 360.0 - 180.0  # + left
+            if abs(err) <= AIM_DEG:
+                break
+            await tick(0.0, math.copysign(min(speeds.turn, max(limits.wz_min, 2.0 * abs(err))), err), pose)
+        robot.send_speed(0, 0, 0)
+
+    async def go_to(pose: DeadReckoning, point: tuple[float, float], deadline: float) -> str | None:
+        """Walk to a point on the odometry: turn toward it in place, then walk, steering, with the obstacle rule
+        every tick. None when there, else why not."""
+        x, y, _ = odom_pose(robot)
+        give_up = robot.now() + 10.0 + 3.0 * math.hypot(point[0] - x, point[1] - y) / speeds.walk
+        while True:
+            if robot.fallen:
+                return FELL_MESSAGE
+            if robot.now() >= min(give_up, deadline):
+                return "it took too long to get there"
+            x, y, h = odom_pose(robot)
+            dist = math.hypot(point[0] - x, point[1] - y)
+            err = (math.degrees(math.atan2(point[1] - y, point[0] - x)) - h + 180.0) % 360.0 - 180.0  # + left
+            if dist <= WAYPOINT_TOL_M or (dist <= 2 * WAYPOINT_TOL_M and abs(err) > 90.0):  # there, or just past it
+                robot.send_speed(0, 0, 0)
+                return None
+            if abs(err) > WALK_TURN_DEG:
+                await tick(0.0, math.copysign(min(speeds.turn, max(limits.wz_min, 2.0 * abs(err))), err), pose)
+                continue
+            blocked = vision.path_blocked(speeds.walk, 0.0)
+            if blocked:
+                robot.send_speed(0, 0, 0)
+                return blocked.split(";")[0]
+            await tick(speeds.walk, max(-speeds.turn, min(speeds.turn, WAYPOINT_KP * err)), pose)
+
+    async def peek_behind(pose: DeadReckoning, deadline: float) -> tuple[dict | None, str]:
+        """Look behind the landmark: see it, plan a path around each side, walk it, face the spot behind it
+        and look. (the thing seen, how) or (None, what happened, for the person)."""
+        hit = await look(pose, name)
+        if hit:
+            return hit, "right away: it was in view after all"
+        mark = await vision.seen_now(landmark)
+        if not mark or not mark.get("box"):
+            return None, f"I couldn't see the {landmark} from here"
+        bearing, dist, half_w = landmark_size(mark["box"])
+        plan = peek_plan(odom_pose(robot), bearing, dist, half_w)
+        log.info("find %s behind %s: %+.0f deg, %.1f m, %.1f m wide; plan %s", name, landmark, bearing, dist,
+                 2 * half_w, plan)
+        order = side_order(sector_ranges(vision.fresh_freespace()), side)
+        tried: list[str] = []
+        back: list[tuple[float, float]] = []  # the way back from the last side: the waypoints reached there, reversed
+        for s in order:
+            if robot.now() >= deadline:
+                break
+            why = None
+            for wp in (back + [plan["front"]] if back else []):  # round the front, never across the landmark
+                why = await go_to(pose, wp, deadline)
+                if why:
+                    break
+            back = []
+            for wp in ([] if why else [plan[s]["start"], plan[s]["peek"]]):
+                why = await go_to(pose, wp, deadline)
+                if why:
+                    break
+                back.insert(0, wp)
+            if why == FELL_MESSAGE:
+                return None, FELL_MESSAGE
+            if why:
+                tried.append(f"the {s} side was blocked ({why})")
+                continue
+            for spot in ("peek", "further"):
+                if spot == "further":
+                    if await go_to(pose, plan[s]["further"], deadline):
+                        break
+                    back.insert(0, plan[s]["further"])
+                await face(pose, plan["hidden"])
+                hit = await look(pose, name)
+                if hit:
+                    return hit, f"behind the {landmark}, from its {s} side"
+            tried.append(f"not on the {s} side")
+        return None, "; ".join(tried) or "out of time"
+
     async def job() -> Result:
         pose = DeadReckoning()
         try:
@@ -635,6 +801,19 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
                 return res
             start = robot.now()
             legs = failed = sweeps = 0
+            if landmark:
+                hit, how = await peek_behind(pose, start + max_s)
+                if robot.fallen:
+                    return done(False, FELL_MESSAGE)
+                if hit:
+                    bearing = bearing_deg(hit["box"]) if hit.get("box") else None
+                    where = f"{bearing:+.0f} degrees from straight ahead" if bearing is not None else "in view"
+                    res = done(True, f"found the {name} {how}: {where} ({hit['source']})", found=hit)
+                    await walk_up(robot, name, retries=retries)  # queued: it runs right after this job, and beeps there
+                    return res
+                announce("search", f"no {name} behind the {landmark}: {how}; searching the room", (
+                    f"[search result, not the person speaking] I looked behind the {landmark} and didn't see the {name}"
+                    f" ({how}). I'm searching the rest of the room now. Say so in a few words; you will be told the result."))
             while robot.now() - start < max_s:
                 # 1. stop and look
                 end = robot.now() + LOOK_S
@@ -710,6 +889,12 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
              f" then roam: the most open direction that leads somewhere new, up to {LEG_M:g} m at a time, for up to"
              f" {max_s:.0f} s in all. Anything in the way stops a leg. When I find it I walk up to it and beep there,"
              " so you can walk to the sound. You will be told the result." + cannot)
+    if landmark:
+        intro = (f"Finding the {name} behind the {landmark}: I find the {landmark}, walk around its"
+                 f" {side or 'more open'} side ({PEEK_SIDE_M:g} m clear of it), turn to look behind it, and try the"
+                 f" other side if that one is blocked or empty. If it isn't behind there I search the room as usual,"
+                 f" for up to {max_s:.0f} s in all. Anything in the way stops a step. When I find it I walk up to it"
+                 " and beep there. You will be told the result." + cannot)
     return with_note(f"{note} {intro}", await robot.queue(f"find {name}", job, max_s, then=then))
 
 
@@ -721,12 +906,17 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
     " looks (its detector for everyday things, Gemma for anything you can name), turns a full circle"
     " looking, then roams the room, stopping for anything in the way, for up to max_seconds. You are told"
     " when it finds the thing (a [search result]) and when it gets there. Only when a person asks."
-    " If follow mode is on, this ends it: say so first.",
+    " If follow mode is on, this ends it: say so first. When the person says it is behind something"
+    " ('the bag is behind the box'), pass that thing as behind: Pupper walks around it and looks behind it first.",
     what=Param("string", "What to find, in a few words: 'the red mug', 'my keys', 'the white container'."),
     max_seconds=Param("number", f"How long at most, 5 to {MAX_S_LIMIT:g} s (default {MAX_S_DEFAULT:g}); a turn in place is about 20 s of it.", required=False),
+    behind=Param("string", "Only when the person says the thing is behind something: that thing, in a few words"
+                 " ('the box', 'the couch'). Leave it out otherwise.", required=False),
+    side=Param("string", "With behind, only when the person says which side to go around ('behind the box, on the"
+               " left'): left or right, from Pupper's view. Leave it out otherwise.", enum=["left", "right"], required=False),
 )
-async def find_tool(robot: Robot, what: str, max_seconds: float = MAX_S_DEFAULT) -> Result:
-    return await find(robot, what, max_seconds)
+async def find_tool(robot: Robot, what: str, max_seconds: float = MAX_S_DEFAULT, behind: str = "", side: str = "") -> Result:
+    return await find(robot, what, max_seconds, behind=behind, side=side)
 
 
 @tool(
