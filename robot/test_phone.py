@@ -130,6 +130,19 @@ def main() -> int:
           r["ground"] is not None and r["ground"]["tilt_deg"] < 10 and abs(r["strips"]["center"]["closest_m"] - 1.5) < 0.12,
           str(r))
 
+    # ---- mounted sideways: Record3D may send the picture turned. It finds which way is down by itself.
+    base = scene(walls=[(1.2, -3, 3, 1.0)])
+    for k, label in ((1, "turned 90 deg"), (3, "turned 270 deg"), (2, "upside down")):
+        pd.ORIENT.update(deg=None, frames=0)
+        img = np.rot90(base, k)
+        h2, w2 = img.shape  # the lens centre moves with the picture (square pixels: f stays)
+        r = pd.strips(img, F, F, w2 / 2, h2 / 2)
+        g = r["ground"] or {}
+        check(f"the picture {label}: the ground found the right way up, the wall still 1.2 m ahead, all three strips",
+              g.get("tilt_deg") is not None and abs(g["tilt_deg"] - 15) < 2 and set(r["strips"]) == {"center-left", "center", "center-right"}
+              and abs(r["strips"]["center"]["closest_m"] - 1.2) < 0.12, f"{g} {r['strips']}")
+    pd.ORIENT.update(deg=None, frames=0)
+
     # ---- the phone upright (portrait: 55 deg across), and mounted off Pupper's middle
     r = pd.strips(scene(height=0.26, tilt_deg=20.0, size=(PW, PH, PF)), PF, PF, PW / 2, PH / 2)
     s = r["strips"]

@@ -49,6 +49,7 @@ DROP_M = 0.05  # this far below the ground: the ground drops away (a curb down i
 # at every distance. The iPhone's LiDAR is good to about a centimetre up close.
 SLOPE_FROM_M, SLOPE_TOL = 0.5, 0.06
 NEAR_M, FAR_M = 0.15, 5.0  # points nearer than this are the phone's own mount; LiDAR reaches about this far
+SELF_M = 0.03  # an obstacle less than this ahead of Pupper's front (or behind it) is Pupper itself
 DROP_FAR_M = 2.5  # drops are looked for this far ahead (beyond, the LiDAR's grazing angle is too low to trust)
 SEEN_M = 2.0  # a strip must have at least MIN_POINTS points within this (ground or not) to count as looked at
 MIN_POINTS = 12  # ... and a thing or a drop needs this many points to count (one stray return isn't a wall)
@@ -70,7 +71,42 @@ def points(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
     return np.stack([(u[ok] - cx) * z / fx, (v[ok] - cy) * z / fy, z], axis=1)
 
 
-def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: int = 120) -> tuple[np.ndarray, float] | None:
+def rotate_xy(pts: np.ndarray, deg: int) -> np.ndarray:
+    """The points turned in the image plane (about the camera's axis) by deg (0, 90, 180, 270): which way is down
+    in the picture depends on how the phone is mounted, and on what Record3D sends."""
+    if deg % 360 == 0:
+        return pts
+    c, s_ = {90: (0, 1), 180: (-1, 0), 270: (0, -1)}[deg % 360]
+    x, y = pts[:, 0], pts[:, 1]
+    return np.stack([x * c - y * s_, x * s_ + y * c, pts[:, 2]], axis=1)
+
+
+ORIENT = {"deg": None, "frames": 0}  # the image rotation that puts the ground below (found by itself, re-checked)
+ORIENT_EVERY = 50  # frames between re-checks of all four
+
+
+def orient(pts: np.ndarray) -> tuple[int, tuple[np.ndarray, float] | None]:
+    """Which way the picture is turned: of 0, 90, 180, 270 deg, the one whose ground plane has the most points (the
+    last one first, all four every ORIENT_EVERY frames or when it fails). (deg, ground) or (deg, None)."""
+    ORIENT["frames"] += 1
+    last = ORIENT["deg"]
+    if last is not None and ORIENT["frames"] % ORIENT_EVERY:
+        g = fit_ground(rotate_xy(pts, last), with_count=True)
+        if g is not None:
+            return last, g[:2]
+    best = (None, None, -1)
+    for deg in (0, 90, 180, 270):
+        g = fit_ground(rotate_xy(pts, deg), with_count=True)
+        if g is not None and g[2] > best[2]:
+            best = (deg, g[:2], g[2])
+    if best[0] is None:
+        return (last or 0), None
+    ORIENT["deg"] = best[0]
+    return best[0], best[1]
+
+
+def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: int = 120,
+               with_count: bool = False) -> tuple | None:
     """The ground plane (unit normal n pointing up, offset d: n.p + d = height above the ground) by RANSAC on the
     points below the camera's axis. None when there isn't a plausible one (no ground in view)."""
     rng = rng or np.random.default_rng(0)
@@ -109,17 +145,24 @@ def fit_ground(pts: np.ndarray, rng: np.random.Generator | None = None, iters: i
         return None
     if not 0.05 <= d <= 1.5:  # the camera's height above it: not a plausible floor
         return None
-    return n, d
+    return (n, d, best_n) if with_count else (n, d)
 
 
 def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: np.ndarray | None = None,
-           mount: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> dict:
+           mount: tuple[float, float, float] = (0.0, 0.0, 0.0), rotation: int | None = None) -> dict:
     """navigation's strips as this frame sees them: {name: {"closest_m", "drop_m", "points", "cover"}} for each strip
     the phone covers, and {"ground": {"height_m", "tilt_deg"}} or {"ground": None} (then no strips: it can't tell
     what is up). mount: (right_m, forward_m, yaw_deg), where the phone is on Pupper: metres to the right of and ahead
-    of Pupper's middle, and how far it points to the right of straight ahead. Distances and bearings are Pupper's."""
-    pts = points(depth, fx, fy, cx, cy, conf)
-    g = fit_ground(pts)
+    of the fisheye camera at Pupper's front (every other distance on Pupper is from there), and how far it points to
+    the right of straight ahead. Distances and bearings are Pupper's. rotation: how the picture is turned (0, 90,
+    180, 270); None finds it (orient)."""
+    raw = points(depth, fx, fy, cx, cy, conf)
+    if rotation is None:
+        rotation, g = orient(raw)
+        pts = rotate_xy(raw, rotation)
+    else:
+        pts = rotate_xy(raw, rotation)
+        g = fit_ground(pts)
     if g is None:
         return {"ground": None, "strips": {}}
     n, d = g
@@ -136,7 +179,10 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
                      along * math.sin(yaw) + across * math.cos(yaw) + right_m)
     dist = np.hypot(along, across)
     bearing = np.degrees(np.arctan2(across, along))
-    half_fov = math.degrees(math.atan2(max(cx, depth.shape[1] - cx), fx))
+    if rotation % 180 == 0:  # how wide it sees across: the picture's width, or (turned) its height
+        half_fov = math.degrees(math.atan2(max(cx, depth.shape[1] - cx), fx))
+    else:
+        half_fov = math.degrees(math.atan2(max(cy, depth.shape[0] - cy), fy))
     view = (yaw_deg - half_fov, yaw_deg + half_fov)
     out = {}
     for name, (lo, hi) in STRIP_SPANS.items():
@@ -146,8 +192,9 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
         inside = (bearing >= lo) & (bearing < hi)
         seen = int(np.sum(inside & (dist <= SEEN_M)))
         slack = SLOPE_TOL * np.maximum(0.0, dist - SLOPE_FROM_M)
-        obst = inside & (height >= OBSTACLE_MIN_M + slack) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M)
-        drop = inside & (height <= -(DROP_M + slack)) & (dist <= DROP_FAR_M)
+        mine = along < SELF_M  # behind Pupper's front: Pupper's own head and body, seen from a phone mounted behind it
+        obst = inside & (height >= OBSTACLE_MIN_M + slack) & (height <= OBSTACLE_MAX_M) & (dist >= NEAR_M) & ~mine
+        drop = inside & (height <= -(DROP_M + slack)) & (dist <= DROP_FAR_M) & ~mine
         st = {"points": seen, "closest_m": FAR_M, "drop_m": None, "cover": round(cover, 2)}
         if obst.sum() >= MIN_POINTS:
             st["closest_m"] = round(float(np.percentile(dist[obst], 5)), 2)
@@ -160,7 +207,7 @@ def strips(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float, conf: 
             st["closest_m"] = 0.0
         out[name] = st
     tilt = math.degrees(math.acos(max(-1.0, min(1.0, -n[1]))))
-    return {"ground": {"height_m": round(d, 3), "tilt_deg": round(tilt, 1)}, "strips": out}
+    return {"ground": {"height_m": round(d, 3), "tilt_deg": round(tilt, 1), "rotation": rotation}, "strips": out}
 
 
 # ---------------------------------------------------------------- the stream (Record3D) and the posting
@@ -213,9 +260,9 @@ def main() -> None:
 
     env = lambda k, v: float(os.environ.get(k, v))  # noqa: E731  (robot/start.sh passes these through)
     ap.add_argument("--right-m", type=float, default=env("PUPPER_PHONE_RIGHT_M", 0.0),
-                    help="how far the phone is to the right of Pupper's middle (left: negative), metres")
+                    help="how far the phone is to the right of the fisheye camera (left: negative), metres")
     ap.add_argument("--forward-m", type=float, default=env("PUPPER_PHONE_FORWARD_M", 0.0),
-                    help="how far ahead of Pupper's middle, metres")
+                    help="how far ahead of the fisheye camera at Pupper's front (behind: negative), metres")
     ap.add_argument("--yaw-deg", type=float, default=env("PUPPER_PHONE_YAW_DEG", 0.0),
                     help="how far it points to the right of straight ahead (left: negative), degrees")
     ap.add_argument("--once", action="store_true", help="print one frame's strips and exit")

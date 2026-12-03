@@ -526,7 +526,12 @@ iPhone: Record3D with its live streaming (USB) feature; plug the phone into the 
 USB stream in the app. `robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
 log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`; `--save ~/pupper-logs/phone` also
 keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on real point clouds.
-**Mounting it.** Upright (portrait) is fine: it then sees about 55 deg across (+-27), so it measures the center strip
+**Mounting it.** Ours is horizontal (landscape: about 69 deg across, all three middle strips), 3 cm left of the
+middle and 8 cm behind the front: `robot/start.sh` sets `PUPPER_PHONE_RIGHT_M=-0.03` and `PUPPER_PHONE_FORWARD_M=-0.08`
+(from the fisheye camera at the front, which every other distance on Pupper is measured from). Which way is down in
+the picture Record3D sends is found by itself (`orient`: of the four rotations, the one whose ground has the most
+points; re-checked every 50 frames), and anything behind Pupper's front is Pupper itself, never an obstacle. Upright
+(portrait) is fine too: it then sees about 55 deg across (+-27), so it measures the center strip
 all and the two diagonals' inner 40%; a diagonal it sees only partly counts together with the fisheye's (the
 nearer of the two), and alone (the fisheye's depth too old) it is closed. Sideways (landscape) it sees 69 deg
 across. Tilt it 10-25 deg down (it finds the ground itself; pointed at the floor, steeper than about 50 deg, it
