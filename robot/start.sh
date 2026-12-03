@@ -44,6 +44,8 @@ export PUPPER_NAV_LOG_DIR=${PUPPER_NAV_LOG_DIR:-$HOME/pupper-logs}
 # 2026-12-01 it read everything outdoors as 0.3-0.5 m away, and later wouldn't load ("Invalid HEF").
 # PUPPER_DEPTH_ON=hailo (or auto) tries it; HailoRT 4.N goes with Hailo's model zoo 2.(N-6): 4.20 -> 2.14.
 DEPTH_ON="--depth-on ${PUPPER_DEPTH_ON:-cpu}"
+# The CPU depth model's input and threads: PUPPER_DEPTH_SIZE (a multiple of 14) and PUPPER_DEPTH_THREADS. demo.sh
+# uses 168 and 2: on the loaded Pi (2026-12-03) 224 px on 4 threads took 2.8 s a frame, 168 on 2 took 0.8 s.
 HRT=$(hailortcli --version 2>/dev/null | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -1)
 if [ -n "$HRT" ] && [ "${PUPPER_DEPTH_ON:-cpu}" != "cpu" ]; then DEPTH_ON="$DEPTH_ON --fetch-hailo-depth-model 2.$(( $(echo $HRT | cut -d. -f2) - 6 )).0"; fi
 
@@ -76,7 +78,7 @@ curl -s -o /dev/null localhost:8000/health || { echo "robot server did not start
 pkill -f "[v]ision/eyes.py" 2>/dev/null
 GEMMA="--no-gemma"; [ "${PUPPER_EYES_GEMMA:-on}" != "off" ] && [ -s "$KEY_FILE" ] && GEMMA="--gemma-api-key-file $KEY_FILE"
 if [ "${PUPPER_EYES:-on}" = "on" ] && python3 -c "import onnxruntime, numpy, PIL" 2>/dev/null; then
-  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 10 --detect-hz 5 --surface-hz 2 --depth-size 224 $DEPTH_ON --fetch-depth-model --fetch-detector-model $SURFACE \
+  setsid nohup nice -n 10 python3 -u $REPO/vision/eyes.py $GEMMA --hz 10 --detect-hz 5 --surface-hz 2 --depth-size ${PUPPER_DEPTH_SIZE:-224} --threads ${PUPPER_DEPTH_THREADS:-4} $DEPTH_ON --fetch-depth-model --fetch-detector-model $SURFACE \
     > $LOG/eyes.log 2>&1 < /dev/null &
   for i in $(seq 1 20); do curl -s -o /dev/null localhost:8100/health && break; sleep 1; done
   curl -s -o /dev/null localhost:8100/health && echo "      eyes: detector + depth on the Pi (log $LOG/eyes.log)" \

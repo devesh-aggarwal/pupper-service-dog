@@ -16,6 +16,9 @@ export PUPPER_GPS=${PUPPER_GPS:-off}  # indoors: no GPS (it would grab /dev/ttyA
 # Indoors: no grass rule, so no segmenter. On the CPU it took every other depth slot, and on 2026-12-02 depth was
 # stale on 21 of 22 guide ticks ("nothing open enough for both of us").
 export PUPPER_GRASS=${PUPPER_GRASS:-off}
+# Depth fast enough to use: with everything running, 224 px on 4 threads took 2.8 s a frame (2026-12-03), always
+# older than the 2.5 s find trusts ("boxed in" in an open room); 168 px on 2 threads takes 0.8 s.
+export PUPPER_DEPTH_SIZE=${PUPPER_DEPTH_SIZE:-168} PUPPER_DEPTH_THREADS=${PUPPER_DEPTH_THREADS:-2}
 export PUPPER_RUN_DIR=$HOME/pupper-logs/run-$(date +%m%d-%H%M%S)
 export PUPPER_NAV_LOG_DIR=$PUPPER_RUN_DIR  # the frames and the decision lines go with the run
 mkdir -p "$PUPPER_RUN_DIR"

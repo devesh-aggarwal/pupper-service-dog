@@ -504,7 +504,7 @@ rate and time: `camera_hz`, `detect_hz`, `depth_hz`, `surface_hz`, and `frame_ms
 models (SC-Depth v3 and FastDepth, trained on NYU indoor scenes through a normal lens) give a nearly flat map on
 Pupper's 220-degree fisheye outdoors: FastDepth put the floor at the feet 1.35 m away and the horizon 1.57 m. The
 floor-base rule reads that as a wall in every direction (on 2026-12-01 Pupper walked 5% of the time with it). So
-`robot/start.sh` uses Depth Anything on the CPU (about 1 frame a second). `python3 vision/compare_depth.py frame.jpg ...`
+`robot/start.sh` uses Depth Anything on the CPU (about 1 frame a second). Its input and threads are `PUPPER_DEPTH_SIZE` (224) and `PUPPER_DEPTH_THREADS` (4); `robot/demo.sh` uses 168 and 2: with everything running, 224 px on 4 threads took 2.8 s a frame (always older than the 2.5 s `find` trusts) and 168 on 2 takes 0.8 s. Standing still, `find` also takes a late summary whose frame came after it stopped (`depth_while_still`), and with no depth at all it goes by what the detector names (`detector_ranges`). `python3 vision/compare_depth.py frame.jpg ...`
 compares the models on saved frames; fast, real depth needs a sensor that measures it (a LiDAR or
 time-of-flight sensor) or a fisheye-suited model compiled for the 8L. `PUPPER_DEPTH_ON=hailo robot/start.sh`
 tries it (fetching the HEF for the installed HailoRT: HailoRT 4.N goes with model zoo 2.(N-6)); check it first with
