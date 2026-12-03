@@ -21,6 +21,7 @@ import phone_depth as pd  # noqa: E402
 
 PASS = FAIL = 0
 W, H, F = 256, 192, 200.0  # the LiDAR map's size and focal length (about +-33 deg across)
+PW, PH, PF = 192, 256, 185.0  # the phone upright (portrait), as measured on Pupper: 55 deg across, 69 up-down
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -29,11 +30,12 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"  {'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
 
 
-def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False):
+def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False, size=None):
     """A depth map (z, metres) for a camera `height` up, tilted down `tilt_deg`. walls: (distance ahead, from across,
     to across, top height) boxes standing on the ground; drop: (distance ahead, how far down) a curb down."""
-    v, u = np.mgrid[0:H, 0:W]
-    d = np.stack([(u - W / 2 + 0.5) / F, (v - H / 2 + 0.5) / F, np.ones((H, W))], axis=-1)
+    W_, H_, F_ = size or (W, H, F)
+    v, u = np.mgrid[0:H_, 0:W_]
+    d = np.stack([(u - W_ / 2 + 0.5) / F_, (v - H_ / 2 + 0.5) / F_, np.ones((H_, W_))], axis=-1)
     t = math.radians(tilt_deg)
     up = np.array([0.0, -math.cos(t), -math.sin(t)])
     fwd = np.array([0.0, 0.0, 1.0]) - up[2] * up
@@ -41,7 +43,7 @@ def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False):
     right = np.cross(up, fwd)
     right = right if right[0] > 0 else -right
     du, df, dr = d @ up, d @ fwd, d @ right
-    z = np.full((H, W), np.inf)
+    z = np.full((H_, W_), np.inf)
     with np.errstate(divide="ignore", invalid="ignore"):
         tg = np.where(du < 0, -height / du, np.inf)  # the ground
         if drop is not None:
@@ -60,6 +62,12 @@ def scene(height=0.30, tilt_deg=15.0, walls=(), drop=None, empty=False):
     if empty:
         depth[:] = 0.0
     return depth
+
+
+def vision_cover_alone() -> float:
+    import vision
+
+    return vision.PHONE_COVER_ALONE
 
 
 def run(**kw):
@@ -120,6 +128,79 @@ def main() -> int:
     check("no returns at all (covered lens, the sun): no ground, no strips (it can't tell what is up)",
           r["ground"] is None and r["strips"] == {}, str(r))
 
+    r = run(tilt_deg=75.0)
+    check("pointed nearly straight down at the floor (held in a hand, 75 deg): no ground ahead (never a wall-like plane)",
+          r["ground"] is None, str(r["ground"]))
+    r = run(walls=[(1.5, -3, 3, 1.9)], tilt_deg=0.0)  # (level, 30 cm up, it sees the floor from 0.63 m)
+    check("level, a wall 1.5 m off filling most of the view: the wall isn't taken for the ground (the floor is)",
+          r["ground"] is not None and r["ground"]["tilt_deg"] < 10 and abs(r["strips"]["center"]["closest_m"] - 1.5) < 0.12,
+          str(r))
+
+    # ---- mounted sideways: Record3D may send the picture turned. It finds which way is down by itself.
+    base = scene(walls=[(1.2, -3, 3, 1.0)])
+    for k, label in ((1, "turned 90 deg"), (3, "turned 270 deg"), (2, "upside down")):
+        pd.ORIENT.update(deg=None, frames=0)
+        img = np.rot90(base, k)
+        h2, w2 = img.shape  # the lens centre moves with the picture (square pixels: f stays)
+        r = pd.strips(img, F, F, w2 / 2, h2 / 2)
+        g = r["ground"] or {}
+        check(f"the picture {label}: the ground found the right way up, the wall still 1.2 m ahead, all three strips",
+              g.get("tilt_deg") is not None and abs(g["tilt_deg"] - 15) < 2 and set(r["strips"]) == {"center-left", "center", "center-right"}
+              and abs(r["strips"]["center"]["closest_m"] - 1.2) < 0.12, f"{g} {r['strips']}")
+    pd.ORIENT.update(deg=None, frames=0)
+
+    # ---- 70% of the view blocked by Pupper's own body (the mount, as on the robot): it learns the mask and uses the rest
+    view = scene(walls=[(1.3, -3, 3, 1.0)])
+    blocked_view = view.copy()
+    blocked_view[:, : int(W * 0.7)] = 0.06  # the left 70% of the picture: Pupper's body, 6 cm off
+    body = pd.BodyMask()
+    for _ in range(25):
+        m = body.update(blocked_view)
+    pd.ORIENT.update(deg=None, frames=0)
+    r = pd.strips(blocked_view, F, F, W / 2, H / 2, mask=m)
+    s = r["strips"]
+    check("70% of the view blocked: the mask learns it (about 70% of the pixels)", 0.65 <= m.mean() <= 0.75, f"{m.mean():.2f}")
+    check("... the ground is still found in what is left", r["ground"] is not None, str(r["ground"]))
+    check("... and the wall 1.3 m ahead is read where it can see (the right side)",
+          any(abs(x["closest_m"] - 1.3) < 0.15 for x in s.values()), str(s))
+    check("... and the blocked side isn't reported as seen (center-left: not posted, or only a little of it)",
+          s.get("center-left", {}).get("cover", 0.0) < vision_cover_alone(), str({n: x["cover"] for n, x in s.items()}))
+    plain = pd.strips(view, F, F, W / 2, H / 2)
+    check("... (without the body in the way: the center fully, the diagonals enough to count alone)",
+          plain["strips"]["center"]["cover"] == 1.0 and all(x["cover"] >= vision_cover_alone() for x in plain["strips"].values()),
+          str({n: x["cover"] for n, x in plain["strips"].items()}))
+
+    # ---- a real frame from the robot (2026-12-02): the phone upright on its mount, the bottom ~60% of the view
+    # Pupper's own body (5 cm off, the LiDAR reads it about 0.45 m with low confidence; its top edge 0.6 m, medium)
+    fx = np.load(HERE / "fixtures" / "phone_live_2026-12-02.npz")
+    body = pd.BodyMask(0.6)
+    for dd in fx["depths"]:
+        m = body.update(dd.astype(np.float32), fx["conf"])
+    pd.ORIENT.update(deg=None, frames=0)
+    r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m)
+    check("real frame, body in the bottom of the view: the ground found in the top part (about 0.33 m down, 31 deg)",
+          r["ground"] is not None and abs(r["ground"]["height_m"] - 0.33) < 0.05 and abs(r["ground"]["tilt_deg"] - 31) < 5,
+          str(r["ground"]))
+    check("... and Pupper's own body isn't an obstacle (nothing nearer than 1 m; the body read 0.45-0.6 m)",
+          r["strips"] and all(x["closest_m"] >= 1.0 for x in r["strips"].values()), str(r["strips"]))
+
+    # ---- the phone upright (portrait: 55 deg across), and mounted off Pupper's middle
+    r = pd.strips(scene(height=0.26, tilt_deg=20.0, size=(PW, PH, PF)), PF, PF, PW / 2, PH / 2)
+    s = r["strips"]
+    lim = vision_cover_alone()
+    check("upright: the center strip fully, the diagonals only partly (at 0.8-2 m), each with how much it saw, under"
+          " what counts alone", s["center"]["cover"] == 1.0 and 0.3 <= s["center-left"]["cover"] < lim
+          and 0.3 <= s["center-right"]["cover"] < lim, str({n: x["cover"] for n, x in s.items()}))
+    r = pd.strips(scene(walls=[(1.0, 0.05, 0.25, 0.5)]), F, F, W / 2, H / 2, mount=(0.0, 0.0, 0.0))
+    seen_mid = r["strips"]["center"]["closest_m"]
+    r = pd.strips(scene(walls=[(1.0, 0.05, 0.25, 0.5)]), F, F, W / 2, H / 2, mount=(-0.12, 0.10, 0.0))
+    check("mounted 12 cm left of the middle and 10 cm ahead: a box 1 m ahead of the phone is 1.1 m ahead of Pupper",
+          abs(r["strips"]["center"]["closest_m"] - (seen_mid + 0.10)) < 0.04, f"{seen_mid} -> {r['strips']['center']}")
+    r = pd.strips(scene(walls=[(1.5, -0.2, 0.2, 0.6)]), F, F, W / 2, H / 2, mount=(0.0, 0.0, 30.0))
+    check("pointing 30 deg right: a box straight ahead of the phone is in Pupper's center-right strip",
+          abs(r["strips"]["center-right"]["closest_m"] - 1.5) < 0.2 and r["strips"].get("center", {}).get("closest_m", 9) >= 4.9,
+          str(r["strips"]))
+
     # ---- the merge (lab/vision.py): each strip takes the nearer; a drop is in the way; unknown is closed
     import vision
 
@@ -147,6 +228,15 @@ def main() -> int:
           f"{vision.freespace_age():.2f}")
     ages = vision.strip_ages()
     check("... each strip has its own age (the closed ones the oldest)", ages["center"] < 0.5 and ages["left"] > 5, str(ages))
+    vision.update_phone([{"name": "center", "closest_m": 3.0, "drop_m": None, "cover": 1.0},
+                         {"name": "center-left", "closest_m": 4.0, "drop_m": None, "cover": 0.42}], frame_age_s=0.05)
+    m = {s["name"]: s for s in (vision.fresh_freespace() or [])}
+    check("upright phone alone (fisheye stale): a diagonal it sees only 42% of is closed (the rest might hold anything)",
+          m["center"]["closest_m"] == 3.0 and m["center-left"]["closest_m"] == 0.0, str(m))
+    fish({"center-left": 1.5})
+    m = {s["name"]: s for s in vision.fresh_freespace()}
+    check("... but with the fisheye's too, the nearer of the two counts", abs(m["center-left"]["closest_m"] - 1.5) < 1e-6, str(m))
+    vision.FREESPACE["time"] = time.time() - 10  # the fisheye stale again
     vision.PHONE["time"] = time.time() - 5  # the phone stopped too
     check("both stale: no depth at all (navigation won't step)", vision.fresh_freespace() is None)
     fish({})
