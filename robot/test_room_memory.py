@@ -175,7 +175,8 @@ async def look_tests() -> None:
     res = await tb.call(rig, "take_me_to", what="my cup")
     _, d_end = room.bearing_to("cup")
     check("take_me_to: accepted, says where it saw it and that it will beep", res.ok and "beep" in res.message, res.message)
-    check("... and ends at the cup (find's walk-up, within 0.8 m), beeping there", d_end < 0.8 and blind.beaconing(),
+    check("... and ends at the cup (find's walk-up, within 0.8 m), beeping once there", d_end < 0.8
+          and any("beeped once" in o for o in rig.outcomes()),
           f"{d_end:.2f} m; beeping {blind.beaconing()}; {rig.outcomes()[-3:]}")
     check("... never close to a wall", room.min_wall > 0.15, f"{room.min_wall:.2f} m")
     blind.stop_beacon()
