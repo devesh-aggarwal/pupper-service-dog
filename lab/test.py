@@ -13,6 +13,8 @@
     python3 lab/test.py eyes       # the eyes service's loops (vision/eyes.py; needs numpy and Pillow)
     python3 lab/test.py kiosk      # the kiosk's network watch (robot/netwatch.py)
     python3 lab/test.py phone      # the iPhone LiDAR driver and its merge (vision/phone_depth.py; needs numpy)
+    python3 lab/test.py memory     # room memory: look around, where is, take me to (lab/room_memory.py)
+    python3 lab/test.py indoor     # indoor routes: teach the way, then through a door to it (lab/indoor_nav.py)
 
 The lab's tests are in robot/test_tools.py, deaf mode's in robot/test_deaf_mode.py, blind mode's in
 robot/test_blind_mode.py, collapse watch's in robot/test_collapse.py.
@@ -48,6 +50,10 @@ if args == ["kiosk"]:
     sys.exit(run("test_kiosk.py"))
 if args == ["phone"]:
     sys.exit(run("test_phone.py"))
+if args[:1] == ["memory"]:
+    sys.exit(run("test_room_memory.py", *args[1:]))
+if args[:1] == ["indoor"]:
+    sys.exit(run("test_indoor_nav.py", *args[1:]))
 if args:
     sys.exit(run("test_tools.py", *args))
 lab = run("test_tools.py")
@@ -69,4 +75,8 @@ print("=" * 60)
 kiosk = run("test_kiosk.py")
 print("=" * 60)
 phone = run("test_phone.py")
-sys.exit(lab or deaf or blind or collapse or navigation or guiding or attention or eyes or kiosk or phone)
+print("=" * 60)
+memory = run("test_room_memory.py")
+print("=" * 60)
+indoor = run("test_indoor_nav.py")
+sys.exit(lab or deaf or blind or collapse or navigation or guiding or attention or eyes or kiosk or phone or memory or indoor)

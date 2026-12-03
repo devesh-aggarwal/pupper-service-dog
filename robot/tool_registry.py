@@ -68,6 +68,8 @@ LAB_MODULES = [
     "navigation",  # navigation's senses and maps: GPS, the IMU's compass, Google's walking routes (no tools)
     "nav_agent",  # "take me to Green Library": an agent plans and replans; a local planner walks; safety rules below
     "guide_mode",  # "take me to the chair": lead a person holding the handle to a thing in the room
+    "room_memory",  # "look around", "where are my keys?", "take me to my backpack": what Pupper saw, and where
+    "indoor_nav",  # "walk me to the bathroom": a route taught once, through rooms, hallways and doors
 ]
 
 

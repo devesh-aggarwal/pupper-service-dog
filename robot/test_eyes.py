@@ -58,9 +58,11 @@ class FakeRobot:
         return self.image
 
     def status(self, source: str) -> dict:
-        return {"attention": self.attention, "others_posting": self.others, "phone_live": self.phone_live}
+        return {"attention": self.attention, "others_posting": self.others, "phone_live": self.phone_live,
+                "following": self.following}
 
     phone_live = False
+    following = False
     surface_posts: list = []
 
     def post_surface(self, strips, frame_age_s=0.0) -> None:
@@ -96,6 +98,26 @@ class FakeDetector:
         if self.fail:
             raise RuntimeError("detector down")
         return [{"label": "person", "score": 0.9, "box": [0.4, 0.3, 0.2, 0.5]}]
+
+
+class FakeHailo(FakeDetector):
+    """The Hailo detector as share_hailo sees it: close() lets go of the chip, reopen() takes it back."""
+    shares_hailo = True
+
+    def __init__(self, log: list, fail_reopen: int = 0) -> None:
+        super().__init__()
+        self.log, self.fail_reopen = log, fail_reopen
+
+    def close(self) -> None:
+        self.log.append("close")
+
+    def reopen(self) -> "FakeHailo":
+        if self.fail_reopen:
+            self.fail_reopen -= 1
+            self.log.append("reopen failed")
+            raise RuntimeError("chip busy")
+        self.log.append("reopen")
+        return FakeHailo(self.log)
 
 
 class FakeDepth:
@@ -237,6 +259,16 @@ def main() -> int:
     first = min((t for t, _, _ in robot.freespace), default=None)
     check("the phone stopping: the depth model is back within a moment", first is not None and len(robot.freespace) >= 4,
           f"{len(robot.freespace)} depth posts")
+    # ---- 2c. /inventory (room memory's look_around): Gemma's list, cleaned; a bad answer is nothing, not a crash
+    g = eyes.Gemma("test-key")
+    g.ask = lambda *a, **k: ('{"objects": [{"name": "Car  Keys", "x": 250, "bottom": 800, "on": "on the  desk"},'
+                             ' {"name": "", "x": 1}, {"x": 500}, {"name": "glasses", "x": 900}]}')
+    inv = g.inventory(b"")
+    check("inventory: each thing's name (cleaned), a box where its base is, and what it is on",
+          [i["name"] for i in inv] == ["car keys", "glasses"] and abs(inv[0]["box"][1] + inv[0]["box"][3] - 0.8) < 1e-6
+          and inv[0]["on"] == "on the desk" and inv[0]["bottom_known"] and not inv[1]["bottom_known"], str(inv))
+    g.ask = lambda *a, **k: "not json"
+    check("... a reply that isn't JSON: nothing (no crash)", g.inventory(b"") == [])
     from PIL import Image
 
     img = Image.new("RGB", (56, 56), (120, 120, 120))
@@ -326,6 +358,38 @@ def main() -> int:
     f = e.newest()
     check("Gemma with nothing wanted: no request and no JPEG encoded (it used to make one five times a second)",
           gemma.calls == 0 and f is not None and f.disc_jpeg is None and e.stats["gemma_ms"] == 0.0)
+
+    # ---- 5. follow mode: the Hailo detector lets the person follower have the chip
+    robot, chip = FakeRobot(), []
+    robot.following = True
+    e = make(robot, depth=FakeDepth(ms=10), detector=FakeHailo(chip))
+    threading.Timer(0.6, lambda: setattr(robot, "following", False)).start()
+    run(e, 0.5)
+    check("follow mode on: the Hailo detector closes (lets go of the chip) and posts nothing; depth keeps posting",
+          chip == ["close"] and e.detector is None and not robot.detections and len(robot.freespace) >= 2,
+          f"{chip}, {len(robot.detections)} detections, {len(robot.freespace)} depth posts")
+    e.stop.clear()
+    run(e, 0.8)
+    check("follow mode over: the detector takes the chip back and posts again",
+          chip == ["close", "reopen"] and e.detector is not None and len(robot.detections) >= 3,
+          f"{chip}, {len(robot.detections)} detections")
+    robot, chip = FakeRobot(), []
+    e = make(robot, detector=FakeHailo(chip, fail_reopen=1))
+    e.share_hailo(True)
+    e.share_hailo(False)
+    e.share_hailo(False)  # within REOPEN_S of the failure: no second try yet
+    first = list(chip)
+    e.reopen_at = 0.0
+    e.share_hailo(False)
+    check("a failed reopen waits REOPEN_S, then tries again", first == ["close", "reopen failed"]
+          and chip[-1] == "reopen" and e.detector is not None, f"{chip}")
+    robot = FakeRobot()
+    robot.following = True
+    cpu = FakeDetector()
+    e = make(robot, detector=cpu)
+    run(e, 0.5)
+    check("follow mode with a CPU detector: it keeps running (it doesn't use the chip)",
+          e.detector is cpu and len(robot.detections) >= 3, f"{len(robot.detections)} detections")
 
     print(f"\n{tt.PASS} passed, {tt.FAIL} failed")
     return 1 if tt.FAIL else 0
