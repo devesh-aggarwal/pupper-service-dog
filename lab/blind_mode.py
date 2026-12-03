@@ -616,7 +616,7 @@ def choose_direction(ranges: dict[str, float], pose: DeadReckoning, chooser: ran
 
 def thing_name(what: str) -> str:
     name = " ".join(what.split()).lower().strip(".!?")
-    for lead in ("the ", "a ", "an ", "my ", "some "):
+    for lead in ("the ", "a ", "an ", "my ", "your ", "his ", "her ", "their ", "our ", "some "):
         if name.startswith(lead):
             name = name[len(lead):]
     return name
@@ -760,8 +760,8 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
 
     intro = (f"Finding the {name}: I look, then turn a full circle in {SWEEP_STEP_DEG:.0f}-degree steps looking after each,"
              f" then roam: the most open direction that leads somewhere new, up to {LEG_M:g} m at a time, for up to"
-             f" {max_s:.0f} s in all. Anything in the way stops a leg. When I find it I walk up to it and beep there,"
-             " so you can walk to the sound. You will be told the result." + cannot)
+             f" {max_s:.0f} s in all. Anything in the way stops a leg. When I find it I walk up to it (around things in the way) and beep once there,"
+             " and stop right in front of it. You will be told the result." + cannot)
     return with_note(f"{note} {intro}", await robot.queue(f"find {name}", job, max_s, then=then))
 
 

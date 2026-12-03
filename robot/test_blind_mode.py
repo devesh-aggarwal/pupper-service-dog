@@ -730,6 +730,8 @@ async def find_tests() -> None:
     check("... ending in locomotion with nothing wanted", rig.robot.controllers[LOCOMOTION_CONTROLLER] == "active"
           and blind.EXPLORING["name"] == "" and blind.WANTED["name"] == "")
 
+    check("'your bag', 'their keys': the thing is 'bag', 'keys' (Gemini passed 'your bag' on the robot)",
+          blind.thing_name("your bag") == "bag" and blind.thing_name("Their keys.") == "keys")
     reset()
     depth()
     room = Room(rig, 6.0, 5.0, 1.0, 2.5, 0.0, {"chair": (3.4, 2.5)}, blocks=[(2.1, 2.5, 0.3)])  # a box between
