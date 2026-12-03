@@ -603,7 +603,17 @@ class Detector:
 
 # ---- the same 80 classes on the Hailo-8 accelerator (PCIe, on this Pupper): YOLOv8s, ~12 ms a frame
 # against ~210 ms for EfficientDet on the Pi's CPU. The HEF comes with the Raspberry Pi's hailo-all package.
-DEFAULT_HAILO_HEF = Path("/usr/share/hailo-models/yolov8s_h8.hef")
+DEFAULT_HAILO_HEF = Path("/usr/share/hailo-models/yolov8s_h8.hef")  # the Hailo-8's; a Hailo-8L needs its own build
+HAILO_8L_HEF = Path("/usr/share/hailo-models/yolov8s_h8l.hef")  # (the Pi's hailo-models package has both)
+
+
+def detector_hef(hef: Path) -> Path:
+    """The detector's compiled model for the chip that is fitted: a Hailo-8 build is "Invalid HEF" on a Hailo-8L
+    (Pupper's chip was swapped to an 8L on 2026-12-02, and the detector fell back to the CPU). A model asked for
+    by name (--hailo-hef) is kept as it is."""
+    if hef == DEFAULT_HAILO_HEF and HAILO_8L_HEF.exists() and hailo_arch() == "hailo8l":
+        return HAILO_8L_HEF
+    return hef
 # YOLOv8's COCO class order (as the robot stack's hailo/config/coco.txt), in the names EfficientDet uses.
 YOLO_COCO = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light", "fire hydrant",
@@ -695,8 +705,9 @@ def make_detector(choice: str, model: Path, hef: Path):
     the CPU ('auto' or 'cpu'). None when neither works, with the reason in the log."""
     if choice in ("auto", "hailo"):
         try:
+            hef = detector_hef(Path(hef))
             d = HailoDetector(hef)
-            log.info("COCO detector: YOLOv8s on the Hailo-8 (%s)", Path(hef).name)
+            log.info("COCO detector: YOLOv8s on the Hailo (%s)", Path(hef).name)
             return d
         except Exception as e:
             log.warning("Hailo detector unavailable (%s)%s", e, "; trying the CPU one" if choice == "auto" else "")
