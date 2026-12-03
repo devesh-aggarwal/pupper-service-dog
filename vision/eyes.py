@@ -14,7 +14,8 @@ service is posting. Three loops, each on its own thread, so the slow depth model
 detector (``Eyes``):
 
   1. fetches the raw fisheye frame from the robot server (GET /camera/raw: the lens model is measured on it)
-     and crops it to the lens disc, once per frame, ``--detect-hz`` times a second (default 5),
+     and undistorts it once per frame, as the server does for Gemini (``undistort``: Lab 5's flat view, the
+     middle 180 x 180 degrees; no model sees the fisheye itself), ``--detect-hz`` times a second (default 5),
   2. runs a monocular depth model on the newest frame, at most ``--hz`` times a second, and posts a
      free-space summary to POST /vision/freespace: for five vertical strips of the lower half of the
      frame, how close the nearest surface is. lab/vision.py turns that into "blocked" and stops
@@ -77,6 +78,8 @@ log = logging.getLogger("eyes")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "lab"))
 import fisheye_geom  # noqa: E402  Lab 5's calibrated lens: pixel -> latitude/longitude, the row of a base
+sys.path.append(str(HERE.parent / "robot"))
+import fisheye_converter  # noqa: E402  the robot server's undistortion (needs opencv), so every model sees what Gemini sees
 
 DEFAULT_DEPTH_MODEL = HERE / "models" / "depth_anything_v2_small.onnx"
 # Depth Anything V2 Small, exported to ONNX by the onnx-community project (relative depth, ~99 MB fp32;
@@ -90,7 +93,7 @@ DETECT_PX = 320  # the detector runs on a copy this big: 280 -> 210 ms on the lo
 STRIPS = ["left", "center-left", "center", "center-right", "right"]
 STRIP_EDGES_DEG = [-45.0, -15.0, 15.0, 45.0]  # the strips' borders, as bearings: centre = within 15 degrees of straight on
 OUTER_DEG = 80.0  # the left and right strips stop here: the disc's rim shows the robot's own legs and body
-HFOV_DEG = 180.0  # Pupper's fisheye: bearing is about proportional to the distance from the centre column
+HFOV_DEG = 180.0  # the undistorted view's square (undistort): bearing is linear in the column
 LOWER_BAND = 0.5  # the lower half of the frame is where the floor and low obstacles are
 PINK_RATIO = 1.2  # a frame whose red mean is this much above its green mean gets the software white balance
 BLUE_RATIO = 1.25  # ... or whose blue mean is this much above it (the lens fitted on 2026-12-02 left blue at 2-3x green)
@@ -149,20 +152,49 @@ def white_balance(image, circle: tuple[float, float, float] | None = None):
     return Image.fromarray(np.clip(arr * gains, 0, 255).astype(np.uint8))
 
 
-def crop_to_circle(image, circle: tuple[float, float, float]):
-    """The square around the image circle, so that left to right is -90 to +90 degrees."""
-    cx, cy, r = circle
-    w, h = image.size
-    side = 2 * r * w
-    x0, y0 = cx * w - side / 2, cy * h - side / 2
-    return image.crop((int(round(x0)), int(round(y0)), int(round(x0 + side)), int(round(y0 + side)))), (x0, y0, side)
+# ============================================================ the undistorted view every model sees
+# The server's undistortion (robot/server.py undistort_jpeg, Lab 5's): the equirectangular view Gemini is sent,
+# 700 x 572 px for 220 x 180 degrees, where every row is an elevation and every column a bearing, all across. The
+# models see its middle 180 x 180 degrees, a square, so the strips and the floor rule below read it exactly. On the
+# fisheye itself a row is an elevation only in the middle: off to the sides the rows bend, and a table 60 degrees to
+# the left read 0.5 m away (2026-12-02).
+SQUARE_X0 = int(round((fisheye_geom.IMAGE_WIDTH - 1) * (0.5 - 90.0 / fisheye_geom.H_FOV_DEG)))  # 64: 90 degrees left
 
 
-def box_to_frame(box: list[float], geom: tuple[float, float, float], size: tuple[int, int]) -> list[float]:
-    """A box in crop fractions -> full-frame fractions (the robot and the detector use the full frame)."""
-    x0, y0, side = geom
-    w, h = size
-    return [round((box[0] * side + x0) / w, 3), round((box[1] * side + y0) / h, 3), round(box[2] * side / w, 3), round(box[3] * side / h, 3)]
+def lens_for(size: tuple[int, int]):
+    """Lab 5's calibrated lens (robot/camera_params.yaml; the same numbers as lab/fisheye_geom.py) for a frame this big."""
+    sx, sy = size[0] / fisheye_geom.FRAME_W, size[1] / fisheye_geom.FRAME_H
+    return fisheye_converter.DoubleSphereModel(cx=fisheye_geom.CX * sx, cy=fisheye_geom.CY * sy, fx=fisheye_geom.FX * sx,
+                                               fy=fisheye_geom.FY * sy, xi=fisheye_geom.XI, alpha=fisheye_geom.ALPHA,
+                                               width=size[0], height=size[1])
+
+
+def undistort(image):
+    """A raw fisheye frame -> (the middle 180 x 180 degrees of Lab 5's undistorted view, as a PIL image; the lens)."""
+    from PIL import Image
+
+    lens = lens_for(image.size)
+    view = fisheye_converter.fisheye_to_equirectangular(np.asarray(image.convert("RGB")), lens, fisheye_geom.IMAGE_WIDTH,
+                                                        fisheye_geom.IMAGE_HEIGHT, fisheye_geom.H_FOV_DEG)
+    return Image.fromarray(view[:, SQUARE_X0:SQUARE_X0 + fisheye_geom.IMAGE_HEIGHT]), lens
+
+
+def box_to_frame(box: list[float], lens, size: tuple[int, int]) -> list[float]:
+    """A box in the view's fractions -> the raw frame's (the robot's lens code, lab/fisheye_geom.py, reads those),
+    through the lens: its centre lands on the box's centre (its bearing) and its bottom edge's centre on the box's
+    bottom row (Lab 5's distance sensor), both exactly; its width is the outline's."""
+    x, y, w, h = box
+    t = np.linspace(0.0, 1.0, 9)
+    s = np.linspace(-40.0, 40.0, 161) / 180.0  # along the bottom row, around the centre's bearing
+    xs = np.concatenate([x + w * t, x + w * t, np.full(9, x), np.full(9, x + w), [x + w / 2], x + w / 2 + s])
+    ys = np.concatenate([np.full(9, y), np.full(9, y + h), y + h * t, y + h * t, [y + h / 2], np.full(161, y + h)])
+    lon, lat = np.radians((xs - 0.5) * 180.0), np.radians((ys - 0.5) * 180.0)
+    u, v, _ = lens.project(np.cos(lat) * np.sin(lon), np.sin(lat), np.cos(lat) * np.cos(lon))
+    u, v = u / size[0], v / size[1]
+    uc, vc = float(u[36]), float(v[36])
+    vb = float(v[37:][np.argmin(np.abs(u[37:] - uc))])  # the bottom row, straight below the centre in the raw frame
+    bw, top = float(u[:36].max() - u[:36].min()), 2 * vc - vb
+    return [round(uc - bw / 2, 3), round(top, 3), round(bw, 3), round(vb - top, 3)]
 
 
 def circle_mask(n: int) -> np.ndarray:
@@ -228,7 +260,7 @@ def nearest_surface_deg(rows: np.ndarray, offset: float = 0.0) -> float | None:
         base_row = bottom - 1
     if base_row is None:
         return None
-    return (base_row / n - 0.5) * 180.0  # equidistant fisheye: elevation is linear in the row
+    return (base_row / n - 0.5) * 180.0  # the undistorted view: the row is the elevation, in every column
 
 
 def row_percentile(col: np.ndarray, pct: float, min_valid: int) -> np.ndarray:
@@ -245,12 +277,11 @@ def row_percentile(col: np.ndarray, pct: float, min_valid: int) -> np.ndarray:
 
 def freespace_from_closeness(closeness: np.ndarray, metric_depth: np.ndarray | None = None,
                              hfov_deg: float = HFOV_DEG, mask: np.ndarray | None = None,
-                             cam_height_m: float = CAM_HEIGHT_STANDING_M,
-                             geom: tuple[float, float, float] | None = None, size: tuple[int, int] | None = None) -> list[dict]:
-    """Summarize a closeness map (bigger = closer; any scale) of the disc crop into the five strips:
-    for each, base_deg (the elevation of the nearest vertical surface's base, or None: floor only)
-    and closest_m (its distance for a camera cam_height_m above the floor). ``mask``: which pixels
-    are real (inside the fisheye's disc). A metric depth map, when there is one, is not needed."""
+                             cam_height_m: float = CAM_HEIGHT_STANDING_M) -> list[dict]:
+    """Summarize a closeness map (bigger = closer; any scale) of the undistorted view (undistort) into the five
+    strips: for each, base_deg (the elevation of the nearest vertical surface's base, or None: floor only), its
+    Lab 5 row (nearness) and closest_m (its distance along the floor). ``mask``: which pixels are real (None: all).
+    A metric depth map, when there is one, is not needed."""
     h, w = closeness.shape
     valid = np.ones_like(closeness, dtype=bool) if mask is None else mask
     cl = np.where(valid, closeness, np.nan)
@@ -262,20 +293,13 @@ def freespace_from_closeness(closeness: np.ndarray, metric_depth: np.ndarray | N
         rows = row_percentile(col, ROW_PERCENTILE, max(3, (x1 - x0) // 4))  # one number per row: its nearer things
         deg = nearest_surface_deg(rows, offset) if np.sum(~np.isnan(rows)) >= 8 else None
         st = {"name": name, "base_deg": None if deg is None else round(deg, 1), "closest_m": None, "nearness": None}
-        if deg is not None and deg > 0.5:
-            st["closest_m"] = round(min(9.99, cam_height_m / np.tan(np.radians(deg))), 2)
-        if deg is not None and geom is not None and size is not None:
-            # Lab 5's distance sensor: the base's row in the undistorted image, through the calibrated lens.
-            # The base row in the crop -> the raw frame pixel at the strip's centre column -> its latitude.
-            x0c, y0c, side = geom
-            u = (x0c + (x0 + x1) / 2.0 / w * side) / size[0]
-            v = (y0c + (deg / 180.0 + 0.5) * side) / size[1]
-            n = fisheye_geom.nearness(u, v, size[0], size[1])
-            st["nearness"] = None if n is None else round(n, 3)
-            if n is not None:  # metres from that row and the camera's measured horizon: the crop's middle row is
-                # not the horizon (find_circle's disc sits tens of pixels off it, more under ceiling lights)
-                up = fisheye_geom.CAM_HEIGHT_M if cam_height_m >= CAM_HEIGHT_STANDING_M else cam_height_m  # standing: as measured
-                st["closest_m"] = round(min(9.99, fisheye_geom.floor_m(n, up)), 2)
+        if deg is not None:
+            # Lab 5's distance sensor: the view's rows are Lab 5's rows (both span the 180 degrees, top to bottom)
+            n = deg / 180.0 + 0.5
+            st["nearness"] = round(n, 3)
+            # metres from that row and the camera's measured horizon (the view's middle row is not the horizon)
+            up = fisheye_geom.CAM_HEIGHT_M if cam_height_m >= CAM_HEIGHT_STANDING_M else cam_height_m  # standing: as measured
+            st["closest_m"] = round(min(9.99, fisheye_geom.floor_m(n, up)), 2)
         out.append(st)
     return out
 
@@ -768,9 +792,10 @@ def fetch_detector_model(path: Path = DEFAULT_DETECTOR_MODEL, url: str = DETECTO
 
 
 # ============================================================ Gemma (through Google's API)
-FRAME = ("This is one frame from a small robot dog's fisheye camera, about 20 cm above the floor, looking "
-         "forward: a circular 180-degree view, so straight lines curve, the floor right in front of the robot is "
-         "at the bottom of the circle, and things at the left and right edges are beside the robot, not ahead.")
+FRAME = ("This is one frame from a small robot dog's camera, about 15 cm above the floor, looking forward, "
+         "undistorted to a 180-degree panorama: the left edge is 90 degrees to the robot's left, the right edge 90 "
+         "degrees to its right, the floor right in front of the robot is at the bottom, and things at the left and "
+         "right edges are beside the robot, not ahead.")
 
 
 class Gemma:
@@ -1000,18 +1025,18 @@ SURFACE_INLINE_EVERY = 2  # with depth on the CPU: the segmenter runs after ever
 
 @dataclass
 class Frame:
-    """One camera frame, fetched and cropped once: every model and every question reads this."""
+    """One camera frame, fetched and undistorted once: every model and every question reads this."""
     seq: int
     jpeg: bytes  # as the camera sent it
-    crop: object  # PIL image: the white-balanced disc crop
-    geom: tuple[float, float, float]  # the crop's place in the frame (box_to_frame)
+    crop: object  # PIL image: the white-balanced undistorted view (undistort)
+    geom: object  # the lens, for this frame's size (box_to_frame)
     size: tuple[int, int]  # the full frame's size
     taken: float  # time.time() when it was fetched: every box's and strip's age counts from here
-    disc_jpeg: bytes | None = None  # the crop as a JPEG, made the first time Gemma needs it
+    disc_jpeg: bytes | None = None  # the view as a JPEG, made the first time Gemma needs it
 
 
 def disc_jpeg(f: Frame) -> bytes:
-    """The frame's disc crop as a JPEG (what Gemma is shown), encoded once per frame."""
+    """The frame's undistorted view as a JPEG (what Gemma is shown), encoded once per frame."""
     if f.disc_jpeg is None:
         buf = io.BytesIO()
         f.crop.save(buf, "JPEG", quality=85)
@@ -1072,9 +1097,7 @@ class Eyes:
         self.stop = threading.Event()  # ends every loop (the desk tests)
         self.wanted: str | None = None
         self.summary: list[dict] = []
-        self.circle: tuple[float, float, float] = (0.5, 0.5, 0.5)  # the fisheye's disc, found from the frames
-        self.mask = circle_mask(depth.size if depth else DEPTH_INPUT)  # the segmenter's (scaled to its size)
-        self.masks: dict[tuple[int, int], np.ndarray] = {}  # the depth map's, by its shape
+        self.circle: tuple[float, float, float] = (0.5, 0.5, 0.5)  # the fisheye's disc (white balance, vision.in_lens)
         self.cam_height_m = CAM_HEIGHT_STANDING_M  # the robot says which (standing or lying) with each reply
         self.surface_last: tuple[float, dict] | None = None  # (frame taken, strips) of the segmenter's last answer
         self.rates = {"camera": Rate(), "detect": Rate(), "depth": Rate(), "surface": Rate()}
@@ -1084,7 +1107,7 @@ class Eyes:
         return {**self.stats, **{f"{k}_hz": round(r.hz, 2) for k, r in self.rates.items()}}
 
     def crop(self, jpeg: bytes):
-        """A frame cropped to its disc: (PIL image, crop geometry, full size). The camera loop calls this once
+        """A frame undistorted: (PIL image of the view, the lens, full size). The camera loop calls this once
         per frame; everything else reads its Frame."""
         from PIL import Image
 
@@ -1095,8 +1118,8 @@ class Eyes:
             self.circle = find_circle(im)
         if self.wb:
             im = white_balance(im, self.circle)
-        crop, geom = crop_to_circle(im, self.circle)
-        return crop, geom, im.size
+        view, lens = undistort(im)
+        return view, lens, im.size
 
     def newest(self) -> Frame | None:
         with self.lock:
@@ -1195,13 +1218,8 @@ class Eyes:
     def depth_frame(self, f: Frame) -> None:
         try:
             t0 = time.time()
-            closeness, metric = self.depth.closeness(f.crop)
-            mask = None
-            if self.circle[2] < 0.5:
-                mask = self.masks.get(closeness.shape)
-                if mask is None:
-                    mask = self.masks[closeness.shape] = ellipse_mask(*closeness.shape)
-            summary = freespace_from_closeness(closeness, metric, self.hfov_deg, mask, self.cam_height_m, f.geom, f.size)
+            closeness, metric = self.depth.closeness(f.crop)  # the undistorted view: every pixel is real, no mask
+            summary = freespace_from_closeness(closeness, metric, self.hfov_deg, None, self.cam_height_m)
             self.stats["depth_ms"] = (time.time() - t0) * 1000
             if self.surface:
                 surf = self.surface_near(f)
@@ -1230,7 +1248,7 @@ class Eyes:
             from PIL import Image
 
             rgb = np.asarray(f.crop.convert("RGB").resize((labels.shape[1], labels.shape[0]), Image.BILINEAR), dtype=np.uint8)
-            surf = surface_strips(labels, self.mask if self.circle[2] < 0.5 else None, self.hfov_deg, self.cam_height_m, rgb)
+            surf = surface_strips(labels, None, self.hfov_deg, self.cam_height_m, rgb)
         except Exception as e:  # the segmenter failing must not take the depth sense with it
             log.warning("segmenter failed: %s", e)
             self.surface_last = None
@@ -1289,7 +1307,7 @@ class Eyes:
                     self.nap(0.1)
                     continue
                 last_frame = f.seq
-                jpeg = disc_jpeg(f)  # Gemma sees the disc, not the black border
+                jpeg = disc_jpeg(f)  # Gemma sees the undistorted view, not the fisheye
                 if confirmed != wanted:  # a new target: first ask whether it is there at all
                     tracker.reset()
                     there = self.gemma.exists(jpeg, wanted)
@@ -1529,7 +1547,7 @@ def main() -> None:
         circle = find_circle(im)
         if not a.no_white_balance:
             im = white_balance(im, circle)
-        crop, geom = crop_to_circle(im, circle)
+        crop, geom = undistort(im)
         if a.save_frames:
             crop.save(a.save_frames)
         print(f"  image circle: centre ({circle[0]:.2f}, {circle[1]:.2f}), radius {circle[2]:.2f} of the width"
@@ -1548,17 +1566,16 @@ def main() -> None:
             t0 = time.time()
             closeness, metric = depth.closeness(crop)
             ms = (time.time() - t0) * 1000
-            for st in freespace_from_closeness(closeness, metric, a.hfov, circle_mask(depth.size) if circle[2] < 0.5 else None,
-                                               a.cam_height, geom, im.size):
+            for st in freespace_from_closeness(closeness, metric, a.hfov, None, a.cam_height):
                 print(f"  {st['name']:>13}: " + ("floor only" if st["base_deg"] is None else
-                      f"surface base {st['base_deg']:5.1f} deg down the disc -> Lab 5 row {st['nearness']:.3f}"
+                      f"surface base {st['base_deg']:5.1f} deg down the view -> Lab 5 row {st['nearness']:.3f}, {st['closest_m']:.2f} m"
                       f" ({'blocked' if st['nearness'] is not None and st['nearness'] >= 0.68 else 'clear'})"))
             print(f"  ({ms:.0f} ms; blocked when the base's Lab 5 row >= 0.68 of the image; the stop row is 0.794: lab/fisheye_geom.py)")
         if surface:
             t0 = time.time()
             labels = surface.labels(crop)
             rgb = np.asarray(crop.convert("RGB").resize((labels.shape[1], labels.shape[0])), dtype=np.uint8)
-            surf = surface_strips(labels, circle_mask(labels.shape[0]) if circle[2] < 0.5 else None, a.hfov, a.cam_height, rgb)
+            surf = surface_strips(labels, None, a.hfov, a.cam_height, rgb)
             ms = (time.time() - t0) * 1000
             for name in STRIPS:
                 st = surf.get(name)

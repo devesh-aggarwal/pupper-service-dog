@@ -13,7 +13,7 @@ D=${PUPPER_RUN_DIR:-$HOME/diag/$(date +%m%d-%H%M%S)}; mkdir -p "$D"  # robot/dem
 ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/install/local_setup.bash; export ROS_LOCALHOST_ONLY=1"
 echo "logging to $D  (PUPPER_EYES=${PUPPER_EYES:-on})"
 
-setsid bash -c "$ROS; exec python3 -u $HERE/diag_logger.py" > "$D/diag.log" 2>&1 < /dev/null &
+setsid nice -n 19 bash -c "$ROS; exec python3 -u $HERE/diag_logger.py" > "$D/diag.log" 2>&1 < /dev/null &  # last in line for the CPU
 LOGGER=$!
 (while sleep 10; do cp -f /tmp/gemini-pupper/*.log "$D"/ 2>/dev/null; sync; done) &
 COPIER=$!; disown $COPIER  # (no "Terminated" line when finish stops it)

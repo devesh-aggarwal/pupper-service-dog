@@ -13,6 +13,9 @@ HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(dirname "$HERE")
 cd "$REPO"
 export PATH="$REPO/.venv/bin:$PATH" VIRTUAL_ENV="$REPO/.venv"  # the repo's Python, as uv run --no-project
 export PUPPER_GPS=${PUPPER_GPS:-off}  # indoors: no GPS (it would grab /dev/ttyACM0, the leash's port)
+# Indoors: no grass rule, so no segmenter. On the CPU it took every other depth slot, and on 2026-12-02 depth was
+# stale on 21 of 22 guide ticks ("nothing open enough for both of us").
+export PUPPER_GRASS=${PUPPER_GRASS:-off}
 export PUPPER_RUN_DIR=$HOME/pupper-logs/run-$(date +%m%d-%H%M%S)
 export PUPPER_NAV_LOG_DIR=$PUPPER_RUN_DIR  # the frames and the decision lines go with the run
 mkdir -p "$PUPPER_RUN_DIR"
