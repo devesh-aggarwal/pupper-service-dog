@@ -442,8 +442,15 @@ the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/b
    side. 0.5 m past their front, turn to face across them and look twice (`BEHIND_LOOKS`); not seen, 0.5 m
    further and look again (`BEHIND_STEPS_M`). Keys seen: the usual walk-up, and one beep there.
 4. Not seen: back the way it came, and the same on the right side. Still nothing: it says where it looked from,
-   and stops (no roaming). A leg that something stops (the obstacle rule, on every tick) still ends in a look
-   from where it stopped.
+   and stops (no roaming).
+
+Something in the way of a leg (the obstacle rule, on every tick): Pupper stands up to `BEHIND_WAIT_S` (12 s) for
+it to move, then gives that side up. A leg stopped beside the thing still ends in a look from there; stopped
+while still in front of it, there is no look (from there the thing hides what is behind it). Starting closer
+than `BEHIND_ANGLE_MIN_M` (0.8 m), or when the angled leg is stopped for 2 s (the thing was nearer than it
+looked), Pupper steps straight out to the side first and then forward. A sighting counts only across the back
+of the thing: one off toward the front of the room is something else. Guide mode walks the same path
+(`peek_behind`) with the person on the handle.
 
 The left side always comes first. It needs about 1 m of floor beside the thing and 0.5 m behind it; a wall
 1 m behind it is fine. The first version (2026-12-03) stepped 1.2 m to the side at 90 degrees and then 1.9 m
@@ -1095,10 +1102,17 @@ cans"` (or `guide` reads it from `what` itself), and Pupper trusts the person, e
 or another one is in view. It finds the landmark (the detector, else Gemma), leads there ("I see the trash
 cans, straight ahead. Going there first, then to the chair behind it."), and is there when the landmark's own
 strip has been closed ahead for 1 s (`LANDMARK_HOLD_S`). For "behind", "past", "beyond" or "the other side of"
-it goes around: turns 75 degrees to the side that is open at least 0.8 m (right first), walks up to 1 m past it
-(stopping at anything within 0.5 m), turns back 105 degrees to face the space behind it (`AROUND_*`). Then it looks for the thing there, sweeping from that side, asking Gemma for
-"the chair behind the trash cans" (not just "chair"); of two the detector sees it takes the one ahead, and while leading it keeps to the one it set off toward (by score, two chairs swap
-places). For "next to", "by", "near" and the like it looks from the landmark without going around.
+it walks the same fixed path round it as `find` does (`peek_behind` in `lab/blind_mode.py`, see "Finding behind
+a thing"), slowly and saying each step ("Going around the trash cans on the left. Stay with me.", "Turning right
+to look behind the trash cans."): to the spot beside its front-left corner, along its side, and there it turns
+to face across the back of it and looks, asking Gemma for "the chair behind the trash cans" (not just "chair").
+Not there: back, and the same on the right. It only ever looks across the back of the landmark, never around
+the room: a sighting off toward the front of the room (more than `BEHIND_FRONT_DEG`, 25 degrees) is not the
+one. On 2026-12-03 the version before this turned a full circle at the trash can and led the person to a
+backpack behind them. Nothing behind the landmark: it says so and stops. While leading it keeps to the one it
+set off toward (by score, two chairs swap places). Collapse watch waits while guide mode walks and is on again
+the moment a guide ends.
+For "next to", "by", "near" and the like it looks from the landmark without going around.
 A gap in the depth sense (the phone losing the floor) is waited out, standing, or turning in place toward the
 thing when it is off to one side; only 20 s without depth (`NO_DEPTH_S`) stops it.
 

@@ -837,15 +837,161 @@ def range_ahead_m(name: str) -> float:
     return min(found) if found else BEHIND_STANDOFF_M
 
 
+BEHIND_ANGLE_MIN_M = 0.8  # its front nearer than this: step sideways first (a straight line would brush its corner)
+BEHIND_ANGLE_WAIT_S = 2.0  # the angled first leg, stopped this long: step straight out to the side instead
+BEHIND_WAIT_S = 12.0  # a leg with something in the way stands this long for it to move before giving the leg up
+BEHIND_BESIDE_TOL_M = 0.2  # "beside it": no farther short of its front face than this
+BEHIND_VIEW_DEG = 70.0  # facing across the back of the thing: a box farther off to the side than this is something else
+BEHIND_FRONT_DEG = 25.0  # ... and on the side the path came from (the room in front of the thing), than this
+
+
+async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, turn: float, wz_min: float, ask: str = "",
+                      say: Callable[[str], None] | None = None, cue_s: float = 0.0,
+                      blocked: Callable[[], str | None] | None = None,
+                      face: float | None = None) -> tuple[dict | None, str, list[str]]:
+    """The fixed path round ``blocker``, from where Pupper stands facing it with its front face D metres ahead
+    (range_ahead_m): at a slight angle to the spot beside its front-left corner (BEHIND_SIDE_M to the side of its
+    middle), along its side, and BEHIND_STEPS_M past its front turn to face across it and look for ``name``
+    (``ask``: what Gemma is asked). Not seen: back, and the same on its right. It only ever looks while facing
+    across the back of the thing, never around the room, so a bag somewhere else is not the bag. A leg that
+    something stops still ends in a look from there. By the odometry (the IMU measures the turns), in turns in
+    place and straight legs, ``blocked`` asked on every tick. find and guide both walk it (guide slowly, saying
+    each step: ``say``, then ``cue_s`` standing). Returns (the sighting or None, which side, what was tried)."""
+    dt = 1.0 / LLM_CMD_RATE
+    blocked = blocked or (lambda: vision.path_blocked(walk, 0.0))
+    o = robot.odom
+    x0, y0, h0 = o["x"], o["y"], o["heading"]
+    c, s = math.cos(math.radians(h0)), math.sin(math.radians(h0))
+    if face is None:
+        face = range_ahead_m(blocker)  # its front face, this far ahead
+    face = min(max(face, BEHIND_RANGE_M[0]), BEHIND_RANGE_M[1])
+    log.info("behind the %s: its front is %.2f m ahead; passing %.1f m to the side of its middle", blocker, face, BEHIND_SIDE_M)
+
+    async def tick(vx: float, wz: float) -> None:
+        hold_fall_watch(robot)
+        robot.send_speed(vx, 0.0, wz)
+        await robot.sleep(dt)
+
+    async def tell(text: str) -> None:
+        if say is None:
+            return
+        say(text)
+        end = robot.now() + cue_s
+        while robot.now() < end - 1e-6 and not robot.fallen:
+            await tick(0.0, 0.0)
+
+    async def turn_to(heading: float) -> None:
+        """Turn in place until the odometry's heading is ``heading`` (slower for the last degrees)."""
+        off = (heading - robot.odom["heading"] + 180.0) % 360.0 - 180.0
+        end = robot.now() + abs(off) / turn * 2.0 + 3.0  # an IMU that stops answering can't spin it for ever
+        while abs(off) > BEHIND_TURN_TOL_DEG and robot.now() < end and not robot.fallen:
+            await tick(0.0, math.copysign(max(wz_min, min(turn, 2.0 * abs(off))), off))
+            off = (heading - robot.odom["heading"] + 180.0) % 360.0 - 180.0
+        robot.send_speed(0, 0, 0)
+
+    async def go_to(x: float, y: float, wait: float = BEHIND_WAIT_S) -> str | None:
+        """Turn to the spot (x ahead, y left of where the path began), then walk straight to it. Something in
+        the way: stand up to ``wait`` seconds for it to move (a leg, a gap in the depth sense), then give the leg
+        up. None when there, else what stopped the leg."""
+        wx, wy = x0 + x * c - y * s, y0 + x * s + y * c
+        sx, sy = robot.odom["x"], robot.odom["y"]
+        far = math.hypot(wx - sx, wy - sy)
+        if far < MIN_LEG_M:
+            return None
+        await turn_to(math.degrees(math.atan2(wy - sy, wx - sx)))
+        end = robot.now() + far / walk * 1.5 + 2.0
+        waited = 0.0
+        while math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) < far - walk * dt / 2:
+            if robot.fallen:
+                return FELL_MESSAGE
+            why = blocked()
+            if why and waited < wait:
+                waited += dt
+                end += dt
+                await tick(0.0, 0.0)
+                continue
+            if why or robot.now() >= end:
+                robot.send_speed(0, 0, 0)
+                return why or "the leg took too long"
+            await tick(walk, 0.0)
+        robot.send_speed(0, 0, 0)
+        return None
+
+    def beside(side: float) -> bool:
+        """Is Pupper beside the thing or past it (not still in front of it, where the thing hides what is behind
+        it and a look across only shows the room)?"""
+        dx, dy = robot.odom["x"] - x0, robot.odom["y"] - y0
+        return dx * c + dy * s >= face - BEHIND_BESIDE_TOL_M and side * (dy * c - dx * s) >= BEHIND_SIDE_M / 2
+
+    async def look_across(side: float) -> dict | None:
+        """Face across the thing (toward its other side) and look for ``name``, BEHIND_LOOKS times."""
+        await turn_to(h0 - side * 90.0)
+        for _ in range(BEHIND_LOOKS):
+            end = robot.now() + LOOK_S
+            while robot.now() < end - 1e-6:
+                await tick(0.0, 0.0)
+            vision.wake()
+            hit = await vision.seen_now(name, 0.0, ask=ask)
+            if hit and hit.get("box"):  # toward the back of the thing it may be well off to the side; toward the
+                off = side * bearing_deg(hit["box"])  # front (where Pupper and the person came from) it is not behind it
+                if off > BEHIND_FRONT_DEG or off < -BEHIND_VIEW_DEG:
+                    log.info("behind the %s: a %s at %+.0f deg is not behind it", blocker, name, bearing_deg(hit["box"]))
+                    hit = None
+            if hit or robot.fallen:
+                return hit
+        return None
+
+    async def to_its_side(side: float) -> str | None:
+        """To the spot beside its front corner: straight there at a slight angle. From closer than
+        BEHIND_ANGLE_MIN_M that line would brush its corner, and so it does when the thing is nearer than it
+        looked: then (or as soon as the angled leg is stopped) straight out to the side first, then forward."""
+        if face >= BEHIND_ANGLE_MIN_M:
+            why = await go_to(face, side * BEHIND_SIDE_M, wait=BEHIND_ANGLE_WAIT_S)
+            if not why or robot.fallen:
+                return why
+            log.info("behind the %s: the angled leg was stopped (%s); out to the side first", blocker, why)
+        dx, dy = robot.odom["x"] - x0, robot.odom["y"] - y0
+        return await go_to(dx * c + dy * s, side * BEHIND_SIDE_M) or await go_to(face, side * BEHIND_SIDE_M)
+
+    tried: list[str] = []
+    for side in BEHIND_SIDES:
+        which = "left" if side > 0 else "right"
+        await tell(f"Going around the {blocker} on the {which}. Stay with me.")
+        looks = 0
+        why = await to_its_side(side)  # to beside its front corner, then along its side
+        for past in BEHIND_STEPS_M:
+            why = why or await go_to(face + past, side * BEHIND_SIDE_M)
+            if robot.fallen:
+                return None, which, tried
+            if not beside(side):  # stopped before its side: from in front of it there is nothing to look at
+                break
+            if looks == 0:
+                await tell(f"Turning {'right' if side > 0 else 'left'} to look behind the {blocker}.")
+            hit = await look_across(side)  # a leg that was stopped beside it still ends in a look
+            looks += 1
+            if hit or robot.fallen:
+                return hit, which, tried
+            if why:
+                break
+        if why:
+            log.info("behind the %s: stopped on its %s side after %d look(s) (%s)", blocker, which, looks, why)
+        stopped = f" ({why.split(';')[0]})" if why else ""
+        tried.append(f"looked from {looks} spot(s) on its {which} side" + (f", where I was stopped{stopped}" if why else "")
+                     if looks else f"could not get to its {which} side{stopped}")
+        if side != BEHIND_SIDES[-1]:  # back the way it came: beside its front, then where the path began
+            await tell(f"Not there. Going back to try the other side of the {blocker}.")
+            if beside(side):
+                await go_to(face, side * BEHIND_SIDE_M)
+            await go_to(0.0, side * BEHIND_SIDE_M)  # straight back along its side, then in front of it again
+            await go_to(0.0, 0.0)
+            await turn_to(h0)
+    return None, "", tried
+
+
 async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retries: int, approached: Result,
                         watch_after: bool = False) -> None:
-    """The fixed routine once the walk-up to ``blocker`` (the thing in the way) has ended, facing it, its front
-    face D metres ahead (range_ahead_m). Walk at a slight angle to the spot beside its front-left corner
-    (BEHIND_SIDE_M to the side of its middle), then along its side; BEHIND_STEPS_M past its front, turn to face
-    across it and look behind it. Then the same on its right. A leg that something stops still ends in a
-    look from where it stopped. Seen: walk up to ``name`` as find always does. Walked by the odometry (the IMU
-    measures the turns), in turns in place and straight legs only, with the obstacle rule on every tick. No
-    chance in it."""
+    """find's fixed routine once the walk-up to ``blocker`` (the thing in the way) has ended: the path round it
+    (peek_behind), and when ``name`` is seen behind it, the walk-up find always does. No chance in it."""
     if robot.fallen or robot.stops != stops:  # fell, or a person said stop: no routine
         EXPLORING.update(name="", since=0.0)
         return
@@ -855,7 +1001,6 @@ async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retri
     state = robot.state_after_queue
     walker = robot.walking_controller(state)
     then = state if walker != LOCOMOTION_CONTROLLER else LOCOMOTION
-    dt = 1.0 / LLM_CMD_RATE
 
     def done(ok: bool, text: str, *, found: bool = False) -> Result:
         robot.send_speed(0, 0, 0)
@@ -878,85 +1023,14 @@ async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retri
             res = await robot.switch_to(walker)
             if not res.ok:
                 return done(False, res.message)
-            o = robot.odom
-            x0, y0, h0 = o["x"], o["y"], o["heading"]
-            c, s = math.cos(math.radians(h0)), math.sin(math.radians(h0))
-            face = range_ahead_m(blocker)  # its front face, this far ahead
-            log.info("behind the %s: its front is %.2f m ahead; passing %.1f m to the side of its middle", blocker, face,
-                     BEHIND_SIDE_M)
-
-            async def tick(vx: float, wz: float) -> None:
-                hold_fall_watch(robot)
-                robot.send_speed(vx, 0.0, wz)
-                await robot.sleep(dt)
-
-            async def turn_to(heading: float) -> None:
-                """Turn in place until the odometry's heading is ``heading`` (slower for the last degrees)."""
-                off = (heading - robot.odom["heading"] + 180.0) % 360.0 - 180.0
-                end = robot.now() + abs(off) / speeds.turn * 2.0 + 3.0  # an IMU that stops answering can't spin it for ever
-                while abs(off) > BEHIND_TURN_TOL_DEG and robot.now() < end and not robot.fallen:
-                    await tick(0.0, math.copysign(max(limits.wz_min, min(speeds.turn, 2.0 * abs(off))), off))
-                    off = (heading - robot.odom["heading"] + 180.0) % 360.0 - 180.0
-                robot.send_speed(0, 0, 0)
-
-            async def go_to(x: float, y: float) -> str | None:
-                """Turn to the spot (x ahead, y left of where the routine began), then walk straight to it.
-                None when there, else what stopped the leg."""
-                wx, wy = x0 + x * c - y * s, y0 + x * s + y * c
-                sx, sy = robot.odom["x"], robot.odom["y"]
-                far = math.hypot(wx - sx, wy - sy)
-                if far < MIN_LEG_M:
-                    return None
-                await turn_to(math.degrees(math.atan2(wy - sy, wx - sx)))
-                end = robot.now() + far / speeds.walk * 1.5 + 2.0
-                while math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) < far - speeds.walk * dt / 2:
-                    if robot.fallen:
-                        return FELL_MESSAGE
-                    blocked = vision.path_blocked(speeds.walk, 0.0)
-                    if blocked or robot.now() >= end:
-                        robot.send_speed(0, 0, 0)
-                        return blocked or "the leg took too long"
-                    await tick(speeds.walk, 0.0)
-                robot.send_speed(0, 0, 0)
-                return None
-
-            async def look_across(side: float) -> dict | None:
-                """Face across the thing (toward its other side) and look for ``name``, BEHIND_LOOKS times."""
-                await turn_to(h0 - side * 90.0)
-                for _ in range(BEHIND_LOOKS):
-                    end = robot.now() + LOOK_S
-                    while robot.now() < end - 1e-6:
-                        await tick(0.0, 0.0)
-                    vision.wake()
-                    hit = await vision.seen_now(name)
-                    if hit or robot.fallen:
-                        return hit
-                return None
-
-            tried = []
-            for side in BEHIND_SIDES:
-                which = "left" if side > 0 else "right"
-                looks, why = 0, None
-                for past in BEHIND_STEPS_M:  # to beside its front corner, then along its side
-                    why = await go_to(face, side * BEHIND_SIDE_M) or await go_to(face + past, side * BEHIND_SIDE_M)
-                    if robot.fallen:
-                        return done(False, FELL_MESSAGE)
-                    hit = await look_across(side)  # a leg that was stopped still ends in a look
-                    looks += 1
-                    if hit:
-                        res = done(True, f"found the {name} behind the {blocker}, from its {which} side"
-                                         f" ({hit['source']})", found=True)
-                        await walk_up(robot, name, retries=retries, watch_after=watch_after)  # queued: runs right after this job
-                        return res
-                    if why:
-                        log.info("behind the %s: stopped on its %s side (%s)", blocker, which, why)
-                        break
-                tried.append(f"looked from {looks} spot(s) on its {which} side"
-                             + (f", where I was stopped ({why.split(';')[0]})" if why else ""))
-                if side != BEHIND_SIDES[-1]:  # back the way it came: beside its front, then where the routine began
-                    await go_to(face, side * BEHIND_SIDE_M)
-                    await go_to(0.0, 0.0)
-                    await turn_to(h0)
+            hit, which, tried = await peek_behind(robot, name, blocker, walk=speeds.walk, turn=speeds.turn,
+                                                  wz_min=limits.wz_min)
+            if robot.fallen:
+                return done(False, FELL_MESSAGE)
+            if hit:
+                res = done(True, f"found the {name} behind the {blocker}, from its {which} side ({hit['source']})", found=True)
+                await walk_up(robot, name, retries=retries, watch_after=watch_after)  # queued: runs right after this job
+                return res
             return done(False, f"no {name} seen behind the {blocker}: I {' and '.join(tried)}."
                                " Ask me to look again, or say where else it might be")
         except asyncio.CancelledError:

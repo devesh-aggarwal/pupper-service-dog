@@ -89,13 +89,6 @@ BLOCKED_M = 0.3  # what a closed direction reads
 # could see, someone else's, instead.)
 AROUND_WORDS = ("on the other side of", "the other side of", "other side of", "behind", "past", "beyond", "around")
 BY_WORDS = ("to the left of", "to the right of", "in front of", "next to", "close to", "beside", "near", "by")
-AROUND_TURN_DEG = 75.0  # at the landmark: turn this far to one side ...
-AROUND_M = 1.0  # ... walk this far, past it (two trash cans side by side are about 0.8 m wide) ...
-AROUND_BACK_DEG = 105.0  # ... then turn back this far, to face the space behind it
-AROUND_CLEAR_M = 0.5  # that walk stops at anything closer than this ahead
-AROUND_OPEN_M = 0.8  # a side open at least this far is the way round (the walk itself stops at AROUND_CLEAR_M; on the
-#                       robot 2026-12-03 the LiDAR read ~1.3 m on open floor, so asking 1.5 m found neither side open)
-DEPTH_WAIT_S = 3.0  # going around: wait this long for the depth sense when it has a gap
 LANDMARK_HOLD_S = 1.0  # at the landmark: its strip closed ahead this long (one noisy depth frame is not arriving) ...
 NO_DEPTH_S = 20.0  # no depth sense this long while leading: stop and say so (a gap of a few seconds is waited out)
 LANDMARK_NEAR_M = 2.0  # ... and its box, when that says how far, no farther than this (else it's something before it)
@@ -267,6 +260,8 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
         GUIDE.update(name="", phase="")
         blind.EXPLORING.update(name="", since=0.0)
         blind.WANTED.update(name="", since=0.0)
+        blind.watch_for_falls_again(robot)  # the guide is over: collapse watch is on again, with no quiet time left
+        collapse_watch.hold_off(robot, 3.0)  # ... but for the moment the person may crouch to pick the thing up
         if spoken:
             say(spoken)
         blind.announce("guide", text, f"[robot, not the person speaking] {text}. " + (
@@ -520,53 +515,6 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
             await robot.sleep(dt)
         return done(False, f"gave up after {MAX_S:.0f} s: the {target} is still ahead", "I've stopped. It's still ahead of us.")
 
-    async def ranges_ahead(avoid: str) -> dict[float, float] | None:
-        """guide_ranges for straight ahead, standing still up to DEPTH_WAIT_S through a gap in the depth sense."""
-        end = robot.now() + DEPTH_WAIT_S
-        while True:
-            r = guide_ranges(avoid, 0.0, None)
-            if r is not None or robot.now() >= end or robot.fallen:
-                return r
-            robot.send_speed(0, 0, 0)
-            await robot.sleep(dt)
-
-    async def go_around() -> float | None:
-        """At the landmark: around it on the side that is open (right first), then turn to face the space behind
-        it. Which way to look on from there (+1: left), or None if it fell."""
-        sent: list = []
-        side, way = 1.0, False
-        for side in (1.0, -1.0):
-            say(f"Going around the {landmark} to the {'right' if side > 0 else 'left'}. Stay with me.")
-            turned = AROUND_TURN_DEG if side > 0 else 2 * AROUND_TURN_DEG  # the second try turns back past the start
-            if not await hold(CUE_S) or not await turn_by(-side * turned, sent) or not await hold(0.8):
-                return None  # (the 0.8 s: the depth sense looks the new way)
-            r = await ranges_ahead(landmark)
-            nav_agent.NAV_LOG.snap(robot, "guide_around_check", target=name, landmark=landmark,
-                                   side="right" if side > 0 else "left", ahead=None if r is None else round(r[0.0], 2))
-            if r is not None and r[0.0] >= AROUND_OPEN_M:
-                way = True
-                break
-        if not way:  # closed both ways: face it again and look from here
-            say(f"I can't get around the {landmark}. Looking from here.")
-            return 1.0 if await turn_by(-AROUND_TURN_DEG, sent) else None
-        walked = 0.0
-        while walked < AROUND_M - 1e-6:
-            if robot.fallen:
-                return None
-            r = await ranges_ahead(landmark)
-            if blocked_ahead(landmark) or r is None or r[0.0] < AROUND_CLEAR_M:
-                break
-            robot.send_speed(speed(), 0.0, 0.0)
-            walked += speed() * dt
-            await robot.sleep(dt)
-        robot.send_speed(0, 0, 0)
-        nav_agent.NAV_LOG.snap(robot, "guide_around", target=name, landmark=landmark, side="right" if side > 0 else "left",
-                               walked=round(walked, 2))
-        say(f"Turning {'left' if side > 0 else 'right'} to look {rel} the {landmark}.")
-        if not await hold(CUE_S) or not await turn_by(side * AROUND_BACK_DEG, sent):
-            return None
-        return side
-
     def bearing_of(hit: dict) -> float:
         return fisheye_geom.box_bearing_deg(hit["box"]) if hit.get("box") else 0.0
 
@@ -593,12 +541,28 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
                 res = await lead(landmark, final=False, seen_at=b)
                 if res is not None:  # stopped on the way, and said why
                     return res
-                if rel in AROUND_WORDS:
-                    sign = await go_around()
-                    if sign is None:
-                        return done(False, FELL_MESSAGE)
-                toward = 0.0  # of two in view now, the one in front of us, where they said
                 GUIDE["phase"] = "looking"
+                if rel in AROUND_WORDS:
+                    # Behind it: blind mode's fixed path round it (left side, then right), looking only across
+                    # its back. No turning to look around the room: on the robot (2026-12-03) that found a
+                    # backpack behind the person and led them to it.
+                    ahead = [vision.strip_metres(st) for st in vision.fresh_freespace() or [] if st["name"] == "center"]
+                    hit, which, tried = await blind.peek_behind(
+                        robot, name, landmark, walk=speed(), turn=turn, wz_min=limits.wz_min, ask=ask, say=say,
+                        cue_s=CUE_S, blocked=lambda: blocked_ahead(landmark) and blocked_ahead(name),  # neither is in the way
+                        face=ahead[0] if ahead and math.isfinite(ahead[0]) else None)
+                    if robot.fallen:
+                        return done(False, FELL_MESSAGE)
+                    if not hit:
+                        return done(False, f"I went to the {landmark} and don't see the {name} {rel} it: I"
+                                           f" {' and '.join(tried)}. Ask the person where it is from here",
+                                    f"I can't see the {name} behind the {landmark}.")
+                    b = bearing_of(hit)
+                    say(f"I see the {name} behind the {landmark}. Let's go.")
+                    nav_agent.HAPTIC.reset()
+                    nav_agent.HAPTIC.sender.cue("go")
+                    return await lead(name, seen_at=b, ask=ask)
+                toward = 0.0  # of two in view now, the one in front of us, where they said
             hit = await search(name, sign, toward, ask=ask)
             if robot.fallen:
                 return done(False, FELL_MESSAGE)

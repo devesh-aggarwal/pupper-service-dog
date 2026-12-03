@@ -1204,6 +1204,11 @@ async def behind_tests() -> None:
         blind.stop_beacon()
         rig.close()
 
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(0.85, 0.0), keys=(1.65, 0.0))
+        k = y.bearing_to("keys")
+        check("starting right in front of the trash cans (0.5 m): out to the side first, then along them, and it finds the keys",
+              any("from its left side" in o for o in out) and any("reached the keys" in o for o in out) and k[1] <= 0.5
+              and y.nearest >= 0.5, f"{out}, nearest {y.nearest:.2f} m, keys {k[1]:.2f} m")
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: yy < 0)
         check("keys that can't be seen from the left: it comes back and finds them from the right side",
               any("from its right side" in o for o in out) and any("reached the keys" in o for o in out), str(out))

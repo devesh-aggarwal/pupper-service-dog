@@ -306,6 +306,25 @@ async def lead_tests() -> None:
     check("... with 10 s of no depth sense on the way (longer than STUCK_S): it stands and waits, then arrives at the chair",
           room.gap_at is not None and bool(evs) and "arrived at the chair" in evs[-1]["text"],
           f"gap at tick {room.gap_at}; {[e['text'] for e in evs]}")
+    # 2026-12-03 on the robot: "guide me to the bag behind the trash can". Pupper turned a full circle at the can and
+    # led the person to a backpack behind them. Now it only looks across the back of the can: a backpack elsewhere in
+    # the room (here behind the start, on the left) is not the one, and it says so instead of going there.
+    rig = fresh_rig()
+    room = GuideRoom(rig, 6.0, 4.0, 0.6, 2.0, 0.0, {"trash can": (2.6, 2.0), "backpack": (0.8, 3.4)},
+                     unnamed={"trash can"}, pointed="trash can", metric=True, hides={"trash can"}, sizes={"trash can": 0.3})
+    vision.ask_eyes, eyes_url = gemma, vision.eyes_url
+    vision.eyes_url = lambda: "http://eyes"
+    before = deaf.EVENTS.last_id
+    await tb.call(rig, "guide", what="the backpack", near="behind the trash can")
+    vision.ask_eyes, vision.eyes_url = tb.no_eyes, eyes_url
+    room.close()
+    evs, words = guide_events(before), said(before)
+    check("guide behind the trash can, with the only backpack somewhere else in the room: it is not led to",
+          bool(evs) and "arrived" not in evs[-1]["text"] and "don't see the backpack behind" in evs[-1]["text"]
+          and room.gap("backpack") > 1.0, f"{[e['text'] for e in evs]}, {room.gap('backpack'):.2f} m from the backpack")
+    check("... it tried the can's left side, then its right, and said so", any("on the left" in w for w in words)
+          and any("on the right" in w for w in words) and any("can't see the backpack behind" in w for w in words), str(words))
+    check("... and never turned to look around the room", not any("look around" in w.lower() for w in words), str(words))
     check("where_is reads the landmark from near, or from what alone",
           guide.where_is("the chair", "behind the trash cans") == ("chair", "behind", "trash cans")
           and guide.where_is("the chair behind the trash cans") == ("chair", "behind", "trash cans")
