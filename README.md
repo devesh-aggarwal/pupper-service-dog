@@ -536,16 +536,26 @@ with the phone and 31 s without. No phone posting: everything is as before.
 Set up once on the Pupper: `sudo apt install usbmuxd libusbmuxd-dev libusbmuxd-tools`, then
 `python3 -m venv --system-site-packages ~/.venvs/phone && ~/.venvs/phone/bin/pip install record3d`. On the
 iPhone: Record3D with its live streaming (USB) feature; plug the phone into the Pi, tap "Trust", and start the
-USB stream in the app. `robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
+USB stream in the app. **Record3D must be on the back (LiDAR) camera**, not the front (Face ID / TrueDepth) one: on
+2026-12-03 it was on the front, which sends 640 x 480 depth with no confidence, looking up and back at the wall, and
+the ground came out 1.3 m down. The driver now asks which camera it is and, on the front one, posts nothing and logs
+"Record3D is streaming the iPhone's front (Face ID) camera" (`--once` prints the same); switch the camera in the app.
+`robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
 log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`; `--save ~/pupper-logs/phone` also
 keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on real point clouds.
-**Mounting it.** Ours is upright, 3 cm left of the middle and 8 cm behind the front, and Pupper's own body fills
+**Mounting it.** Ours is on its side (landscape, since 2026-12-03), 3 cm left of the middle and 8 cm behind the
+front. On its side it sees more: Pupper's body blocks about 15% of the view, the ground is 0.35 m down at 18 deg, and
+all three middle strips are seen (the diagonals 80-100%, enough to count alone). Record3D sends the picture turned
+270 deg then, and `robot/start.sh` fixes that (`PUPPER_PHONE_ROTATION=270`; turned the other way round on its mount it
+would be 90: check with `--rotation auto --once`, which prints the rotation it finds). The old upright setting (0) on
+the phone on its side finds no ground and posts nothing. `robot/fixtures/phone_landscape_2026-12-03.npz` is that
+frame, for the tests. Before, it was upright, and Pupper's own body filled
 the bottom ~60% of its view (5 cm off, where the LiDAR can't measure: it reads that part at 0.42-0.6 m, mostly with
 low confidence). So the driver leaves out every pixel the LiDAR is unsure of or reads under 30 cm in most recent
-frames (`BodyMask`, learnt as it goes), and always the bottom `PUPPER_PHONE_MASK_BOTTOM` of the picture (0.6 in
-`robot/start.sh`), and finds the ground in what is left (on the robot: 0.33 m down, tilted 31 deg; nothing nearer
-than the chair and the feet 1.1-1.5 m off; `robot/fixtures/phone_live_2026-12-02.npz` is that frame, depth only, for
-the tests). Each strip's cover is what it really sees at 0.8-2 m (a strip under 60% counts only with the fisheye's).
+frames (`BodyMask`, learnt as it goes; `PUPPER_PHONE_MASK_BOTTOM` would also always drop that share of the raw
+picture's bottom rows, which only means the bottom when the phone is upright), and finds the ground in what is left
+(upright on the robot: 0.33 m down, tilted 31 deg; nothing nearer than the chair and the feet 1.1-1.5 m off;
+`robot/fixtures/phone_live_2026-12-02.npz` is that frame, depth only, for the tests). Each strip's cover is what it really sees at 0.8-2 m (a strip under 60% counts only with the fisheye's).
 `robot/start.sh` sets `PUPPER_PHONE_RIGHT_M=-0.03` and `PUPPER_PHONE_FORWARD_M=-0.08`
 (from the fisheye camera at the front, which every other distance on Pupper is measured from). Which way is down in
 the picture Record3D sends is found by itself (`orient`: of the four rotations, the one whose ground has the most
@@ -565,7 +575,7 @@ and the fisheye's depth (lower priority) fell to one frame every ~10 s, so `guid
 running" and `find` only turned. Now it works on the newest frame at most 5 times a second (`PROCESS_HZ`), at half
 size (`STEP`), keeps last frame's ground while it still fits (`PRIOR_KEEP`: no search), with one maths thread and the
 eyes service's low priority (`nice 10`): about a quarter of the work per frame. The picture's rotation is fixed in
-`robot/start.sh` (`PUPPER_PHONE_ROTATION=0`, upright): on that run the automatic one once read a wall as the ground
+`robot/start.sh` (`PUPPER_PHONE_ROTATION`, now 270 for the phone on its side): on that run the automatic one once read a wall as the ground
 turned 90 deg and put every obstacle in the wrong strip. Automatic (`auto`) now needs a rotation to win 3 checks in a
 row by 1.5x, and a plane is the ground only with 15% of the points on it.
 
@@ -580,9 +590,17 @@ Pupper that way, so the phone sees the side before the body gets there). On 2026
 a table and a chair: every strip but one read 0 m, because the fisheye's depth was too old and the phone saw too
 little of two strips. **The stream stopping**: when Record3D ends the stream, or no frame comes for 3 s (`STALL_S`),
 the driver starts again as a new process (a new connection in the same process never got frames again). If the app
-still says "waiting for connection", force-quit Record3D, unplug and replug the phone, and start the stream again.
+still says "waiting for connection", force-quit Record3D, unplug and replug the phone, and start the stream again. In Record3D's USB streaming mode nothing is sent until the red **record button** is pressed; pressing it again, or
+the phone's screen locking, ends the stream (set the iPhone's Auto-Lock to Never). **The stream ending while Pupper
+walks** stops it at once: the robot server watches (`watch_phone` in `lab/blind_mode.py`), and when the phone, having
+streamed, sends nothing for 1.5 s (`PHONE_LOST_S`) during a `find`, a walk-up, a `guide` or a `navigate`, it stops
+Pupper, shows LIDAR STOPPED and has Pupper tell the person to press record in Record3D; when frames come back it says
+the LiDAR is back. (On 2026-12-03 the stream ended 2 s into a `find`, which then walked on the fisheye's detector
+alone, and `guide` stood still 20 s before asking "is the phone streaming?": the fisheye's depth, 4-6 s old on the busy
+Pi, is never fresh enough to walk by.) Tricks and the rest are never stopped for it, and with no phone at all (it
+never posted since the server started, or `PUPPER_PHONE=off`) everything is as before.
 
-Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down, upright coverage,
+Tests: `python3 lab/test.py phone` (simulated LiDAR frames: a floor, walls, a box, a curb down, upright coverage, a real landscape frame, the front camera refused,
 an off-centre mount, pointed at the floor). The phone weighs about 200 g: check walking on the stand and slowly
 before a field test, and give it a bumper.
 
@@ -623,7 +641,7 @@ eyes awake. Nothing on the page moves the robot.
 **Before using it on the robot.** `find` and its walk-up move the robot: clear floor, a person
 watching with a hand near the e-stop, and start with `max_seconds=30` and a cup a metre away. The
 one hazard the depth sense cannot see is a drop (stairs, a stage edge). Tests:
-`python3 lab/test.py blind` (the rules, the walk-up and the search in simulated rooms, the beacon,
+`python3 lab/test.py blind` (the rules, the walk-up and the search in simulated rooms, the LiDAR stopping mid-walk (`blind lidar`), the beacon,
 the debug page).
 
 ## Collapse watch

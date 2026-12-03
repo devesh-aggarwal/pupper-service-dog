@@ -184,6 +184,31 @@ def main() -> int:
     check("... and Pupper's own body isn't an obstacle (nothing nearer than 1 m; the body read 0.45-0.6 m)",
           r["strips"] and all(x["closest_m"] >= 1.0 for x in r["strips"].values()), str(r["strips"]))
 
+    # ---- a real frame from the robot (2026-12-03): the phone on its side (landscape), which sees more: the body
+    # blocks about 15% of the view (upright, 70-80%), and the picture comes turned 270 deg (start.sh fixes it so)
+    fx = np.load(HERE / "fixtures" / "phone_landscape_2026-12-03.npz")
+    body = pd.BodyMask()
+    for dd in fx["depths"]:
+        m = body.update(dd.astype(np.float32), fx["conf"])
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    auto = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m)
+    check("landscape, real frame: found by itself to come turned 270 deg, the ground about 0.35 m down, 18 deg",
+          auto["ground"] is not None and auto["ground"]["rotation"] == 270 and abs(auto["ground"]["height_m"] - 0.35) < 0.05
+          and abs(auto["ground"]["tilt_deg"] - 18) < 5, str(auto["ground"]))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m,
+                  rotation=270)
+    check("... and with start.sh's fixed 270: the middle three strips all seen, enough each to count alone",
+          set(r["strips"]) == {"center-left", "center", "center-right"}
+          and all(x["cover"] >= vision_cover_alone() for x in r["strips"].values()),
+          str({n: x["cover"] for n, x in r["strips"].items()}))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m,
+                  rotation=0)
+    check("... the old upright setting (0) on the landscape phone: no ground, so nothing posted (never wrong strips)",
+          r["ground"] is None and r["strips"] == {}, str(r["ground"]))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+
     # ---- the phone upright (portrait: 55 deg across), and mounted off Pupper's middle
     r = pd.strips(scene(height=0.26, tilt_deg=20.0, size=(PW, PH, PF)), PF, PF, PW / 2, PH / 2)
     s = r["strips"]
@@ -293,6 +318,26 @@ def main() -> int:
         pd.Stream, pd.post, pd.STALL_S, sys.argv = real_stream, real_post, real_stall, real_argv
     check("frames stopping with no word from the app: after STALL_S without one, the driver starts afresh",
           restarts == [1] and _t.time() - t0 < 2.0, f"{restarts}, {_t.time() - t0:.1f} s")
+
+    # ---- the app on the front (Face ID) camera, not the LiDAR: on 2026-12-03 it was, and the driver took a wall for
+    # the ground. Now nothing is posted, and it looks again (a fresh start) after FRONT_WAIT_S.
+    class FrontStream(FakeStream):
+        def lidar(self):
+            return False
+
+    frames_left["n"], real_front = 10, pd.FRONT_WAIT_S
+    restarts.clear()
+    posts.clear()
+    pd.Stream, pd.post, pd.FRONT_WAIT_S = FrontStream, lambda url, body: posts.append(body), 0.0
+    sys.argv = ["phone_depth.py"]
+    try:
+        pd.main()
+    except SystemExit:
+        pass
+    finally:
+        pd.Stream, pd.post, pd.FRONT_WAIT_S, sys.argv = real_stream, real_post, real_front, real_argv
+    check("the front camera streaming, not the LiDAR: nothing posted, the driver starts afresh to look again",
+          posts == [] and restarts == [1], f"{len(posts)} posts, {restarts}")
     import time as _t
 
     full = scene(walls=[(1.2, -3, 3, 1.0)])

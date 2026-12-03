@@ -133,7 +133,8 @@ async def lifespan(app: FastAPI):
     tools.hearing = make_hearing(tools)
     tools.vision = make_vision()
     tools.gemini_view = undistort_jpeg  # collapse watch's camera check sees what Gemini Live sees
-    tasks = [asyncio.create_task(detections.run()), asyncio.create_task(behaviors.watch_for_collapse(tools))]
+    tasks = [asyncio.create_task(detections.run()), asyncio.create_task(behaviors.watch_for_collapse(tools)),
+             asyncio.create_task(behaviors.watch_phone(tools))]  # the LiDAR stopping mid-walk stops Pupper
     log.info("navigation: %s", behaviors.start_gps())  # NMEA from a USB receiver or GPS2IP ($PUPPER_GPS)
     tasks.append(asyncio.create_task(log_result(behaviors.calibrate_north_at_start(tools))))  # starts facing north
     yield

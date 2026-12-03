@@ -68,6 +68,7 @@ STEP = 2  # the depth map is worked on at every STEP-th pixel each way (256 x 19
 NICE = 10  # the same low priority as the fisheye's eyes service, so neither can starve the other
 ONCE_FRAMES = 20  # --once: frames to learn the body mask from before it answers
 STALL_S = 3.0  # no frame for this long counts as the stream stopped too (the library doesn't always say)
+FRONT_WAIT_S = 5.0  # streaming the front camera: look again (a fresh start) after this, until it is the LiDAR
 RESTART_WAIT_S = 2.0  # then, after this pause, the driver starts again as a new process (restart())
 ROBOT_URL = "http://localhost:8000"
 
@@ -333,6 +334,12 @@ class Stream:
         sx, sy = depth.shape[1] / rgb.shape[1], depth.shape[0] / rgb.shape[0]  # the intrinsics are for the RGB frame
         return depth, (conf if conf.size else None), k.fx * sx, k.fy * sy, k.tx * sx, k.ty * sy
 
+    def lidar(self) -> bool:
+        """Whether Record3D streams the back LiDAR (1), not the front Face ID camera (0, TrueDepth). On 2026-12-03 the
+        app was on the front camera: 640 x 480 depth, no confidence, looking up and back at the wall, and the
+        driver took a wall 1.3 m off for the ground. Asked after the first frame (before it, the type isn't set)."""
+        return self.s.get_device_type() == 1
+
 
 def restart() -> None:
     """Start this driver afresh, as a new process. On 2026-12-02 a stream that stopped never came back to a new
@@ -349,7 +356,8 @@ def main() -> None:
     ap.add_argument("--forward-m", type=float, default=env("PUPPER_PHONE_FORWARD_M", 0.0),
                     help="how far ahead of the fisheye camera at Pupper's front (behind: negative), metres")
     ap.add_argument("--rotation", default=os.environ.get("PUPPER_PHONE_ROTATION", "auto"),
-                    help="how the picture comes turned: 0, 90, 180 or 270 (fixed: our mount is upright, 0), or auto")
+                    help="how the picture comes turned: 0, 90, 180 or 270 (fixed: our mount is on its side, 270; "
+                    "upright is 0), or auto")
     ap.add_argument("--mask-bottom", type=float, default=env("PUPPER_PHONE_MASK_BOTTOM", 0.0),
                     help="this share of the picture's rows, from the bottom, is always left out (Pupper's body blocks it)")
     ap.add_argument("--yaw-deg", type=float, default=env("PUPPER_PHONE_YAW_DEG", 0.0),
@@ -390,6 +398,15 @@ def main() -> None:
                 continue
             taken = last_frame = time.time()
             frames += 1
+            if frames == 1 and not getattr(stream, "lidar", lambda: True)():
+                log.warning("Record3D is streaming the iPhone's front (Face ID) camera, not its LiDAR: nothing is "
+                            "posted. In the app, switch to the back (LiDAR) camera and start the USB stream again")
+                if a.once:
+                    print(json.dumps({"error": "front camera, not the LiDAR"}), flush=True)
+                    os._exit(1)
+                why = "the front camera, not the LiDAR"
+                time.sleep(FRONT_WAIT_S)
+                break
             if not a.once and taken - worked_at < 1.0 / PROCESS_HZ:
                 continue  # the phone sends 15-60 a second: work on the newest at PROCESS_HZ, skip the rest
             worked_at = taken

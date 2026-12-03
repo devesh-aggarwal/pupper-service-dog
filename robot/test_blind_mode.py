@@ -29,6 +29,9 @@ import deaf_mode as deaf  # noqa: E402
 import debug_view as debug  # noqa: E402
 import fisheye_geom  # noqa: E402
 import vision  # noqa: E402
+import guide_mode  # noqa: E402
+import nav_agent  # noqa: E402
+from robot_api import LOCOMOTION, Result  # noqa: E402
 
 
 def no_eyes(url, path, payload, timeout=0):
@@ -271,7 +274,17 @@ class Room:
 
     def visible(self, name: str) -> bool:
         b, d = self.bearing_to(name)
-        return d <= self.SEE_M and abs(b) <= 80.0
+        if d > self.SEE_M or abs(b) > 80.0:
+            return False
+        tx, ty = self.things[name]
+        for bx, by, br in self.blocks:  # hidden behind a block (not the one it stands in)
+            if math.hypot(tx - bx, ty - by) <= br:
+                continue
+            ux, uy = tx - self.x, ty - self.y
+            k = max(0.0, min(1.0, ((bx - self.x) * ux + (by - self.y) * uy) / (ux * ux + uy * uy)))
+            if math.hypot(self.x + k * ux - bx, self.y + k * uy - by) < br:
+                return False
+        return True
 
     def sense(self) -> None:
         depth(self.depth_lag_s, **self.strips())
@@ -743,6 +756,26 @@ async def find_tests() -> None:
     check("... never nearer a wall than 0.2 m", room.min_wall >= 0.2, f"{room.min_wall:.2f} m")
     await call(rig, "stop")
 
+    check("'my bag behind the chair' and near='behind the chair': the thing, the relation, the landmark",
+          blind.split_near("my bag behind the chair") == ("my bag", "behind", "chair")
+          and blind.split_near("bag", "behind the chair") == ("bag", "behind", "chair")
+          and blind.split_near("the cup next to the laptop") == ("the cup", "next to", "laptop")
+          and blind.split_near("my keys") == ("my keys", "", ""))
+    reset()
+    depth()
+    # a chair 1.6 m ahead hides the backpack 0.9 m behind it
+    room = Room(rig, 6.0, 5.0, 1.0, 2.5, 0.0, {"chair": (2.6, 2.5), "backpack": (3.5, 2.5)}, blocks=[(2.6, 2.5, 0.3)])
+    start = len(rig.records)
+    first = room.visible("backpack")
+    res = await call(rig, "find", what="my backpack", near="behind the chair", max_seconds=120)
+    room.close()
+    outcomes = rig.outcomes(start)
+    check("the backpack behind the chair (hidden at the start): Pupper says it goes to the chair and around it first",
+          not first and res.ok and "chair first, around it," in res.message, res.message)
+    check("... and goes round the chair and reaches the backpack", any("reached the backpack" in o for o in outcomes), str(outcomes))
+    check("... never touching the chair", room.min_block > 0.05, f"{room.min_block:.2f} m from the chair at the closest")
+    await call(rig, "stop")
+
     check("'your bag', 'their keys': the thing is 'bag', 'keys' (Gemini passed 'your bag' on the robot)",
           blind.thing_name("your bag") == "bag" and blind.thing_name("Their keys.") == "keys")
     reset()
@@ -842,6 +875,98 @@ async def find_tests() -> None:
     await rig.settle()
     res = await call(rig, "find", what="a chair")
     check("fallen: no search", not res.ok and "fell" in res.message, res.message)
+    rig.close()
+
+
+# ----------------------------------------------------------------------------- the LiDAR stopping mid-walk
+async def lidar_watch_tests() -> None:
+    print("Blind mode F: the phone's LiDAR stopping while Pupper walks (robot server's watch_phone)")
+    reset()
+    rig = make_rig()
+    blind.PHONE_WATCH.update(stopped="", job=None)
+
+    async def run_for(ticks: int) -> None:
+        for _ in range(ticks):
+            await tt._real_sleep(0)
+
+    def long_job(log_as: list):
+        async def job():  # stands in for a walk: on the fake clock until cancelled
+            for _ in range(600):
+                await rig.ts.sleep(0.1)
+            log_as.append("finished")
+            return Result(True, "walked all the way")
+        return job
+
+    def streaming() -> None:
+        vision.update_phone([{"name": "center", "closest_m": 3.0, "drop_m": None, "cover": 1.0}], frame_age_s=0.05)
+
+    def phone_stops() -> None:
+        vision.PHONE["time"] = vision.time.time() - 5.0  # (on the robot: Record3D ended the stream)
+
+    # no phone ever posted: everything as before (the fisheye alone), nothing stopped
+    vision.PHONE.update(time=0.0, strips={})
+    ran: list = []
+    await rig.ts.queue("find bag", long_job(ran), 60.0, then=LOCOMOTION)
+    await run_for(5)
+    did = await blind.phone_watch_step(rig.ts)
+    check("no phone ever: a walk isn't stopped (no LiDAR to lose)", did == "" and rig.ts.current is not None, did)
+    await rig.ts.immediate_stop()
+    await rig.settle()
+
+    # the phone streaming: a walk goes on
+    streaming()
+    await rig.ts.queue("find bag", long_job(ran), 60.0, then=LOCOMOTION)
+    await run_for(5)
+    did = await blind.phone_watch_step(rig.ts)
+    check("the phone streaming: the walk goes on", did == "" and rig.ts.current is not None, did)
+
+    # ... and then its stream ends: stopped at once, and Gemini is told to have the person press record
+    phone_stops()
+    before = deaf.EVENTS.last_id
+    did = await blind.phone_watch_step(rig.ts)
+    await rig.settle()
+    evs = [e for e in events_since(before) if e["kind"] == "lidar"]
+    check("the stream ending mid-find: Pupper stops at once (the walk is cancelled)",
+          "LiDAR stopped" in did and rig.ts.current is None and "finished" not in ran, f"{did!r}, {ran}")
+    check("... Gemini is told why and to have the person press record in Record3D, not to search again yet",
+          len(evs) == 1 and "record button" in evs[0]["for_gemini"] and "Record3D" in evs[0]["for_gemini"]
+          and "don't call find" in evs[0]["for_gemini"], str([e["for_gemini"] for e in evs]))
+    check("... and the screen says LIDAR STOPPED", evs and evs[0]["display"]["text"] == "LIDAR STOPPED", str(evs))
+
+    # a job that doesn't walk by depth (a trick, a wait) is never stopped for it
+    await rig.ts.queue("sit", long_job(ran), 60.0, then=LOCOMOTION)
+    await run_for(5)
+    did = await blind.phone_watch_step(rig.ts)
+    check("the phone gone during a trick: the trick isn't stopped", did == "" and rig.ts.current is not None, did)
+    await rig.ts.immediate_stop()
+    await rig.settle()
+
+    # the phone back: said once
+    streaming()
+    before = deaf.EVENTS.last_id
+    did = await blind.phone_watch_step(rig.ts)
+    again = await blind.phone_watch_step(rig.ts)
+    evs = [e for e in events_since(before) if e["kind"] == "lidar"]
+    check("the stream back: Pupper says so once, and that the person can ask it to find the bag again",
+          "streaming again" in did and again == "" and len(evs) == 1 and "find the bag again" in evs[0]["for_gemini"],
+          f"{did!r} {again!r} {[e['for_gemini'] for e in evs]}")
+
+    # each walking job's queue name is one the watch knows (a renamed job would never be stopped)
+    for job_name in ("guide to chair", "navigate to the library", "go to bag"):
+        blind.PHONE_WATCH.update(stopped="", job=None)
+        streaming()
+        await rig.ts.queue(job_name, long_job(ran), 60.0, then=LOCOMOTION)
+        await run_for(5)
+        phone_stops()
+        did = await blind.phone_watch_step(rig.ts)
+        await rig.settle()
+        check(f"the stream ending during '{job_name}': stopped too", "LiDAR stopped" in did and rig.ts.current is None, did)
+    src = {n: Path(m.__file__).read_text() for n, m in (("blind", blind), ("guide", guide_mode), ("nav", nav_agent))}
+    check("... and those are the names find, guide and navigate queue under",
+          'queue(f"find {name}"' in src["blind"] and 'queue(f"go to {name}"' in src["blind"]
+          and 'queue(f"guide to {name}"' in src["guide"] and 'queue(f"navigate to ' in src["nav"])
+    vision.PHONE.update(time=0.0, strips={})
+    blind.PHONE_WATCH.update(stopped="", job=None)
     rig.close()
 
 
@@ -948,8 +1073,8 @@ async def declaration_tests() -> None:
     rig.close()
 
 
-GROUPS = {"vision": vision_tests, "walk": walk_up_tests, "find": find_tests, "beacon": beacon_tests, "debug": debug_tests,
-          "declarations": declaration_tests}
+GROUPS = {"vision": vision_tests, "walk": walk_up_tests, "find": find_tests, "lidar": lidar_watch_tests,
+          "beacon": beacon_tests, "debug": debug_tests, "declarations": declaration_tests}
 
 
 def main(groups: list[str]) -> None:

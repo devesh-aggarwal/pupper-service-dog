@@ -164,7 +164,8 @@ class Sender:
             if self.missing_since is not None and time.monotonic() - self.missing_since < RETRY_FIND_S:
                 continue  # no leash a moment ago: don't search the USB ports for every cue
             try:
-                self.leash.send(name.upper())
+                reply = self.leash.send(name.upper())
+                log.info("haptic leash: %s (%s on %s)", name.upper(), reply, self.leash.port)  # felt, or at least sent
                 self.busy_until = time.monotonic() + self.lengths.get(name, 0.0) + GAP_S
                 if self.missing_since is not None:
                     log.info("haptic leash is back")

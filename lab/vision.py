@@ -274,6 +274,16 @@ def phone_fresh() -> bool:
     return bool(PHONE["time"]) and bool(PHONE["strips"]) and time.time() - PHONE["time"] <= PHONE_FRESH_S
 
 
+PHONE_LOST_S = 1.5  # the phone has sent nothing this long (it posts 10 a second, strips or none): its stream ended
+
+
+def phone_lost() -> bool:
+    """The phone was streaming since the server started, and has stopped (Record3D ended the stream: its record
+    button pressed again, the screen locked). Not when it streams but can't see the floor (that's phone_fresh), and
+    not when no phone ever posted (no phone: everything is as before)."""
+    return bool(PHONE["time"]) and time.time() - PHONE["time"] > PHONE_LOST_S
+
+
 def strip_metres(st: dict) -> float:
     """How far a strip is open, metres (inf: nothing seen in it), the way blind_mode.sector_ranges reads it."""
     from fisheye_geom import FAR_M, floor_m

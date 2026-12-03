@@ -78,7 +78,10 @@ NEAR_NEARNESS = vision.BLOCK_NEARNESS - 0.03
 SLOW_NEARNESS = fisheye_geom.SLOW_NEARNESS
 ARRIVE_TICKS = 8  # ... for this many ticks in a row (0.4 s): one noisy frame is not an arrival
 SLOW_M = 0.9  # a bottom-unknown target, ranged by its depth strip: half speed from here on
-SEE_S = 15.0  # how long to stand and wait for the eyes to find the thing at all (Gemma's first box takes 5-8 s, more on the Pi)
+# How long to stand and wait for the eyes to find the thing at all (Gemma's first box takes 5-8 s, more on the Pi).
+# It was 15: on 2026-12-03 Gemma's answers took 1.5-4.3 s, one put the bag on the ceiling, and the first box two
+# answers agreed on came 1 s after the 15 s ran out.
+SEE_S = 25.0
 LOST_S = 10.0  # how long to keep going on the last box before giving up (Gemma answers every 1-3 s, and holds back boxes that don't agree)
 TARGET_FRESH_S = 4.0  # a box older than this is not steered on
 # A walk-up may move for as long as one move may (move's limits: about 18 s, 7 m), but standing still to
@@ -117,6 +120,13 @@ SWEEP_STEPS = 5  # 5 turns + the look before the first one = 6 looks around the 
 SECTORS = [("left", -60.0), ("center-left", -30.0), ("center", 0.0), ("center-right", 30.0), ("right", 60.0)]
 MIN_LEG_M = 0.1  # a leg shorter than this did not start
 EXPLORING: dict = {"name": "", "since": 0.0, "stops": -1}
+# Told where it is ("my bag behind the chair"): go to the landmark first, around it for these words, then look.
+AROUND_WORDS = ("on the other side of", "the other side of", "other side of", "behind", "past", "beyond", "around")
+BY_WORDS = ("next to", "beside", "near", "by")
+LANDMARK_WALK_M = 3.0  # at most this far to the landmark (it stops where the landmark blocks the way)
+AROUND_TURN_DEG = 75.0  # at the landmark: turn this far to the more open side ...
+AROUND_M = 1.0  # ... walk this far past it (stopping for anything in the way) ...
+AROUND_BACK_DEG = 105.0  # ... then turn back this far, to face the space behind it
 rng = random.Random()
 
 # beacon: the beep
@@ -146,6 +156,53 @@ def announce(kind: str, text: str, for_gemini: str, big: str = "", detail: str =
     ev = deaf.EVENTS.emit(kind, text, display)
     ev["for_gemini"] = for_gemini
     return ev
+
+
+# ============================================================ what the robot does: the LiDAR stopping
+# On 2026-12-03 Record3D ended the phone's stream 2 s into a find: find walked on the fisheye's detector alone, and
+# guide stood still for 20 s before saying "is the phone streaming?" (the fisheye's depth, 4-6 s old on the busy
+# Pi, is never fresh enough to walk by). Now the server watches: the phone stopping while Pupper walks stops it
+# at once, and Pupper tells the person to press record on the phone; when it streams again, Pupper says so.
+WALKING_JOBS = {"find ": "find the ", "go to ": "go to the ", "guide to ": "take you to the ", "navigate to ": "go to "}
+#   the queue's names for the jobs that walk by depth -> how Pupper says them
+PHONE_CHECK_S = 0.25
+PHONE_WATCH: dict = {"stopped": "", "job": None}  # what it stopped (waiting for the phone to come back), and the job
+
+
+async def phone_watch_step(robot: Robot) -> str:
+    """One look: stop a walking job whose LiDAR stopped (once per job), or say the LiDAR is back. What it did, or ""."""
+    if PHONE_WATCH["stopped"] and not vision.phone_lost():
+        what, PHONE_WATCH["stopped"] = PHONE_WATCH["stopped"], ""
+        text = "my LiDAR is streaming again"
+        announce("lidar", text, f"[robot, not the person speaking] {text}. Tell the person in one short sentence that"
+                 f" you can see again and they can ask you to {what} again.", big="LIDAR BACK", color=GREEN, seconds=5.0)
+        return text
+    name, job = getattr(robot, "current_name", ""), robot.current
+    prefix = next((p for p in WALKING_JOBS if name.startswith(p)), "")
+    if job is None or not prefix or job is PHONE_WATCH["job"] or not vision.phone_lost():
+        return ""
+    PHONE_WATCH["job"] = job
+    await robot.immediate_stop()
+    PHONE_WATCH["stopped"] = WALKING_JOBS[prefix] + name[len(prefix):]
+    text = f"stopped ({name}): my LiDAR stopped streaming, so I can't see what's in the way"
+    announce("lidar", text, f"[robot, not the person speaking] I stopped: my LiDAR (the iPhone on my back) stopped"
+             f" streaming, and without it I can't see what's in the way. Tell the person in one or two short sentences:"
+             f" press the record button in the Record3D app on the phone. I'll say when it's back; don't call {name.split()[0]}"
+             " again until then.", big="LIDAR STOPPED", detail="Press record in Record3D on the phone", color=ORANGE,
+             seconds=15.0)
+    return text
+
+
+async def watch_phone(robot: Robot) -> None:
+    """The robot server runs this for as long as it runs."""
+    while True:
+        await robot.sleep(PHONE_CHECK_S)
+        try:
+            did = await phone_watch_step(robot)
+            if did:
+                log.warning("LiDAR watch: %s", did)
+        except Exception:
+            log.exception("LiDAR watch failed; still watching")
 
 
 # ============================================================ what the robot does: the beacon
@@ -668,8 +725,21 @@ def thing_name(what: str) -> str:
     return name
 
 
+def split_near(what: str, near: str = "") -> tuple[str, str, str]:
+    """(the thing, the relation, the landmark): ("my bag", "behind the chair") or ("my bag behind the chair")
+    -> ("my bag", "behind", "chair"). No landmark: (what, "", "")."""
+    text = " ".join(f"{what} {near}".split()) if near else " ".join(what.split())
+    low = text.lower()
+    for rel in sorted(AROUND_WORDS + BY_WORDS, key=len, reverse=True):
+        i = low.find(f" {rel} ")
+        if i > 0:
+            return text[:i], rel, thing_name(text[i + len(rel) + 2:])
+    return what, "", ""
+
+
 async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAULT, *, retries: int = RETRIES,
-               again: bool = False) -> Result:
+               again: bool = False, near: str = "") -> Result:
+    looking_for, rel, landmark = split_near(looking_for, near)
     name = thing_name(looking_for)
     if not name:
         return Result(False, "what should I look for? e.g. find(what='the red mug')")
@@ -723,6 +793,47 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
         pose.move(vx, wz, 1.0 / LLM_CMD_RATE)
         await robot.sleep(1.0 / LLM_CMD_RATE)
 
+    async def turn_toward(bearing: float, pose: DeadReckoning) -> None:
+        wz = math.copysign(speeds.turn, -bearing)  # a thing on the right (bearing > 0) needs a right turn (wz < 0)
+        for _ in range(round(abs(bearing) / speeds.turn * LLM_CMD_RATE)):
+            if robot.fallen:
+                return
+            await tick(0.0, wz, pose)
+        robot.send_speed(0, 0, 0)
+
+    async def walk_ahead(metres: float, pose: DeadReckoning) -> float:
+        gone = 0.0
+        while gone < metres and not robot.fallen and not vision.path_blocked(speeds.walk, 0.0):
+            await tick(speeds.walk, 0.0, pose)
+            gone += speeds.walk / LLM_CMD_RATE
+        robot.send_speed(0, 0, 0)
+        return gone
+
+    async def to_landmark(pose: DeadReckoning) -> str:
+        """Look for the landmark (turning a full circle if need be), walk up to it, and for behind/past/... go
+        around it to face the space behind. What happened, for the log."""
+        hit = await vision.seen_now(landmark)
+        for _ in range(SWEEP_STEPS):
+            if hit and hit.get("box"):
+                break
+            await turn_toward(-SWEEP_STEP_DEG, pose)  # left, like the sweep
+            hit = await vision.seen_now(landmark)
+        if not (hit and hit.get("box")):
+            return f"no {landmark} in sight; searching the usual way"
+        await turn_toward(bearing_deg(hit["box"]), pose)
+        gone = await walk_ahead(LANDMARK_WALK_M, pose)  # it stops where the landmark (or anything) is in the way
+        if rel not in AROUND_WORDS:
+            return f"walked {gone:.1f} m to the {landmark}; looking here"
+        r = await ranges_while_still(robot)
+        left = max(r.get("left", 0.0), r.get("center-left", 0.0))
+        right = max(r.get("right", 0.0), r.get("center-right", 0.0))
+        side = 1.0 if right >= left else -1.0  # + right
+        await turn_toward(side * AROUND_TURN_DEG, pose)
+        past = await walk_ahead(AROUND_M, pose)
+        await turn_toward(-side * AROUND_BACK_DEG, pose)
+        return (f"walked {gone:.1f} m to the {landmark}, went {past:.1f} m round its {'right' if side > 0 else 'left'}"
+                " side and turned to face behind it")
+
     async def job() -> Result:
         pose = DeadReckoning()
         try:
@@ -733,6 +844,9 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
                 return res
             start = robot.now()
             legs = failed = sweeps = 0
+            if landmark and not await vision.seen_now(name):
+                said = await to_landmark(pose)
+                log.info("find %s %s the %s: %s", name, rel, landmark, said)
             while robot.now() - start < max_s:
                 # 1. stop and look
                 end = robot.now() + LOOK_S
@@ -804,7 +918,9 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
             EXPLORING.update(name="", since=0.0)
             raise
 
-    intro = (f"Finding the {name}: I look, then turn a full circle in {SWEEP_STEP_DEG:.0f}-degree steps looking after each,"
+    first = (f"I go to the {landmark} first{', around it,' if rel in AROUND_WORDS else ''} and look for the {name} there"
+             f" (unless I already see it). " if landmark else "")
+    intro = first + (f"Finding the {name}: I look, then turn a full circle in {SWEEP_STEP_DEG:.0f}-degree steps looking after each,"
              f" then roam: the most open direction that leads somewhere new, up to {LEG_M:g} m at a time, for up to"
              f" {max_s:.0f} s in all. Anything in the way stops a leg. When I find it I walk up to it (around things in the way) and beep once there,"
              " and stop right in front of it. You will be told the result." + cannot)
@@ -821,10 +937,12 @@ async def find(robot: Robot, looking_for: str, max_seconds: float = MAX_S_DEFAUL
     " when it finds the thing (a [search result]) and when it gets there. Only when a person asks."
     " If follow mode is on, this ends it: say so first.",
     what=Param("string", "What to find, in a few words: 'the red mug', 'my keys', 'the white container'."),
+    near=Param("string", "Where the person says it is, if they say: 'behind the chair', 'next to the table'. Pupper goes"
+               " to that thing first (around it for behind, past or the other side of) and looks there.", required=False),
     max_seconds=Param("number", f"How long at most, 5 to {MAX_S_LIMIT:g} s (default {MAX_S_DEFAULT:g}); a turn in place is about 20 s of it.", required=False),
 )
-async def find_tool(robot: Robot, what: str, max_seconds: float = MAX_S_DEFAULT) -> Result:
-    return await find(robot, what, max_seconds)
+async def find_tool(robot: Robot, what: str, max_seconds: float = MAX_S_DEFAULT, near: str = "") -> Result:
+    return await find(robot, what, max_seconds, near=near)
 
 
 @tool(

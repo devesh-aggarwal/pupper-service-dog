@@ -230,6 +230,7 @@ class Robot:
         self.following = False
         self.commands: asyncio.Queue = asyncio.Queue()
         self.current: asyncio.Task | None = None
+        self.current_name = ""  # the running job's name ("find bag", "guide to chair"): lab/blind_mode.py's LiDAR watch
         self.busy_until = 0.0  # monotonic time when the queued work should finish
         self.stops = 0  # how many times stop (or the e-stop) has run
         self.worker = asyncio.get_event_loop().create_task(self._run_queue())
@@ -518,6 +519,7 @@ class Robot:
         while True:
             name, job, then = await self.commands.get()
             self._running_job_then = then
+            self.current_name = name
             self.current = asyncio.create_task(job())
             try:
                 res = await self.current
@@ -529,6 +531,7 @@ class Robot:
                 log.exception("%s failed", name)
             finally:
                 self.current = None
+                self.current_name = ""
 
     async def queue(self, name: str, job: Job, seconds: float, *, then) -> Result:
         """Put ``job`` in line behind everything already queued, and return at once.
