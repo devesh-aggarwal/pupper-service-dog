@@ -46,8 +46,8 @@ RIGHT = {"center-right", "right"}
 AHEAD_DEG = 45.0
 FREESPACE_FRESH_S = 2.5  # a depth summary older than this (counting from its frame) is not trusted
 STOP_M = 0.45  # metric posts only: nothing closer than this in the direction of a move
-CAM_HEIGHT_STANDING_M = 0.22  # the camera's height, lying and standing, for the eyes service's
-CAM_HEIGHT_LYING_M = 0.12  # rough metres (not measured; the rules use Lab 5's rows)
+CAM_HEIGHT_STANDING_M = 0.22  # the camera's height, lying and standing, for the eyes service's ground bands (the
+CAM_HEIGHT_LYING_M = 0.12  # grass rule was tuned in the field with these; the measured height is fisheye_geom.CAM_HEIGHT_M)
 # Lab 5's row of a thing's base (0.5 is the horizon, fisheye_geom.STOP_NEARNESS 0.794 is where the
 # Lab 5 follower stops at a person's feet): a base at BLOCK_NEARNESS or lower in the image is in the
 # way. Measured on the robot: a backpack at its feet 0.71, a cable hanging in front 0.74, chairs a metre off 0.54.
@@ -237,12 +237,12 @@ def phone_fresh() -> bool:
 
 def strip_metres(st: dict) -> float:
     """How far a strip is open, metres (inf: nothing seen in it), the way blind_mode.sector_ranges reads it."""
-    import math
+    from fisheye_geom import FAR_M, floor_m
 
     n = st.get("nearness")
-    if n is not None:
-        lat = n * 180.0 - 90.0
-        return float("inf") if lat < 1.0 else 0.22 / math.tan(math.radians(lat))
+    if n is not None:  # Lab 5's row of the nearest base -> metres (the measured camera: fisheye_geom.floor_m)
+        d = floor_m(n)
+        return float("inf") if d >= FAR_M else d
     if st.get("closest_m") is not None:
         return st["closest_m"]
     if st.get("near_frac") is not None and st["near_frac"] >= NEAR_FRAC_BLOCK:

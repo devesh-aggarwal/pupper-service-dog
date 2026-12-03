@@ -58,6 +58,7 @@ ALARM_S = 5.0  # the siren, while the screen flashes; always before the call
 CALLING_SHOW_S = 60.0  # CALLING CONTACT stays on the screen this long
 QUIET_AFTER_OK_S = 300.0  # after "I'm okay", don't check on anyone for this long
 QUIET_AFTER_CALL_S = 120.0
+NO_ANSWER_S = 12.0  # no answer this long after asking (~5 s to say it, then ~7 s): say 911, go get help (0: wait)
 
 SAY_ASK = ("Fall detected! Is everything alright? Do you want me to call your emergency contact?")  # the app speaks it
 ASK = ("[Emergency, from your camera] Someone is lying on the floor and may have fallen; you have walked up to"
@@ -101,6 +102,16 @@ def hold_off(robot: Robot, seconds: float) -> None:
     """No checks for the next ``seconds`` (navigation calls this while it walks a route outdoors)."""
     global _quiet_until
     _quiet_until = max(_quiet_until, robot.now() + seconds)
+
+
+def snap(robot: Robot, kind: str, **fields) -> None:
+    """The camera frame now and a line about it, in the run's log (nav_agent.NAV_LOG: on when robot/start.sh runs it)."""
+    try:
+        import nav_agent  # here: nav_agent imports this module
+
+        nav_agent.NAV_LOG.snap(robot, kind, **fields)
+    except Exception as e:  # never in the way of the emergency
+        log.warning("snapshot %s: %s", kind, e)
 
 
 # ============================================================ what the robot does: watching
@@ -270,17 +281,33 @@ async def approach(robot: Robot, seen: dict) -> str:
 
 ASK_DETAIL = "Is everything alright? Should I call your emergency contact?"
 ALARM_DETAIL = "Help is needed here. Calling their emergency contact."
+NO_ANSWER_SAY = "No response. Calling 911. I'm going to get help."  # the app speaks it
+NO_ANSWER = (f"[Emergency] They didn't answer, so the app just said out loud: \"{NO_ANSWER_SAY}\" Don't"
+             " repeat it or ask them again (911 is only said: nothing is really called). You are going to"
+             " get help now.")
 
 
 async def emergency(robot: Robot, seen: dict) -> None:
-    """Walk up, then ask out loud and wait for their answer (emergency_response); nobody is called on its own."""
-    global _stage
+    """Walk up, then ask out loud and wait for their answer (emergency_response); no answer in NO_ANSWER_S:
+    say it is calling 911 (only said: nothing is called) and go get help."""
+    global _stage, _task
     _stage = "approach"
     EVENTS.emit("collapse", f"someone looks collapsed ({seen.get('why', '')}): going to them")
+    snap(robot, "fall_seen", why=seen.get("why", ""))
     how = await approach(robot, seen)
     log.info("collapse: %s", how)
+    snap(robot, "fall_ask", how=how)
     _stage = "ask"
     show_emergency("FALL DETECTED", ASK_DETAIL, ASK_SHOW_S, siren=False, for_gemini=ASK, say=SAY_ASK)
+    if NO_ANSWER_S <= 0:
+        return
+    await robot.sleep(NO_ANSWER_S)  # an answer meanwhile (emergency_response, go_get_help...) cancels this task
+    snap(robot, "fall_no_answer")
+    show_emergency("CALLING 911", "No response. Pupper is getting help.", 10.0, siren=False, say=NO_ANSWER_SAY,
+                   for_gemini=NO_ANSWER)
+    await robot.sleep(3.0)  # the screen and the words, before it turns away
+    _task = None  # go_get_help cancels _task: not this one, which is running it
+    await go_get_help(robot)
 
 
 async def alarm_then_call(robot: Robot, text: str = "HELP NEEDED") -> None:
@@ -354,6 +381,7 @@ async def call_for_help(robot: Robot, reason: str = "") -> Result:
                             " is coming")
     await _cancel(robot)  # walking up to them or asking: straight to the alarm
     log.info("call for help: %s", reason)
+    snap(robot, "help_call", reason=reason)
     _task = asyncio.ensure_future(alarm_then_call(robot, "HELP NEEDED"))
     await asyncio.sleep(0)  # let it start the siren
     return Result(True, f"the alarm is sounding (about {ALARM_S:.0f} s), then the screen says CALLING CONTACT (only"
@@ -399,6 +427,7 @@ async def _fetch_help(robot: Robot, max_s: float) -> None:
     if robot.stops != stops or BEACON["name"] != vision.STANDING_PERSON:
         return  # stopped, or never got there (the search already said why)
     stop_beacon()
+    snap(robot, "help_found")
     show_emergency("SOMEONE NEEDS HELP", "Someone fell. Please come with me.", 30.0, siren=True, for_gemini=HELP_SAY)
 
 
@@ -446,6 +475,7 @@ async def _lead_back(robot: Robot) -> None:
             return _lead_failed(robot, "I couldn't see the person who fell")
         how = await approach(robot, seen)  # the same careful walk-up as when they fell
         log.info("lead back: %s", how)
+        snap(robot, "lead_back", how=how)
         # Anywhere it still sees them, facing them, counts: the helper can see the person from there.
         if robot.stops != stops or how.startswith(("lost sight", "couldn't turn")):
             return _lead_failed(robot, how.split(";")[0])

@@ -531,9 +531,8 @@ def sector_ranges(strips: list[dict] | None) -> dict[str, float]:
         st = next((s for s in (strips or []) if s["name"] == name), None)
         if st is None:
             out[name] = 0.0 if strips is None else OPEN_M
-        elif st.get("nearness") is not None:  # Lab 5's row of the nearest base: metres for a level camera 0.22 m up
-            lat = st["nearness"] * 180.0 - 90.0
-            out[name] = OPEN_M if lat < 1.0 else min(OPEN_M, 0.22 / math.tan(math.radians(lat)))
+        elif st.get("nearness") is not None:  # Lab 5's row of the nearest base -> metres (the measured camera)
+            out[name] = min(OPEN_M, fisheye_geom.floor_m(st["nearness"]))
         elif st.get("closest_m") is not None:
             out[name] = min(OPEN_M, st["closest_m"])
         elif st.get("near_frac") is not None and st["near_frac"] >= vision.NEAR_FRAC_BLOCK:

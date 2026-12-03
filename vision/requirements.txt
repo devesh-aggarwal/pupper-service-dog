@@ -1,3 +1,3 @@
-numpy
+numpy<2  # the Hailo's Python bindings (python3-hailort 4.20) are built for numpy 1.x: with numpy 2 every detector frame fails
 pillow
 onnxruntime

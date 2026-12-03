@@ -7,8 +7,9 @@ spanning H_FOV_DEG = 220 degrees across and 180 degrees top to bottom, so every 
 (0 at the top = 90 degrees up, 572 at the bottom = 90 degrees down) and every column a longitude.
 Its distance sensor is the row of a thing's bottom edge, where it meets the floor: lower in the
 image is nearer (Lab 5 step 4). STOP_BOTTOM = 454 is the row its follower stops at, measured on
-the robot: a polite distance from a person's feet. Nothing here needs metres or a camera height,
-which is the point: the pitch of the camera and the lens are all inside the calibration.
+the robot: a polite distance from a person's feet. The rules need no metres or camera height,
+which is the point; where metres are wanted (how far a strip is open, dead reckoning), floor_m gives
+them from the camera's measured height and horizon.
 
 This file is the same model without numpy (lab/ runs without it in the desk tests): the inverse
 projection, pixel -> ray, and the ray -> equirectangular row and column.
@@ -18,6 +19,7 @@ projection, pixel -> ray, and the ray -> equirectangular row and column.
   nearness(u_frac, v_frac)    the equirectangular row of a point, as a fraction of IMAGE_HEIGHT
                               (Lab 5's distance sensor; STOP_NEARNESS = 454 / 572)
   bearing_deg(u_frac, ...)    the longitude: degrees right of straight ahead
+  floor_m(row), floor_row(m)  a floor point's row <-> metres from the camera (measured height and horizon)
 """
 
 from __future__ import annotations
@@ -87,18 +89,42 @@ def bearing_deg(u_frac: float, v_frac: float, w: int = FRAME_W, h: int = FRAME_H
     return None if ll is None else ll[1]
 
 
-CAM_HEIGHT_M = 0.22  # only for pushing a row along with the robot's own walking (a proxy, not a measurement)
+# Where the floor really is, measured on the robot on 2026-12-02 (the lens fitted that day), Pupper standing on a
+# level floor: the lens centre is 0.150 m up (5.91 in, by ruler), and a person's toes 0.914 m (3 ft) ahead sit at
+# row 339 of 572, which this lens model calls 16.7 degrees below its horizon. The true angle is
+# atan(0.150 / 0.914) = 9.3 degrees: the model's horizon is 7.4 degrees too high. (The image disc agrees: its
+# centre is at raw row 511 +- 4, not CY = 479, which is 8 degrees in this model.) The rows the rules use
+# (STOP_BOTTOM, SLOWDOWN_PX, vision.BLOCK_NEARNESS) are rows, as in Lab 5, and stay as measured: only the
+# conversions to metres below use these two numbers. Before, they took 0.22 m and no offset, and read 0.91 m as
+# 0.73 m and 2 m as about 1 m.
+CAM_HEIGHT_M = 0.15  # the lens centre above the floor, standing (measured)
+HORIZON_DEG = 7.4  # this model's latitude of the true horizon, standing on a level floor (measured)
+FAR_M = 9.0  # a floor point at or above the horizon, or farther than this, reads as this
+
+
+def floor_m(row: float, cam_height_m: float = CAM_HEIGHT_M) -> float:
+    """Lab 5's row of a point on the floor (a fraction of IMAGE_HEIGHT) -> metres from the camera, along the
+    floor. FAR_M for a row at the horizon or above it."""
+    down = row * 180.0 - 90.0 - HORIZON_DEG  # degrees below the true horizon
+    if down < 0.5:
+        return FAR_M
+    return min(FAR_M, cam_height_m / math.tan(math.radians(down)))
+
+
+def floor_row(distance_m: float, cam_height_m: float = CAM_HEIGHT_M) -> float:
+    """The other way: the row of a floor point distance_m ahead of the camera."""
+    down = math.degrees(math.atan2(cam_height_m, max(distance_m, 0.02)))
+    return (down + HORIZON_DEG + 90.0) / 180.0
 
 
 def row_after_walking(row: float, walked_m: float) -> float:
     """Where a floor point that was at ``row`` sits after the robot walked ``walked_m`` toward it:
-    the row -> a proxy distance for a level camera CAM_HEIGHT_M up -> less the walk -> a row. Dead
-    reckoning for a fix that is a second or two old; the proxy's metres cancel out."""
-    lat = row * 180.0 - 90.0
-    if lat < 1.0:
+    the row -> metres (floor_m) -> less the walk -> a row. Dead reckoning for a fix that is a second or
+    two old."""
+    d = floor_m(row)
+    if d >= FAR_M:
         return row
-    d = max(0.05, CAM_HEIGHT_M / math.tan(math.radians(lat)) - walked_m)
-    return (math.degrees(math.atan2(CAM_HEIGHT_M, d)) + 90.0) / 180.0
+    return floor_row(max(0.05, d - walked_m))
 
 
 def box_nearness(box: list, w: int = FRAME_W, h: int = FRAME_H) -> float | None:

@@ -89,14 +89,15 @@ def frame_point(bearing_deg: float, lat_deg: float) -> tuple[float, float]:
     return project(math.cos(lat) * math.sin(lon), math.sin(lat), math.cos(lat) * math.cos(lon))
 
 
-def floor_lat(distance_m: float, cam_height_m: float = 0.22) -> float:
-    """The latitude of a point on the floor distance_m ahead, for a level camera cam_height_m up."""
-    return math.degrees(math.atan2(cam_height_m, max(distance_m, 0.02)))
+def floor_lat(distance_m: float, cam_height_m: float = fisheye_geom.CAM_HEIGHT_M) -> float:
+    """The lens model's latitude of a point on the floor distance_m ahead, for Pupper's camera as measured
+    (fisheye_geom: the lens cam_height_m up, the model's horizon HORIZON_DEG too high)."""
+    return fisheye_geom.floor_row(distance_m, cam_height_m) * 180.0 - 90.0
 
 
 def row_of(distance_m: float) -> float:
-    """Lab 5's row (nearness) of a floor point distance_m ahead of a level camera 0.22 m up."""
-    return (floor_lat(distance_m) + 90.0) / 180.0
+    """Lab 5's row (nearness) of a floor point distance_m ahead of Pupper's camera."""
+    return fisheye_geom.floor_row(distance_m)
 
 
 def box(cx: float, w: float, h: float, bottom: float = 1.0) -> list[float]:
@@ -357,6 +358,17 @@ async def vision_tests() -> None:
     check("without a measured circle (no eyes service) nothing is filtered",
           vision.counts({"label": "person", "score": 0.96, "box": ghost}))
     vision.VISION.update(time=0.0, detections=[])
+
+    # Rows -> metres, as measured on the robot (2026-12-02): toes 3 ft ahead of the standing camera sat at row 339.
+    m = fisheye_geom.floor_m(339 / 572)
+    check("the measured point: row 339 of 572 is 3 ft (0.914 m) away, within 5 cm", abs(m - 0.914) < 0.05, f"{m:.3f} m")
+    back = [fisheye_geom.floor_m(fisheye_geom.floor_row(d)) for d in (0.3, 0.914, 2.0, 4.0)]
+    check("floor_row and floor_m undo each other", all(abs(x - d) < 0.01 for x, d in zip(back, (0.3, 0.914, 2.0, 4.0))), str(back))
+    check("a row at the horizon or above it reads far, not negative", fisheye_geom.floor_m(0.5) == fisheye_geom.FAR_M)
+    m = fisheye_geom.floor_m(fisheye_geom.row_after_walking(fisheye_geom.floor_row(2.0), 0.5))
+    check("walking 0.5 m toward a point 2 m away leaves it 1.5 m away", abs(m - 1.5) < 0.02, f"{m:.3f} m")
+    check("the rule rows are Lab 5's, unmoved: stop 454 of 572, slow 120 px before it, block 0.68",
+          fisheye_geom.STOP_BOTTOM == 454 and fisheye_geom.SLOWDOWN_PX == 120 and vision.BLOCK_NEARNESS == 0.68)
 
     n = vision.update_freespace([{"name": "center", "closest_m": 0.3}, {"name": "nope", "closest_m": 0.1}, {"bad": 1}], "metric")
     check("update_freespace keeps the good strips and drops the bad", n == 1, str(n))

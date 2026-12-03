@@ -15,7 +15,8 @@ stay() {  # hold the terminal and show tool calls and events live, as run_pupper
   echo "running. Ctrl+C here stops everything (robot/stop.sh)"
   echo "--- live tool calls and events ---"
   # --pid: the viewer ends with this script (background jobs ignore Ctrl+C, so it would hold the terminal)
-  tail -n 0 -F --pid=$$ $LOG/server.log 2>/dev/null | grep --line-buffered -E "server INFO (tool|heard) |robot_api (INFO|WARNING|ERROR)|(events|hearing|vision|collapse) (INFO|WARNING|ERROR)" &
+  # plus every warning and error, from any part of the server (and its HTTP 5xx answers, and tracebacks)
+  tail -n 0 -F --pid=$$ $LOG/server.log 2>/dev/null | grep --line-buffered -E "server INFO (tool|heard) |robot_api INFO|(events|hearing|vision|collapse|haptic_leash) INFO| (WARNING|ERROR|CRITICAL) |^(ERROR|WARNING|CRITICAL):|HTTP/1.1\" 5[0-9][0-9]|^Traceback|^[A-Za-z_.]*(Error|Exception): " &
   wait
 }
 LOG=/tmp/gemini-pupper; mkdir -p $LOG
