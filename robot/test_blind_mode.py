@@ -905,6 +905,205 @@ async def debug_tests() -> None:
     rig.close()
 
 
+class HiddenRoom:
+    """A room with a box in it and a thing hidden behind the box, for find(behind=...). The box blocks both the
+    depth sense (ray casting, metres as the eyes service posts them) and the camera's line of sight. Neither is a
+    detector class, so only Gemma (the eyes' /exists, and its tracking of what walk_up wants) sees them."""
+
+    EDGES = [-80.0, -45.0, -15.0, 15.0, 45.0, 80.0]
+    SEE_M, FOV = 3.0, 80.0
+    BODY_R = 0.15
+    THING_R = 0.08  # how wide the thing is, for what it hides of itself behind the box's edge
+
+    def __init__(self, rig: Rig, x: float, y: float, heading: float, box_rect: tuple, thing: tuple | None,
+                 walls: list | None = None, w: float = 6.0, h: float = 5.0) -> None:
+        self.rig, self.x, self.y, self.heading = rig, x, y, heading  # heading: degrees counter-clockwise from +x
+        x0, y0, x1, y1 = self.rect = box_rect
+        self.box_edges = [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))]
+        self.walls = [((0, 0), (w, 0)), ((w, 0), (w, h)), ((w, h), (0, h)), ((0, h), (0, 0))] + (walls or [])
+        self.thing = thing  # (x, y), or None: nothing behind the box
+        self.clearance = float("inf")  # the closest Pupper's body came to the box or a wall
+        self.asked: list[str] = []
+        self._publish = rig.robot.publish
+        rig.robot.publish = self.publish
+        vision.ask_eyes = self.exists
+        self.sense()
+
+    @staticmethod
+    def hit(px, py, dx, dy, seg) -> float | None:
+        (x1, y1), (x2, y2) = seg
+        ex, ey = x2 - x1, y2 - y1
+        den = dx * ey - dy * ex
+        if abs(den) < 1e-12:
+            return None
+        t = ((x1 - px) * ey - (y1 - py) * ex) / den
+        u = ((x1 - px) * dy - (y1 - py) * dx) / den
+        return t if t > 0 and 0 <= u <= 1 else None
+
+    def ray(self, bearing: float, segs=None) -> float:
+        a = math.radians(self.heading - bearing)
+        dx, dy = math.cos(a), math.sin(a)
+        # The thing itself is left out of the depth: on the robot the depth strip and the thing's box both see its base,
+        # so walk_up's arrival row comes first; a ray to its near surface stopped the walk-up early, a desk artifact.
+        ts = [t for s in (segs if segs is not None else self.walls + self.box_edges)
+              for t in [self.hit(self.x, self.y, dx, dy, s)] if t is not None]
+        return min(ts) if ts else 9.0
+
+    def bearing_to(self, px: float, py: float) -> tuple[float, float]:
+        b = (self.heading - math.degrees(math.atan2(py - self.y, px - self.x)) + 180.0) % 360.0 - 180.0
+        return b, math.hypot(px - self.x, py - self.y)
+
+    def thing_box(self) -> list | None:
+        """The hidden thing's box, when the camera can see it: in range, in the lens, and not behind the box."""
+        if not self.thing:
+            return None
+        b, d = self.bearing_to(*self.thing)
+        if d > self.SEE_M or abs(b) > self.FOV or self.ray(b, self.box_edges + self.walls) < d - self.THING_R:
+            return None
+        hgt = min(0.95, 0.2 / max(d, 0.05))
+        u, v = frame_point(b, floor_lat(d))
+        return box(u, hgt * 0.6, hgt, min(0.99, v))
+
+    def landmark_box(self) -> list | None:
+        """The box's own box: its corners' bearings left to right, its base at its nearest face."""
+        x0, y0, x1, y1 = self.rect
+        bs = [self.bearing_to(cx, cy)[0] for cx, cy in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        if max(abs(b) for b in bs) > self.FOV:
+            return None
+        lo, hi = min(bs), max(bs)
+        centre = (lo + hi) / 2
+        d = self.ray(centre, self.box_edges)
+        if d > self.SEE_M:
+            return None
+        ul = frame_point(lo, floor_lat(d))[0]
+        ur = frame_point(hi, floor_lat(d))[0]
+        v = min(0.99, frame_point(centre, floor_lat(d))[1])
+        return [ul, v - 0.2, ur - ul, 0.2]
+
+    def exists(self, url, path, payload, timeout=0):
+        self.asked.append(payload["name"])
+        found = self.landmark_box() if payload["name"] == "box" else self.thing_box() if payload["name"] == "bag" else None
+        return {"found": found is not None, "source": "gemma", "box": found}
+
+    def gap(self) -> float:
+        best = float("inf")
+        for (x1, y1), (x2, y2) in self.walls + self.box_edges:
+            ex, ey = x2 - x1, y2 - y1
+            t = max(0.0, min(1.0, ((self.x - x1) * ex + (self.y - y1) * ey) / (ex * ex + ey * ey)))
+            best = min(best, math.hypot(self.x - (x1 + t * ex), self.y - (y1 + t * ey)))
+        return best - self.BODY_R
+
+    def sense(self) -> None:
+        strips = {}
+        for name, b0, b1 in zip(vision.STRIPS, self.EDGES[:-1], self.EDGES[1:]):
+            strips[name.replace("-", "_")] = round(min(2.0, min(self.ray(b0 + (b1 - b0) * k / 6) for k in range(7))), 2)
+        depth(**strips)
+        vision.VISION.update(time=0.0, detections=[])
+        b = self.thing_box()
+        if b and blind.WANTED["name"] == "bag":  # the eyes track what walk_up wants
+            blind.update_target("bag", b, 0.8, "gemma")
+
+    def publish(self, topic, msg):
+        self._publish(topic, msg)
+        if topic != "/llm_cmd_vel":
+            return
+        dt = 1.0 / tt.LLM_CMD_RATE
+        vx, wz = msg.linear.x, math.degrees(msg.angular.z)
+        self.heading += wz * dt
+        self.x += vx * math.cos(math.radians(self.heading)) * dt
+        self.y += vx * math.sin(math.radians(self.heading)) * dt
+        self.clearance = min(self.clearance, self.gap())
+        self.sense()
+
+    def close(self) -> None:
+        self.rig.robot.publish = self._publish
+        vision.ask_eyes = no_eyes
+
+
+async def behind_tests() -> None:
+    print("Blind mode F: find(behind=...), a thing hidden behind something: walk around it and look")
+    plan = blind.peek_plan((0.0, 0.0, 0.0), 0.0, 1.0, 0.3)
+    near = lambda p, q: math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-6  # noqa: E731
+    check("peek_plan: a box 1 m ahead, 0.6 m wide: peek spots just past its back, 0.5 m clear of each side",
+          near(plan["left"]["peek"], (1.75, 0.8)) and near(plan["right"]["peek"], (1.75, -0.8))
+          and near(plan["left"]["start"], (0.7, 0.8)) and near(plan["hidden"], (2.0, 0.0)) and near(plan["front"], (0.3, 0.0)),
+          str(plan))
+    plan = blind.peek_plan((1.0, 2.0, 90.0), 90.0, 1.0, 0.3)  # facing +y, the box 90 degrees right: it is at +x
+    check("... in the odometry's frame: facing +y, a box on the right is along +x, and its left side is +y",
+          near(plan["hidden"], (3.0, 2.0)) and near(plan["left"]["peek"], (2.75, 2.8)), str(plan))
+    check("side_order: the side the person named first, else the more open side",
+          blind.side_order({"left": 0.5, "right": 2.0}, "left") == ["left", "right"]
+          and blind.side_order({"left": 0.5, "center-left": 0.6, "right": 2.0, "center-right": 2.0}) == ["right", "left"])
+
+    reset()
+    rig = make_rig()
+    res = await blind.find(rig.ts, "bag", behind="box", side="up")
+    check("side other than left or right is refused with the choices", not res.ok and "'left' or 'right'" in res.message,
+          res.message)
+    res = await blind.find(rig.ts, "the box", behind="a box")
+    check("a thing behind itself is refused with an example", not res.ok and "behind='box'" in res.message, res.message)
+
+    # The scene: Pupper at (1, 2.5) facing +x; a box 0.6 m wide, 0.4 m deep, its front 1 m ahead; the bag 0.5 m behind it
+    BOX = (2.0, 2.2, 2.4, 2.8)
+    reset()
+    room = HiddenRoom(rig, 1.0, 2.5, 0.0, BOX, (2.9, 2.5))
+    check("the scene: from where Pupper stands the bag is hidden, the box is in view",
+          room.thing_box() is None and room.landmark_box() is not None)
+    bearing, dist, half_w = blind.landmark_size(room.landmark_box())
+    check("landmark_size: the box measured from its box: dead ahead, about 1 m, about 0.3 m each side",
+          abs(bearing) < 3 and abs(dist - 1.0) < 0.25 and 0.2 < half_w < 0.45, f"{bearing:+.1f} deg {dist:.2f} m {half_w:.2f} m")
+    before, start = deaf.EVENTS.last_id, len(rig.records)
+    res = await call(rig, "find", what="the bag", behind="the box")
+    room.close()
+    outs = rig.outcomes(start)
+    check("find(what='bag', behind='box'): accepted, and says it walks around the box and looks behind it",
+          res.ok and "behind the box" in res.message and "around" in res.message, res.message)
+    check("... it finds the bag behind the box, from one side, without searching the room",
+          any("found the bag behind the box, from its" in o for o in outs)
+          and not any("searching the room" in e["text"] for e in events_since(before)), str(outs))
+    check("... walks up to it and gets there", any("reached the bag" in o for o in outs), str(outs))
+    check("... ends beside the bag, past the box", math.hypot(room.x - 2.9, room.y - 2.5) < 0.8 and room.x > 2.0,
+          f"at ({room.x:.2f}, {room.y:.2f})")
+    check("... and never came within 10 cm of the box or a wall", room.clearance > 0.1, f"{room.clearance:.2f} m")
+    blind.stop_beacon()
+
+    # The left side blocked (a shelf along it): asked to go left, it is stopped there, comes back round the front, goes right
+    reset()
+    shelf = [((1.4, 3.15), (3.4, 3.15))]
+    room = HiddenRoom(rig, 1.0, 2.5, 0.0, BOX, (2.9, 2.5), walls=shelf)
+    start = len(rig.records)
+    await call(rig, "find", what="bag", behind="box", side="left")
+    room.close()
+    outs = rig.outcomes(start)
+    check("left side blocked: it finds the bag from the right side instead", any("from its right side" in o for o in outs), str(outs))
+    check("... without ever touching the box, the shelf or a wall", room.clearance > 0.05, f"{room.clearance:.2f} m")
+    blind.stop_beacon()
+
+    # Nothing behind the box: it says so, then searches the room as usual
+    reset()
+    room = HiddenRoom(rig, 1.0, 2.5, 0.0, BOX, None)
+    before, start = deaf.EVENTS.last_id, len(rig.records)
+    await call(rig, "find", what="bag", behind="box", max_seconds=60)
+    room.close()
+    outs = rig.outcomes(start)
+    evs = events_since(before)
+    check("no bag behind the box: Gemini hears it looked on both sides and is searching the room",
+          any("no bag behind the box" in e["text"] and "left side" in e["text"] and "right side" in e["text"]
+              and "searching the room" in e["text"] for e in evs), str([e["text"] for e in evs]))
+    check("... and the search ends without a find", any("no bag found" in o for o in outs) and not any("found the bag" in o for o in outs),
+          str(outs))
+
+    # The box isn't in view: no plan, the usual search
+    reset()
+    room = HiddenRoom(rig, 1.0, 2.5, 180.0, BOX, None)  # facing away from it
+    before = deaf.EVENTS.last_id
+    await call(rig, "find", what="bag", behind="box", max_seconds=30)
+    room.close()
+    check("the box out of view: it says it couldn't see it, then searches the room",
+          any("couldn't see the box" in e["text"] for e in events_since(before)))
+    rig.close()
+
+
 async def declaration_tests() -> None:
     print("Blind mode: what Gemini reads")
     rig = make_rig()
@@ -915,7 +1114,7 @@ async def declaration_tests() -> None:
     rig.close()
 
 
-GROUPS = {"vision": vision_tests, "walk": walk_up_tests, "find": find_tests, "beacon": beacon_tests, "debug": debug_tests,
+GROUPS = {"vision": vision_tests, "walk": walk_up_tests, "find": find_tests, "behind": behind_tests, "beacon": beacon_tests, "debug": debug_tests,
           "declarations": declaration_tests}
 
 

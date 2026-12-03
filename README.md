@@ -43,7 +43,8 @@ By voice (or text, with `lab/chat.py`):
 - **Blind mode** (`find`, `beacon`): "where is my cup?", "find my keys". Pupper looks, turns a full
   circle, roams the room if it must, walks up to the thing, and beeps beside it once a second so
   the person can walk to the sound. "Got it" stops the beep. "Beep so I can find you" beeps on its
-  own. See [Blind mode](#blind-mode).
+  own. "There's a bag behind the box in front of you" walks around the box and looks behind it first
+  (`find(what, behind)`). See [Blind mode](#blind-mode).
 - **Collapse watch** (`collapse_watch`, `emergency_response`), on from the start: if the camera
   sees someone collapsed on the floor, Pupper walks up to them and asks out loud, "Fall detected! Is
   everything alright? Do you want me to call your emergency contact?", its screen flashing FALL
@@ -295,7 +296,7 @@ python3 -m pip install --user google-genai pyyaml
 python3 lab/test.py            # every check, on a fake robot: the lab's, then each mode's
 python3 lab/test.py todo9      # one TODO
 python3 lab/test.py deaf       # deaf mode (robot/test_deaf_mode.py)
-python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one group: blind find
+python3 lab/test.py blind      # blind mode (robot/test_blind_mode.py); one group: blind find (or blind behind)
 python3 lab/test.py collapse   # collapse watch (robot/test_collapse.py)
 python3 lab/test.py nav        # navigation (robot/test_navigation.py: a simulated world with obstacles, GPS, routes, a scripted Gemini)
 python3 lab/test.py guide      # guide mode (robot/test_guide.py: a simulated room, and the person on the handle behind Pupper)
@@ -458,6 +459,26 @@ after 10 s without one. Only time spent moving counts against one move's limit (
 standing still to look doesn't, since on the Pi it once used up the whole 18 s and the walk gave up
 2 s in. The whole walk-up, standing included, is capped at 60 s (`WALK_UP_MAX_S`). Each new box is
 logged (`walk-up <thing>: box from gemma, 1.8 s old, now -23 deg ...`) in run_pupper's live view.
+
+**Behind something** (`find(what, behind, side)`). "There's a bag behind the box in front of you, go to it":
+Gemini calls `find(what="bag", behind="box")` (`side="left"`/`"right"` only when the person names one). The
+camera sits 15 cm up, so a box hides what is behind it, and the plain search would steer *away* from the box
+(it is the least open way). Instead Pupper first looks for the box (the detector, else Gemma's `/exists`) and
+measures it from its box: its bearing, its distance (its base's row, `fisheye_geom.floor_m`, else the depth strip
+that way) and its width (its span in degrees at that distance). It pins that on the odometry (`robot_api`'s
+`odom`), since the box leaves the view once Pupper walks round it, and plans waypoints (`peek_plan`): out to the
+side, 0.3 m short of the box's front corner and 0.5 m clear of its edge (`PEEK_SIDE_M`); then past its back
+(the camera sees only the front face, so the box is taken as 0.4 m deep, `LANDMARK_DEPTH_M`, and the peek spot is
+0.35 m past that, so the back corner isn't in the way to the thing). There it turns to face the spot 0.6 m behind
+the box and looks; not seen, it steps 0.4 m further and looks again. It tries the side the person named, else the
+more open one by the depth strips, then the other side, going back the way it came and round the front, never
+across the box. Every step runs the obstacle rule on every tick: something in the way ends that side ("the left
+side was blocked"). Found, the usual walk-up and beep follow. Not behind it on either side (or the box not in
+view), Gemini is told so and the usual search (sweep, roam) runs with the time left. In the desk tests
+(`python3 lab/test.py blind behind`, `HiddenRoom`) Pupper goes round a 0.6 m box 1 m ahead in about 14 s,
+never closer than 0.25 m to it, and with a shelf blocking the named side it comes back round the front and goes
+the other way. Not yet tried on the robot; the distance from a Gemma box's base is the weak part (rough past
+about 2 m), so start with the box 1-1.5 m away.
 
 Close to the thing the eyes give out (it fills the view at the edge of the lens, and Gemma stops
 answering), so the walk-up never walks more than 0.6 m on a box no newer one has replaced
