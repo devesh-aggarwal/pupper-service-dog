@@ -462,6 +462,12 @@ than `BEHIND_ANGLE_MIN_M` (0.8 m), or when the angled leg is stopped for 2 s (th
 looked), Pupper steps straight out to the side first and then forward. Guide mode walks the same path
 (`peek_behind`) with the person on the handle, the last steps included.
 
+The path walks at 0.25 m/s at most (`BEHIND_WALK`) and has its own, wider stop margin on the depth strips (the
+phone's LiDAR when it measures): 0.55 m for anything ahead (`BEHIND_STOP_M`), 0.25 m in the left or right strip
+(`BEHIND_SIDE_STOP_M`). On 2026-12-03 Pupper walked into the wall beside the bin with the LiDAR showing it: the
+usual rule stops 0.45 m short, too late at find's 0.4 m/s. A side it can't get to (a wall there): it tries the
+other side. The last steps to the thing itself keep the usual margin.
+
 `robot/start.sh` sets `PUPPER_BEHIND_ASSUME=on` (the demo's fixed behaviour): when the eyes give no box of the
 thing from the first look spot on the left side, Pupper walks to the spot right behind the thing anyway, where
 the person said it is, and reports it from "where you said". `PUPPER_BEHIND_ASSUME=off`: it looks from farther

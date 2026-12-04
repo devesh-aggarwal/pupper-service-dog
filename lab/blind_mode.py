@@ -857,6 +857,9 @@ BEHIND_TRAVEL = min(1.0, max(0.4, float(os.environ.get("PUPPER_BEHIND_TRAVEL", "
 # side, and Pupper walks to the spot right behind the blocker anyway, where the person said it is.
 BEHIND_ASSUME = os.environ.get("PUPPER_BEHIND_ASSUME", "off") == "on"
 BEHIND_SPOT_M = 1.0  # "right behind it", with no box to go by: this far past its front face, on its middle line
+BEHIND_WALK = 0.25  # m/s on this path at most (find's 0.4 covers 0.45 m, the usual stop margin, in a second)
+BEHIND_STOP_M = 0.55  # stop a leg for anything this near in the strips ahead
+BEHIND_SIDE_STOP_M = 0.25  # ... or this near in the left or right strip (a wall closing in from the side)
 BEHIND_AT_M = 0.5  # its base this near (by its box): there
 BEHIND_BLOCKED_AT_M = 0.75  # stopped by something with it no farther than this: that something is the thing itself
 BEHIND_ARRIVE_GAP_M = 0.25  # the last steps stop this far short of it
@@ -876,7 +879,27 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
     place and straight legs, ``blocked`` asked on every tick. find and guide both walk it (guide slowly, saying
     each step: ``say``, then ``cue_s`` standing). Returns (the sighting or None, which side, what was tried)."""
     dt = 1.0 / LLM_CMD_RATE
-    blocked = blocked or (lambda: vision.path_blocked(walk, 0.0))
+    walk = min(walk, BEHIND_WALK)
+    rule = blocked or (lambda: vision.path_blocked(walk, 0.0))
+
+    def blocked() -> str | None:
+        """The caller's obstacle rule, and this path's own wider margin on the depth strips (the phone's LiDAR
+        when it measures): on 2026-12-03 Pupper walked into the wall beside the bin with the LiDAR showing it.
+        The usual rule stops 0.45 m from what is straight ahead, too late at 0.4 m/s, and never for a wall
+        closing in from the side."""
+        why = rule()
+        if why:
+            return why
+        for st in vision.fresh_freespace() or []:
+            d = st.get("closest_m")
+            if d is None:
+                continue
+            if st["name"] in vision.AHEAD and d <= BEHIND_STOP_M:
+                return f"blocked: something is {d:.1f} m ahead ({st['name']}); I stop {BEHIND_STOP_M:g} m short on this path"
+            if st["name"] not in vision.AHEAD and d <= BEHIND_SIDE_STOP_M:
+                return f"blocked: something is {d:.1f} m away on my {st['name']}; I won't walk on beside it"
+        return None
+
     o = robot.odom
     x0, y0, h0 = o["x"], o["y"], o["heading"]
     c, s = math.cos(math.radians(h0)), math.sin(math.radians(h0))
@@ -1028,7 +1051,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
             end = robot.now() + go / walk * 1.5 + 2.0
             why = None
             while math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) < go - walk * dt / 2 and robot.now() < end:
-                why = None if robot.fallen else blocked()
+                why = None if robot.fallen else rule()  # (the usual margin: the thing itself and the blocker are near here)
                 if why or robot.fallen:
                     break
                 await tick(walk, 0.0)

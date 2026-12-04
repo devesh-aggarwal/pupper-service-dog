@@ -1074,7 +1074,8 @@ class Yard:
     R = 0.35  # the disc's radius: two bins
 
     def __init__(self, rig: Rig, blocker: str, at: tuple, name: str, thing: tuple, heading: float = 0.0, seen_from=None,
-                 decoy: tuple | None = None):
+                 decoy: tuple | None = None, wall_y: float | None = None):
+        self.wall_y, self.max_y = wall_y, 0.0  # a wall along Pupper's left, at this y; the farthest left Pupper got
         self.decoy = decoy  # another thing the detector calls by the same name, somewhere else in the room
         self.rig, self.x, self.y, self.heading = rig, 0.0, 0.0, heading
         self.things = {blocker: at, name: thing}
@@ -1125,7 +1126,11 @@ class Yard:
         self.y += vx * math.sin(math.radians(self.heading)) * dt
         self.nearest = min(self.nearest, math.hypot(self.x - self.things[self.blocker][0], self.y - self.things[self.blocker][1]))
         self.held += cw._quiet_until > self.rig.ts.now()
-        depth()
+        self.max_y = max(self.max_y, self.y)
+        if self.wall_y is not None and abs((self.heading - 90.0 + 180.0) % 360.0 - 180.0) <= 45.0:
+            depth(center=max(0.05, self.wall_y - self.y))  # facing the wall: the depth sense measures it
+        else:
+            depth()
         if self.decoy:  # the detector boxes it whenever it is in the camera's view
             b = (self.heading - math.degrees(math.atan2(self.decoy[1] - self.y, self.decoy[0] - self.x)) + 180.0) % 360.0 - 180.0
             d = math.hypot(self.decoy[0] - self.x, self.decoy[1] - self.y)
@@ -1225,6 +1230,16 @@ async def behind_tests() -> None:
               any("reached the keys" in o for o in out) and k[1] <= 0.5 and math.hypot(y.x - 1.0, y.y + 3.0) > 2.0,
               f"{out}, keys {k[1]:.2f} m, the other {math.hypot(y.x - 1.0, y.y + 3.0):.2f} m")
         see()
+        blind.stop_beacon()
+        rig.close()
+
+        # 2026-12-03 on the robot: a wall 1 m to the left of the bin, the LiDAR showing it, and Pupper walked into it.
+        # The path stops BEHIND_STOP_M short of what is ahead, and then tries the other side.
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(0.85, 0.0), keys=(1.65, 0.0), wall_y=1.0)
+        check("a wall 1 m to the left of the trash cans: Pupper stops at least 0.5 m short of it",
+              y.max_y <= 0.5, f"got to y={y.max_y:.2f} m (the wall is at 1.0), {out[-1][:160]}")
+        check("... and finds the keys from the right side instead", any("from its right side" in o and "reached the keys" in o
+              for o in out), str(out[-2:]))
         blind.stop_beacon()
         rig.close()
 
