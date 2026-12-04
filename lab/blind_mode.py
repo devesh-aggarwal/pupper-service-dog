@@ -930,7 +930,10 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
         dx, dy = robot.odom["x"] - x0, robot.odom["y"] - y0
         return dx * c + dy * s >= face - BEHIND_BESIDE_TOL_M and side * (dy * c - dx * s) >= BEHIND_SIDE_M / 2
 
-    wanted = ask or f"{name} behind the {blocker}"  # what the eyes' tracker (Gemma) is asked to box
+    # What the eyes' tracker (Gemma) is asked to box: the bare name. Asked for "book behind the trash can" from
+    # beside the can, Gemma answered "not in the frame" every time (2026-12-03): seen from there the book isn't
+    # behind anything. Where the box is decides whether it is the one (behind_ok).
+    wanted = name
 
     def behind_ok(side: float, b: list | None) -> bool:
         """Is this box in the space behind the thing: not off toward the front of the room, not far away?"""
