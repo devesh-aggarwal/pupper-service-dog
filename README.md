@@ -440,7 +440,7 @@ the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/b
    phone's LiDAR measures, its middle strip (`range_ahead_m`).
 3. From there, by the odometry (the IMU measures the turns), at 0.25 m/s (`BEHIND_WALK`): walk at a slight
    angle (about 35 degrees) to the spot beside their front-left corner, `BEHIND_SIDE_M` (0.7 m) to the side of
-   their middle, then along their side to 0.5 m past their front, and turn 60 degrees toward them
+   their middle, then along their side to 0.9 m past their front (past their back: at 0.5 m it turned beside the bin and bumped it), and turn 60 degrees toward them
    (`BEHIND_LOOK_TURN_DEG`) to face the space behind them. Starting closer than 0.8 m, or when the angled leg is
    stopped, straight out to the side first, then forward.
 4. From there the usual `find`, exactly as for any thing: look, turn to look, walk up to it and beep once
@@ -595,6 +595,8 @@ USB stream in the app. **Record3D must be on the back (LiDAR) camera**, not the 
 2026-12-03 it was on the front, which sends 640 x 480 depth with no confidence, looking up and back at the wall, and
 the ground came out 1.3 m down. The driver now asks which camera it is and, on the front one, posts nothing and logs
 "Record3D is streaming the iPhone's front (Face ID) camera" (`--once` prints the same); switch the camera in the app.
+`robot/start.sh --no-lidar` (or `./run_pupper.sh --no-lidar`) starts Pupper vision only: the driver is left out and
+Pupper steers and stops by its camera alone, as in Lab 5.
 `robot/start.sh` starts the driver (it waits for the phone; `PUPPER_PHONE=off` skips it;
 log `/tmp/gemini-pupper/phone.log`). Try one frame: `~/.venvs/phone/bin/python vision/phone_depth.py --once`; `--save ~/pupper-logs/phone` also
 keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on real point clouds.

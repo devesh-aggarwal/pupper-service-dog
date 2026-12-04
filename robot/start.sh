@@ -4,6 +4,8 @@
 #                               (its mic and speaker)
 #   robot/start.sh --no-kiosk   without the app on the robot's screen: open it from a laptop
 #                               through an SSH tunnel instead (for debugging)
+#   robot/start.sh --no-lidar   vision only: the iPhone's LiDAR is left out (the same as PUPPER_PHONE=off);
+#                               Pupper steers and stops by its camera alone, as in Lab 5
 # It stays running once everything is up: Ctrl+C (or closing the SSH session) stops everything
 # (robot/stop.sh). PUPPER_DETACH=1 returns right away instead (run_pupper.sh uses it).
 set -uo pipefail
@@ -21,7 +23,13 @@ stay() {  # hold the terminal and show tool calls and events live, as run_pupper
 }
 LOG=/tmp/gemini-pupper; mkdir -p $LOG
 KEY_FILE=${GEMINI_KEY_FILE:-$HOME/.config/gemini-pupper/api_key}
-KIOSK=1; [ "${1:-}" = "--no-kiosk" ] && KIOSK=0  # --kiosk is still accepted: it is the default
+KIOSK=1  # --kiosk is still accepted: it is the default
+for arg in "$@"; do
+  case "$arg" in
+    --no-kiosk) KIOSK=0 ;;
+    --no-lidar) export PUPPER_PHONE=off ;;  # vision only: the phone's LiDAR driver isn't started
+  esac
+done
 free_port() {  # stop whatever is serving port 8000 (an older robot server)
   local pids; pids=$(ss -ltnpH "sport = :8000" 2>/dev/null | grep -oP "pid=\\K[0-9]+" | sort -u)
   [ -n "$pids" ] && kill $pids 2>/dev/null && sleep 1

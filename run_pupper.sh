@@ -1,5 +1,5 @@
 #!/bin/bash
-# One command to run Pupper, on the Pupper:   ./run_pupper.sh [volume 0-100]
+# One command to run Pupper, on the Pupper:   ./run_pupper.sh [volume 0-100] [--no-lidar]
 #
 # Does every setup step for you: puts Node on the PATH, rebuilds the
 # web app if its sources are newer than the build, installs missing Python packages,
@@ -16,6 +16,7 @@ VOLUME=30
 for arg in "$@"; do
   case "$arg" in
     -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-lidar) export PUPPER_PHONE=off ;;  # vision only: without the iPhone's LiDAR
     *[!0-9]*) echo "unknown argument: $arg (volume 0-100)"; exit 2 ;;
     *) VOLUME=$arg ;;
   esac

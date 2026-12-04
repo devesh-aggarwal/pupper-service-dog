@@ -846,6 +846,8 @@ BEHIND_ANGLE_MIN_M = 0.8  # its front nearer than this: step sideways first (a s
 BEHIND_ANGLE_WAIT_S = 2.0  # the angled first leg, stopped this long: step straight out to the side instead
 BEHIND_WAIT_S = 3.0  # a leg with something in the way stands this long for it to move before giving the leg up
 BEHIND_BESIDE_TOL_M = 0.2  # "beside it": no farther short of its front face than this
+BEHIND_PAST_M = 0.9  # find: this far past its front face before turning toward the space behind it. At 0.5 m Pupper
+#   was still beside the bin, turned there and bumped it (2026-12-03): 0.9 m is half a metre past a bin's back
 BEHIND_LOOK_TURN_DEG = 60.0  # from beside it, turn this far toward it to look: at the space behind it, not across the room
 BEHIND_LOOK_S = 12.0  # stand this long at a look spot for a box of the thing (Gemma's tracker needs two frames, ~3 s each)
 BEHIND_VIEW_DEG = 70.0  # a box farther off toward the back than this is something else
@@ -1079,7 +1081,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
         await tell(f"Going around the {blocker} on the {which}. Stay with me.")
         looks = 0
         why = await to_its_side(side)  # to beside its front corner, then along its side
-        for past in BEHIND_STEPS_M:
+        for past in ((BEHIND_PAST_M,) if hand_over else BEHIND_STEPS_M):
             why = why or await go_to(face + past, side * BEHIND_SIDE_M)
             if robot.fallen:
                 return None, which, tried
