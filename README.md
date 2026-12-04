@@ -507,7 +507,9 @@ Close to the thing the eyes give out (it fills the view at the edge of the lens,
 answering), so the walk-up never walks more than 0.6 m on a box no newer one has replaced
 (`BLIND_WALK_M`: it stops and looks), and once the last box put the thing close (its base at the
 slow-down row or lower), a while without a new one (twice the longest recent gap between boxes, 3-10 s: with Gemma on the Pi they come 4-5 s apart) counts as arrived: "it should be right in front of me,
-too close for my eyes to see now", and it beeps. Losing it far away is not an arrival: the walk-up
+too close for my eyes to see now", and it beeps. The same row decides a stop for something in the way: the
+thing close (within about 1 m) and roughly ahead means the thing in the way is the thing itself, "reached";
+farther off it is "stopped on the way". Losing it far away is not an arrival: the walk-up
 searches again by itself once (`RETRIES`) and tells Gemini not to ask the person. `find` runs one
 search at a time: called again while one is running or queued, it says it is already looking (judged
 by the robot's queue, so after a `stop` a new search is fine). The desk tests run on the fake clock

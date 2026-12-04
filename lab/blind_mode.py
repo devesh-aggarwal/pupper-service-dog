@@ -82,8 +82,10 @@ ARRIVED_CARD_S = 15.0
 # at a person's feet; NEAR_NEARNESS is "about there": a thing whose base is this low while the way ahead
 # is blocked at the robot's feet counts as reached. The debug page can move STOP_BOTTOM (lab/debug_view.py).
 ARRIVE_NEARNESS = fisheye_geom.STOP_NEARNESS
-NEAR_NEARNESS = vision.BLOCK_NEARNESS - 0.03
 SLOW_NEARNESS = fisheye_geom.SLOW_NEARNESS
+# "About there" is Lab 5's slow-down row (about 1 m). It was 0.65 (0.4 m): on 2026-12-03 Pupper stopped 0.4 m
+# from the bag for the bag itself, the camera's box put it 0.85 m off, and that was reported as blocked, not reached.
+NEAR_NEARNESS = SLOW_NEARNESS
 ARRIVE_TICKS = 8  # ... for this many ticks in a row (0.4 s): one noisy frame is not an arrival
 SLOW_M = 0.9  # a bottom-unknown target, ranged by its depth strip: half speed from here on
 # How long to stand and wait for the eyes to find the thing at all (Gemma's first box takes 5-8 s, more on the Pi).
