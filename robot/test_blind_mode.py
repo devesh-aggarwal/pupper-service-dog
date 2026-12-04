@@ -1228,6 +1228,18 @@ async def behind_tests() -> None:
         blind.stop_beacon()
         rig.close()
 
+        # The demo's fixed behaviour (robot/start.sh: PUPPER_BEHIND_ASSUME=on): the eyes never box the keys, and Pupper
+        # goes round the left side to the spot right behind the trash cans anyway
+        blind.BEHIND_ASSUME = True
+        rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: False)
+        blind.BEHIND_ASSUME = False
+        k = y.bearing_to("keys")
+        check("with BEHIND_ASSUME and eyes that never see the keys: round the left side to the spot behind the trash cans",
+              any("from its left side (where you said)" in o and "reached the keys" in o for o in out) and k[1] <= 0.7
+              and y.nearest >= 0.5, f"{out}, keys {k[1]:.2f} m, nearest {y.nearest:.2f} m")
+        blind.stop_beacon()
+        rig.close()
+
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(0.85, 0.0), keys=(1.65, 0.0))
         k = y.bearing_to("keys")
         check("starting right in front of the trash cans (0.5 m): out to the side first, then along them, and it finds the keys",

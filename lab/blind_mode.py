@@ -853,6 +853,10 @@ BEHIND_NEAR_M = 1.8  # ... and so is one whose base is farther away than this: b
 # 0.55-0.7 of it; it stopped at the bin's front corner, "beside it" by the odometry). The path's legs are made
 # longer by 1 / this. robot/start.sh sets it for the robot; 1.0 (the fake robot) walks exactly what it is told.
 BEHIND_TRAVEL = min(1.0, max(0.4, float(os.environ.get("PUPPER_BEHIND_TRAVEL", "1.0"))))
+# The demo's fixed behaviour (robot/start.sh turns it on): no box of the thing from the first look spot on the left
+# side, and Pupper walks to the spot right behind the blocker anyway, where the person said it is.
+BEHIND_ASSUME = os.environ.get("PUPPER_BEHIND_ASSUME", "off") == "on"
+BEHIND_SPOT_M = 1.0  # "right behind it", with no box to go by: this far past its front face, on its middle line
 BEHIND_AT_M = 0.5  # its base this near (by its box): there
 BEHIND_BLOCKED_AT_M = 0.75  # stopped by something with it no farther than this: that something is the thing itself
 BEHIND_ARRIVE_GAP_M = 0.25  # the last steps stop this far short of it
@@ -1009,7 +1013,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
             far = fisheye_geom.floor_m(near) if near is not None else 0.6
             heading = o["heading"] - bearing_deg(hit["box"])
         else:  # no box: the spot right behind the blocker's middle
-            wx, wy = x0 + (face + 0.65) * K * c, y0 + (face + 0.65) * K * s
+            wx, wy = x0 + (face + BEHIND_SPOT_M) * K * c, y0 + (face + BEHIND_SPOT_M) * K * s
             far = math.hypot(wx - o["x"], wy - o["y"]) / K
             heading = math.degrees(math.atan2(wy - o["y"], wx - o["x"]))
         await tell(f"I see the {name} behind the {blocker}. A few more steps.")
@@ -1079,6 +1083,9 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
                 await tell(f"Turning {'right' if side > 0 else 'left'} to look behind the {blocker}.")
             hit = await look_across(side)  # a leg that was stopped beside it still ends in a look
             looks += 1
+            if not hit and BEHIND_ASSUME and not robot.fallen:
+                log.info("behind the %s: no box of the %s; going to the spot behind it, where it was said to be", blocker, name)
+                hit = {"source": "where you said", "box": None}
             if hit and not robot.fallen:
                 await close_in(side, hit)
             WANTED.update(name="", since=0.0)

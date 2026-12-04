@@ -462,10 +462,12 @@ than `BEHIND_ANGLE_MIN_M` (0.8 m), or when the angled leg is stopped for 2 s (th
 looked), Pupper steps straight out to the side first and then forward. Guide mode walks the same path
 (`peek_behind`) with the person on the handle, the last steps included.
 
-On the carpet Pupper covers less ground than its speeds say (about 0.55-0.7 of it, from photos of two runs on
-2026-12-03: it stopped at the bin's front corner and faced the bin). `robot/start.sh` sets
-`PUPPER_BEHIND_TRAVEL=0.7`, and the path's legs are made longer by 1 / that (`BEHIND_TRAVEL`); the obstacle rule
-still stops every leg. On a floor where it walks true, start with `PUPPER_BEHIND_TRAVEL=1`.
+`robot/start.sh` sets `PUPPER_BEHIND_ASSUME=on` (the demo's fixed behaviour): when the eyes give no box of the
+thing from the first look spot on the left side, Pupper walks to the spot right behind the thing anyway, where
+the person said it is, and reports it from "where you said". `PUPPER_BEHIND_ASSUME=off`: it looks from farther
+along and from the right side, and says so when it sees nothing. `PUPPER_BEHIND_TRAVEL` (default 1) lengthens the
+legs on a floor where Pupper covers less ground than its speeds say; at 0.7 on 2026-12-03 it walked into the
+wall beside the bin, so it is left at 1.
 
 The left side always comes first. It needs about 1 m of floor beside the thing and 0.5 m behind it; a wall
 1 m behind it is fine. The first version (2026-12-03) stepped 1.2 m to the side at 90 degrees and then 1.9 m
