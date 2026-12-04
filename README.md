@@ -603,9 +603,13 @@ keeps a raw frame (depth, confidence, lens) every 2 s, to tune the thresholds on
 **Mounting it.** Ours is on its side (landscape, since 2026-12-03), 3 cm left of the middle and 8 cm behind the
 front. On its side it sees more: Pupper's body blocks about 15% of the view, the ground is 0.35 m down at 18 deg, and
 all three middle strips are seen (the diagonals 80-100%, enough to count alone). Record3D sends the picture turned
-270 deg then, and `robot/start.sh` fixes that (`PUPPER_PHONE_ROTATION=270`; turned the other way round on its mount it
-would be 90: check with `--rotation auto --once`, which prints the rotation it finds). The old upright setting (0) on
-the phone on its side finds no ground and posts nothing. `robot/fixtures/phone_landscape_2026-12-03.npz` is that
+270 deg then, or 90 turned the other way round on its mount. The driver finds which by itself (`robot/start.sh`:
+`PUPPER_PHONE_ROTATION=auto`, the default; the log says "the picture comes turned 90 deg", and "the phone was turned
+on its mount" if it changes while running). It used to be fixed at 270: on 2026-12-03 the phone was turned to 90, and
+the fixed 270 found no ground, so the LiDAR posted nothing ("ground not found" in `phone.log`) until auto.
+`PUPPER_PHONE_ROTATION=0/90/180/270` still fixes it; check with `--rotation auto --once`, which prints the rotation it
+finds. A wrong fixed rotation finds no ground and posts nothing (never wrong strips).
+`robot/fixtures/phone_turned90_2026-12-03.npz` is the phone turned to 90, for the tests. `robot/fixtures/phone_landscape_2026-12-03.npz` is that
 frame, for the tests. Before, it was upright, and Pupper's own body filled
 the bottom ~60% of its view (5 cm off, where the LiDAR can't measure: it reads that part at 0.42-0.6 m, mostly with
 low confidence). So the driver leaves out every pixel the LiDAR is unsure of or reads under 30 cm in most recent
@@ -632,9 +636,9 @@ and the fisheye's depth (lower priority) fell to one frame every ~10 s, so `guid
 running" and `find` only turned. Now it works on the newest frame at most 5 times a second (`PROCESS_HZ`), at half
 size (`STEP`), keeps last frame's ground while it still fits (`PRIOR_KEEP`: no search), with one maths thread and the
 eyes service's low priority (`nice 10`): about a quarter of the work per frame. The picture's rotation is fixed in
-`robot/start.sh` (`PUPPER_PHONE_ROTATION`, now 270 for the phone on its side): on that run the automatic one once read a wall as the ground
-turned 90 deg and put every obstacle in the wrong strip. Automatic (`auto`) now needs a rotation to win 3 checks in a
-row by 1.5x, and a plane is the ground only with 15% of the points on it.
+`robot/start.sh` only if `PUPPER_PHONE_ROTATION` says so (the default is `auto`): on that run the automatic one once
+read a wall as the ground turned 90 deg and put every obstacle in the wrong strip. Automatic now needs a rotation to
+win 3 checks in a row by 1.5x, and a plane is the ground only with 15% of the points on it.
 
 **The phone is the depth sense while it streams.** The fisheye's depth model (about one frame every 3-5 s on the
 CPU, and over 2.5 s old is never trusted) stands down while the phone posts (`GET /vision` says `phone_live`), which

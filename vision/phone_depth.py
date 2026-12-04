@@ -156,11 +156,13 @@ def orient(pts: np.ndarray) -> tuple[int, tuple[np.ndarray, float] | None]:
         return (last or 0), None
     if last is None:
         ORIENT.update(deg=best[0], ground=best[1], rival=None, wins=0)
+        log.info("the picture comes turned %d deg (found by itself: the ground is below that way)", best[0])
         return best[0], best[1]
     if best[0] != last and (g_last is None or best[2] >= SWITCH_RATIO * g_last[2]):
         ORIENT["wins"] = ORIENT["wins"] + 1 if ORIENT["rival"] == best[0] else 1
         ORIENT["rival"] = best[0]
         if ORIENT["wins"] >= SWITCH_WINS:  # sustained: the phone really was turned on its mount
+            log.info("the phone was turned on its mount: the picture now comes turned %d deg (was %d)", best[0], last)
             ORIENT.update(deg=best[0], ground=best[1], rival=None, wins=0)
             return best[0], best[1]
         ORIENT["frames"] -= 1  # check again next frame, not in ORIENT_EVERY

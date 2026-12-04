@@ -185,7 +185,7 @@ def main() -> int:
           r["strips"] and all(x["closest_m"] >= 1.0 for x in r["strips"].values()), str(r["strips"]))
 
     # ---- a real frame from the robot (2026-12-03): the phone on its side (landscape), which sees more: the body
-    # blocks about 15% of the view (upright, 70-80%), and the picture comes turned 270 deg (start.sh fixes it so)
+    # blocks about 15% of the view (upright, 70-80%), and the picture comes turned 270 deg (found by itself)
     fx = np.load(HERE / "fixtures" / "phone_landscape_2026-12-03.npz")
     body = pd.BodyMask()
     for dd in fx["depths"]:
@@ -198,7 +198,7 @@ def main() -> int:
     pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
     r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m,
                   rotation=270)
-    check("... and with start.sh's fixed 270: the middle three strips all seen, enough each to count alone",
+    check("... and fixed at 270 (PUPPER_PHONE_ROTATION=270): the middle three strips all seen, enough each alone",
           set(r["strips"]) == {"center-left", "center", "center-right"}
           and all(x["cover"] >= vision_cover_alone() for x in r["strips"].values()),
           str({n: x["cover"] for n, x in r["strips"].items()}))
@@ -207,6 +207,36 @@ def main() -> int:
                   rotation=0)
     check("... the old upright setting (0) on the landscape phone: no ground, so nothing posted (never wrong strips)",
           r["ground"] is None and r["strips"] == {}, str(r["ground"]))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+
+    # ---- a real frame (2026-12-03, later): the phone turned on its mount, so the picture comes turned 90 deg. start.sh
+    # had it fixed at 270 for the old mount: no ground, nothing posted, until auto (now start.sh's default)
+    fx = np.load(HERE / "fixtures" / "phone_turned90_2026-12-03.npz")
+    body = pd.BodyMask()
+    for dd in fx["depths"]:
+        m = body.update(dd.astype(np.float32), fx["conf"])
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    auto = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m)
+    check("the phone turned to 90: auto finds it (the ground about 0.33 m down, 11 deg) and posts the middle strips",
+          auto["ground"] is not None and auto["ground"]["rotation"] == 90 and abs(auto["ground"]["height_m"] - 0.33) < 0.05
+          and abs(auto["ground"]["tilt_deg"] - 11) < 5 and set(auto["strips"]) == {"center-left", "center", "center-right"},
+          str(auto["ground"]))
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    r = pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mount=(-0.03, -0.08, 0.0), mask=m,
+                  rotation=270)
+    check("... start.sh's old fixed 270 on it: no ground, nothing posted (the picture showed up sideways)",
+          r["ground"] is None and r["strips"] == {}, str(r["ground"]))
+    landscape = np.load(HERE / "fixtures" / "phone_landscape_2026-12-03.npz")
+    pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
+    lb = pd.BodyMask()
+    for dd in landscape["depths"]:
+        lm = lb.update(dd.astype(np.float32), landscape["conf"])
+    first = pd.strips(landscape["depths"][-1].astype(np.float32), *landscape["lens"], conf=landscape["conf"], mask=lm)
+    turned = [pd.strips(fx["depths"][-1].astype(np.float32), *fx["lens"], conf=fx["conf"], mask=m)
+              for _ in range(pd.ORIENT_EVERY * (pd.SWITCH_WINS + 1))]
+    check("auto, the phone turned on its mount while running (270 -> 90): it follows within a few re-checks, and says so",
+          first["ground"]["rotation"] == 270 and turned[-1]["ground"] is not None and turned[-1]["ground"]["rotation"] == 90,
+          f"{first['ground']} -> {turned[-1]['ground']}")
     pd.ORIENT.update(deg=None, frames=0, ground=None, rival=None, wins=0, fixed=None)
 
     # ---- the phone upright (portrait: 55 deg across), and mounted off Pupper's middle

@@ -107,10 +107,12 @@ if [ "${PUPPER_PHONE:-on}" = "on" ] && [ -x "$PHONE_PY" ] && "$PHONE_PY" -c "imp
   # Where it sits on Pupper, from the fisheye camera at the front (vision/phone_depth.py reads these): our mount,
   # upright, is 3 cm left of the middle and 8 cm behind the front. PUPPER_PHONE_YAW_DEG if it doesn't point ahead.
   export PUPPER_PHONE_RIGHT_M=${PUPPER_PHONE_RIGHT_M:--0.03} PUPPER_PHONE_FORWARD_M=${PUPPER_PHONE_FORWARD_M:--0.08}
-  # On its side (landscape, since 2026-12-03: it sees more), so the picture comes turned 270 deg: fixed (auto turned it
-  # 90 deg on a wall once). Upright it was 0. Pupper's body in the view is learnt (BodyMask); PUPPER_PHONE_MASK_BOTTOM
-  # would also always drop that share of the raw picture's bottom rows (upright only: on its side that's a side).
-  export PUPPER_PHONE_ROTATION=${PUPPER_PHONE_ROTATION:-270}
+  # Which way the picture comes turned is found by itself (auto: the rotation whose ground has the most points), so
+  # the phone can be turned on its mount: on 2026-12-03 it was fixed at 270 for the phone on its side, the phone was
+  # turned to 90, and it found no ground (nothing posted) until auto. PUPPER_PHONE_ROTATION=0/90/180/270 fixes it.
+  # Pupper's body in the view is learnt (BodyMask); PUPPER_PHONE_MASK_BOTTOM would also always drop that share of the
+  # raw picture's bottom rows.
+  export PUPPER_PHONE_ROTATION=${PUPPER_PHONE_ROTATION:-auto}
   setsid nohup "$PHONE_PY" -u $REPO/vision/phone_depth.py > $LOG/phone.log 2>&1 < /dev/null &
   echo "      phone LiDAR: connects to an iPhone streaming over USB (log $LOG/phone.log)"
 fi
