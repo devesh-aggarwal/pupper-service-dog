@@ -31,6 +31,9 @@ ROS="source /opt/ros/jazzy/setup.bash; source $HOME/pupperv3-monorepo/ros2_ws/in
 # Walks stop only for things the detector names (a person, a chair): the depth sense saw obstacles on
 # clear floor (lab/vision.py, USE_DEPTH). PUPPER_DEPTH_OBSTACLES=on robot/start.sh brings it back.
 export PUPPER_DEPTH_OBSTACLES=${PUPPER_DEPTH_OBSTACLES:-off}
+# The path round a thing (find/guide "behind the trash can", lab/blind_mode.py BEHIND_TRAVEL): on the carpet Pupper
+# covers about this share of the distance its speeds say, so the path's legs are made longer by 1 / this.
+export PUPPER_BEHIND_TRAVEL=${PUPPER_BEHIND_TRAVEL:-0.7}
 # Navigation's segmenter, for the grass rule (it never walks onto grass; every other surface is fine).
 # PUPPER_GRASS=off skips it (the eyes service doesn't load it, and the rule is off). The old sidewalk-only
 # rule (walk only where it sees sidewalk) stays off unless PUPPER_SIDEWALK_ONLY=on.

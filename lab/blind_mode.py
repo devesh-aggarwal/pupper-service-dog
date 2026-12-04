@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import random
 import re
 import shutil
@@ -848,6 +849,12 @@ BEHIND_LOOK_S = 12.0  # stand this long at a look spot for a box of the thing (G
 BEHIND_VIEW_DEG = 70.0  # a box farther off toward the back than this is something else
 BEHIND_FRONT_DEG = 30.0  # ... and toward the front (the room Pupper and the person came from), than this
 BEHIND_NEAR_M = 1.8  # ... and so is one whose base is farther away than this: behind the thing is right here
+# On the carpet Pupper covers less ground than the speed it is sent says (2026-12-03, from photos of two runs: about
+# 0.55-0.7 of it; it stopped at the bin's front corner, "beside it" by the odometry). The path's legs are made
+# longer by 1 / this. robot/start.sh sets it for the robot; 1.0 (the fake robot) walks exactly what it is told.
+BEHIND_TRAVEL = min(1.0, max(0.4, float(os.environ.get("PUPPER_BEHIND_TRAVEL", "1.0"))))
+BEHIND_AT_M = 0.5  # its base this near (by its box): there
+BEHIND_BLOCKED_AT_M = 0.75  # stopped by something with it no farther than this: that something is the thing itself
 BEHIND_ARRIVE_GAP_M = 0.25  # the last steps stop this far short of it
 BEHIND_REACH_M = 1.5  # ... and are never longer than this
 
@@ -873,6 +880,8 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
         face = range_ahead_m(blocker)  # its front face, this far ahead
     face = min(max(face, BEHIND_RANGE_M[0]), BEHIND_RANGE_M[1])
     log.info("behind the %s: its front is %.2f m ahead; passing %.1f m to the side of its middle", blocker, face, BEHIND_SIDE_M)
+
+    K = 1.0 / BEHIND_TRAVEL
 
     async def tick(vx: float, wz: float) -> None:
         hold_fall_watch(robot)
@@ -900,6 +909,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
         """Turn to the spot (x ahead, y left of where the path began), then walk straight to it. Something in
         the way: stand up to ``wait`` seconds for it to move (a leg, a gap in the depth sense), then give the leg
         up. None when there, else what stopped the leg."""
+        x, y = x * K, y * K  # (the odometry's metres: see BEHIND_TRAVEL)
         wx, wy = x0 + x * c - y * s, y0 + x * s + y * c
         sx, sy = robot.odom["x"], robot.odom["y"]
         far = math.hypot(wx - sx, wy - sy)
@@ -928,7 +938,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
         """Is Pupper beside the thing or past it (not still in front of it, where the thing hides what is behind
         it and a look across only shows the room)?"""
         dx, dy = robot.odom["x"] - x0, robot.odom["y"] - y0
-        return dx * c + dy * s >= face - BEHIND_BESIDE_TOL_M and side * (dy * c - dx * s) >= BEHIND_SIDE_M / 2
+        return (dx * c + dy * s) / K >= face - BEHIND_BESIDE_TOL_M and side * (dy * c - dx * s) / K >= BEHIND_SIDE_M / 2
 
     # What the eyes' tracker (Gemma) is asked to box: the bare name. Asked for "book behind the trash can" from
     # beside the can, Gemma answered "not in the frame" every time (2026-12-03): seen from there the book isn't
@@ -973,31 +983,73 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
             return None
         return {"source": hit["source"], "box": None} if hit else None
 
+    async def sight(wait_s: float, far_max: float) -> list | None:
+        """Standing: a new box of the thing, about straight ahead and no farther than ``far_max``, or None."""
+        since, end = time.time(), robot.now() + wait_s
+        while robot.now() < end - 1e-6 and not robot.fallen:
+            await tick(0.0, 0.0)
+            boxes = [d["box"] for d in vision.fresh() or [] if vision.matches(name, d["label"])]
+            if TARGET["box"] is not None and TARGET["name"] == wanted and TARGET["time"] >= since:
+                boxes.append(TARGET["box"])
+            for b in boxes:
+                near = fisheye_geom.box_nearness(b)
+                if abs(bearing_deg(b)) <= 45.0 and (near is None or fisheye_geom.floor_m(near) <= far_max):
+                    return b
+        return None
+
     async def close_in(side: float, hit: dict) -> None:
-        """The last steps to the thing just seen behind the blocker: turn to face it and walk up to it, by its
-        box (no box: the spot right behind the blocker's middle). Anything in the way now is the thing itself
-        (or what it leans on): Pupper stops there, and that is arriving. Never the generic walk-up."""
+        """The last steps to the thing just seen behind the blocker, by sight: turn to face its box, walk at most
+        half a metre, look again, until its base is BEHIND_AT_M away. Stopped by something with the thing no
+        farther than BEHIND_BLOCKED_AT_M: that something is the thing, and Pupper is there. Stopped farther away
+        (2026-12-03: the leash in the LiDAR's view, 1.2 m from the bag, was called arriving): it waits and tries
+        again, and says how far short it is if it can't. hit["arrived"], hit["short_m"]. Never the generic walk-up."""
         o = robot.odom
         if hit.get("box"):
             near = fisheye_geom.box_nearness(hit["box"])
             far = fisheye_geom.floor_m(near) if near is not None else 0.6
             heading = o["heading"] - bearing_deg(hit["box"])
-        else:
-            wx, wy = x0 + (face + 0.65) * c, y0 + (face + 0.65) * s
-            far = math.hypot(wx - o["x"], wy - o["y"])
+        else:  # no box: the spot right behind the blocker's middle
+            wx, wy = x0 + (face + 0.65) * K * c, y0 + (face + 0.65) * K * s
+            far = math.hypot(wx - o["x"], wy - o["y"]) / K
             heading = math.degrees(math.atan2(wy - o["y"], wx - o["x"]))
         await tell(f"I see the {name} behind the {blocker}. A few more steps.")
-        await turn_to(heading)
-        go = min(BEHIND_REACH_M, max(0.0, far - BEHIND_ARRIVE_GAP_M))
-        sx, sy = robot.odom["x"], robot.odom["y"]
-        end = robot.now() + go / walk * 1.5 + 2.0
-        while math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) < go - walk * dt / 2 and robot.now() < end:
-            if robot.fallen or blocked():
+        arrived, stuck = False, 0
+        for _ in range(8):
+            await turn_to(heading)
+            if far <= BEHIND_AT_M or robot.fallen:
+                arrived = not robot.fallen
                 break
-            await tick(walk, 0.0)
+            go = min(0.5, far - BEHIND_ARRIVE_GAP_M) * K
+            sx, sy = robot.odom["x"], robot.odom["y"]
+            end = robot.now() + go / walk * 1.5 + 2.0
+            why = None
+            while math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) < go - walk * dt / 2 and robot.now() < end:
+                why = None if robot.fallen else blocked()
+                if why or robot.fallen:
+                    break
+                await tick(walk, 0.0)
+            robot.send_speed(0, 0, 0)
+            far -= math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy) / K
+            if why:
+                if far <= BEHIND_BLOCKED_AT_M:
+                    arrived = True
+                    break
+                stuck += 1
+                log.info("behind the %s: stopped %.2f m from the %s (%s)", blocker, far, name, why.split(";")[0])
+                if stuck >= 3:
+                    break
+            b = await sight(7.0 if hit.get("source") != "detector" else 3.0, far + 0.5)
+            if b is not None:
+                near = fisheye_geom.box_nearness(b)
+                far = fisheye_geom.floor_m(near) if near is not None else min(far, BEHIND_AT_M)
+                heading = robot.odom["heading"] - bearing_deg(b)
+            elif far <= BEHIND_AT_M + 0.1:  # too close for the eyes now
+                arrived = True
+                break
         robot.send_speed(0, 0, 0)
-        hit["walked"] = math.hypot(robot.odom["x"] - sx, robot.odom["y"] - sy)
-        log.info("behind the %s: closed in on the %s: %.2f m of %.2f m", blocker, name, hit["walked"], go)
+        hit["arrived"], hit["short_m"] = arrived, max(0.0, far)
+        log.info("behind the %s: closed in on the %s: %s, about %.2f m from it", blocker, name,
+                 "there" if arrived else "not there", far)
 
     async def to_its_side(side: float) -> str | None:
         """To the spot beside its front corner: straight there at a slight angle. From closer than
@@ -1009,7 +1061,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
                 return why
             log.info("behind the %s: the angled leg was stopped (%s); out to the side first", blocker, why)
         dx, dy = robot.odom["x"] - x0, robot.odom["y"] - y0
-        return await go_to(dx * c + dy * s, side * BEHIND_SIDE_M) or await go_to(face, side * BEHIND_SIDE_M)
+        return await go_to((dx * c + dy * s) / K, side * BEHIND_SIDE_M) or await go_to(face, side * BEHIND_SIDE_M)
 
     tried: list[str] = []
     for side in BEHIND_SIDES:
@@ -1104,6 +1156,10 @@ async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retri
                                                   wz_min=limits.wz_min)
             if robot.fallen:
                 return done(False, FELL_MESSAGE)
+            if hit and not hit.get("arrived"):
+                return done(False, f"I see the {name} behind the {blocker}, from its {which} side, but something is in"
+                                   f" my way: I stopped about {hit['short_m']:.1f} m short of it. Ask the person to"
+                                   " clear the way (the leash, a foot), then call find again")
             if hit:
                 return arrived(f"found the {name} behind the {blocker}, from its {which} side ({hit['source']}), and"
                                f" reached the {name}: it is right in front of me")

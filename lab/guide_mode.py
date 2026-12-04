@@ -571,6 +571,10 @@ async def guide(robot: Robot, what: str, near: str = "") -> Result:
                         return done(False, f"I went to the {landmark} and don't see the {name} {rel} it: I"
                                            f" {' and '.join(tried)}. Ask the person where it is from here",
                                     f"I can't see the {name} behind the {landmark}.")
+                    if not hit.get("arrived"):
+                        return done(False, f"I see the {name} behind the {landmark} but something is in my way: I"
+                                           f" stopped about {hit['short_m']:.1f} m short of it",
+                                    f"I see the {name}, but something is in my way. I've stopped.")
                     # peek_behind has walked the last steps to it too (lead's tracking lost a purse it was beside)
                     ahead = HANDLE_M + blind.BEHIND_ARRIVE_GAP_M
                     return done(True, f"arrived at the {name}: it is straight ahead, {steps_words(ahead)} in front of"

@@ -446,10 +446,12 @@ the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/b
 4. A box counts only if it is behind the thing (`behind_ok`): no more than 30 degrees off toward the front of the
    room, 70 toward the back, and its base within `BEHIND_NEAR_M` (1.8 m). No box, but Gemma answers yes: the keys
    are taken to be right behind the middle of the thing.
-5. Seen: Pupper turns to face it and walks the last steps itself (`close_in`), stopping 0.25 m short or at the
-   first thing in its way, which is the keys themselves (or what they lean on). That is arriving: one beep, the
-   leash's pulses, and collapse watch is on again. The generic walk-up is not used here: on the robot it steered
-   by the detector's backpack, and stopped at the purse as "something low in the way".
+5. Seen: Pupper walks the last steps itself, by sight (`close_in`): it turns to face the box, walks at most
+   half a metre, looks again, until the thing's base is `BEHIND_AT_M` (0.5 m) away. Stopped by something with the
+   thing no farther than 0.75 m: that something is the thing, and Pupper is there. That is arriving: one beep, the
+   leash's pulses, and collapse watch is on again. Stopped farther away (the leash in the LiDAR's view, a foot):
+   it tries again, and after three stops says how far short it is instead of "reached". The generic walk-up is
+   not used here: on the robot it steered by the detector's backpack.
 6. Not seen: back the way it came, and the same on the right side. Still nothing: it says where it looked from,
    and stops (no roaming).
 
@@ -459,6 +461,11 @@ looked for is often what stopped it); stopped while still in front of it, there 
 than `BEHIND_ANGLE_MIN_M` (0.8 m), or when the angled leg is stopped for 2 s (the thing was nearer than it
 looked), Pupper steps straight out to the side first and then forward. Guide mode walks the same path
 (`peek_behind`) with the person on the handle, the last steps included.
+
+On the carpet Pupper covers less ground than its speeds say (about 0.55-0.7 of it, from photos of two runs on
+2026-12-03: it stopped at the bin's front corner and faced the bin). `robot/start.sh` sets
+`PUPPER_BEHIND_TRAVEL=0.7`, and the path's legs are made longer by 1 / that (`BEHIND_TRAVEL`); the obstacle rule
+still stops every leg. On a floor where it walks true, start with `PUPPER_BEHIND_TRAVEL=1`.
 
 The left side always comes first. It needs about 1 m of floor beside the thing and 0.5 m behind it; a wall
 1 m behind it is fine. The first version (2026-12-03) stepped 1.2 m to the side at 90 degrees and then 1.9 m
