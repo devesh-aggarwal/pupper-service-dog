@@ -438,42 +438,20 @@ the trash cans." A fixed routine with no chance in it (`search_behind` in `lab/b
 2. Walk up to the trash cans with the usual walk-up, but stop about `BEHIND_STANDOFF_M` (1 m) in front of them,
    saying nothing and beeping nothing. How far their front face then is comes from their last box and, when the
    phone's LiDAR measures, its middle strip (`range_ahead_m`).
-3. From there, by the odometry (the IMU measures the turns): walk at a slight angle (about 35 degrees) to the
-   spot beside their front-left corner, `BEHIND_SIDE_M` (0.7 m) to the side of their middle, then along their
-   side. 0.5 m past their front, turn 60 degrees toward them (`BEHIND_LOOK_TURN_DEG`) to face the space behind
-   them, and stand up to `BEHIND_LOOK_S` (12 s) for a box of the keys there: the detector's, or the eyes'
-   tracker's (Gemma, asked for "keys behind the trash cans"). Not seen, 0.5 m further and look again.
-4. A box counts only if it is behind the thing (`behind_ok`): no more than 30 degrees off toward the front of the
-   room, 70 toward the back, and its base within `BEHIND_NEAR_M` (1.8 m). No box, but Gemma answers yes: the keys
-   are taken to be right behind the middle of the thing.
-5. Seen: Pupper walks the last steps itself, by sight (`close_in`): it turns to face the box, walks at most
-   half a metre, looks again, until the thing's base is `BEHIND_AT_M` (0.5 m) away. Stopped by something with the
-   thing no farther than 0.75 m: that something is the thing, and Pupper is there. That is arriving: one beep, the
-   leash's pulses, and collapse watch is on again. Stopped farther away (the leash in the LiDAR's view, a foot):
-   it tries again, and after three stops says how far short it is instead of "reached". The generic walk-up is
-   not used here: on the robot it steered by the detector's backpack.
-6. Not seen: back the way it came, and the same on the right side. Still nothing: it says where it looked from,
-   and stops (no roaming).
+3. From there, by the odometry (the IMU measures the turns), at 0.25 m/s (`BEHIND_WALK`): walk at a slight
+   angle (about 35 degrees) to the spot beside their front-left corner, `BEHIND_SIDE_M` (0.7 m) to the side of
+   their middle, then along their side to 0.5 m past their front, and turn 60 degrees toward them
+   (`BEHIND_LOOK_TURN_DEG`) to face the space behind them. Starting closer than 0.8 m, or when the angled leg is
+   stopped, straight out to the side first, then forward.
+4. From there the usual `find`, exactly as for any thing: look, turn to look, walk up to it and beep once
+   (Lab 5's follower does the walk-up). Nothing after the trip round the thing is special.
 
-Something in the way of a leg (the obstacle rule, on every tick): Pupper stands up to `BEHIND_WAIT_S` (3 s) for
-it to move, then gives that leg up. A leg stopped beside the thing still ends in a look from there (the thing
-looked for is often what stopped it); stopped while still in front of it, there is no look. Starting closer
-than `BEHIND_ANGLE_MIN_M` (0.8 m), or when the angled leg is stopped for 2 s (the thing was nearer than it
-looked), Pupper steps straight out to the side first and then forward. Guide mode walks the same path
-(`peek_behind`) with the person on the handle, the last steps included.
-
-The path walks at 0.25 m/s at most (`BEHIND_WALK`) and has its own, wider stop margin on the depth strips (the
-phone's LiDAR when it measures): 0.55 m for anything ahead (`BEHIND_STOP_M`), 0.25 m in the left or right strip
-(`BEHIND_SIDE_STOP_M`). On 2026-12-03 Pupper walked into the wall beside the bin with the LiDAR showing it: the
-usual rule stops 0.45 m short, too late at find's 0.4 m/s. A side it can't get to (a wall there): it tries the
-other side. The last steps to the thing itself keep the usual margin.
-
-`robot/start.sh` sets `PUPPER_BEHIND_ASSUME=on` (the demo's fixed behaviour): when the eyes give no box of the
-thing from the first look spot on the left side, Pupper walks to the spot right behind the thing anyway, where
-the person said it is, and reports it from "where you said". `PUPPER_BEHIND_ASSUME=off`: it looks from farther
-along and from the right side, and says so when it sees nothing. `PUPPER_BEHIND_TRAVEL` (default 1) lengthens the
-legs on a floor where Pupper covers less ground than its speeds say; at 0.7 on 2026-12-03 it walked into the
-wall beside the bin, so it is left at 1.
+The usual obstacle rule stops every leg (a blocked leg waits 3 s for the way to clear). A side Pupper can't get
+to: the right side instead; neither: the usual `find` from where it stands. On 2026-12-03 a wider stop margin
+on the LiDAR's side strips refused both sides of the bin on open floor (the left strip reads 0 m: the mount is
+in it), so the path keeps to the usual rule. Guide mode (`guide`, the person on the handle) walks the same legs
+(`peek_behind`), then looks for a box behind the thing and walks the last steps to it itself (`close_in`);
+`PUPPER_BEHIND_ASSUME=on` (set in `robot/start.sh`) has it go to the spot behind the thing when no box comes.
 
 The left side always comes first. It needs about 1 m of floor beside the thing and 0.5 m behind it; a wall
 1 m behind it is fine. The first version (2026-12-03) stepped 1.2 m to the side at 90 degrees and then 1.9 m

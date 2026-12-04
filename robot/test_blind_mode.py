@@ -1201,8 +1201,8 @@ async def behind_tests() -> None:
         check("find with behind: accepted, and says it goes round the trash cans", res.ok and "behind the trash cans" in res.message
               and "left side" in res.message, res.message)
         check("... it sees the trash cans and walks up to them first", any("I see the trash cans" in o for o in out), str(out))
-        check("... finds the keys behind them, from the left side", any("found the keys behind the trash cans, from its left side" in o
-              for o in out), str(out))
+        check("... goes round their left side, and from there the usual find sees the keys", any("went round the trash cans on its"
+              " left side" in o for o in out) and any("find keys: found the keys" in o for o in out), str(out))
         check("... then walks up to the keys and beeps once there", any("reached the keys" in o and "beeped once" in o for o in out), str(out))
         check("... never touching the trash cans (their edge is 0.35 m from their middle; the keys lie 0.45 m behind it)", y.nearest >= 0.5,
               f"nearest {y.nearest:.2f} m from their middle")
@@ -1233,64 +1233,48 @@ async def behind_tests() -> None:
         blind.stop_beacon()
         rig.close()
 
-        # 2026-12-03 on the robot: a wall 1 m to the left of the bin, the LiDAR showing it, and Pupper walked into it.
-        # The path stops BEHIND_STOP_M short of what is ahead, and then tries the other side.
+        # A wall 1 m to the left of the bin: the obstacle rule stops the leg toward it, and Pupper goes round the right side
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(0.85, 0.0), keys=(1.65, 0.0), wall_y=1.0)
-        check("a wall 1 m to the left of the trash cans: Pupper stops at least 0.5 m short of it",
-              y.max_y <= 0.5, f"got to y={y.max_y:.2f} m (the wall is at 1.0), {out[-1][:160]}")
-        check("... and finds the keys from the right side instead", any("from its right side" in o and "reached the keys" in o
-              for o in out), str(out[-2:]))
-        blind.stop_beacon()
-        rig.close()
-
-        # The demo's fixed behaviour (robot/start.sh: PUPPER_BEHIND_ASSUME=on): the eyes never box the keys, and Pupper
-        # goes round the left side to the spot right behind the trash cans anyway
-        blind.BEHIND_ASSUME = True
-        rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: False)
-        blind.BEHIND_ASSUME = False
-        k = y.bearing_to("keys")
-        check("with BEHIND_ASSUME and eyes that never see the keys: round the left side to the spot behind the trash cans",
-              any("from its left side (where you said)" in o and "reached the keys" in o for o in out) and k[1] <= 0.7
-              and y.nearest >= 0.5, f"{out}, keys {k[1]:.2f} m, nearest {y.nearest:.2f} m")
+        check("a wall 1 m to the left of the trash cans: Pupper stops short of it (the obstacle rule's 0.45 m)",
+              y.max_y <= 0.6, f"got to y={y.max_y:.2f} m (the wall is at 1.0), {out[-1][:160]}")
+        check("... and goes round the right side instead, to the keys", any("on its right side" in o for o in out)
+              and any("reached the keys" in o for o in out), str(out[-3:]))
         blind.stop_beacon()
         rig.close()
 
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(0.85, 0.0), keys=(1.65, 0.0))
         k = y.bearing_to("keys")
         check("starting right in front of the trash cans (0.5 m): out to the side first, then along them, and it finds the keys",
-              any("from its left side" in o for o in out) and any("reached the keys" in o for o in out) and k[1] <= 0.5
+              any("on its left side" in o for o in out) and any("reached the keys" in o for o in out) and k[1] <= 0.5
               and y.nearest >= 0.5, f"{out}, nearest {y.nearest:.2f} m, keys {k[1]:.2f} m")
-        rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: yy < 0)
-        check("keys that can't be seen from the left: it comes back and finds them from the right side",
-              any("from its right side" in o for o in out) and any("reached the keys" in o for o in out), str(out))
-        check("... still clear of the trash cans", y.nearest >= 0.5, f"nearest {y.nearest:.2f} m")
         blind.stop_beacon()
         rig.close()
 
         before = deaf.EVENTS.last_id
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", seen_from=lambda x, yy: False)
-        check("no keys behind them: it says it went round both sides, and stops", any("no keys seen behind the trash cans" in o
-              and "left side" in o and "right side" in o for o in out) and not blind.beaconing(), str(out))
-        check("... and Gemini hears it", any("no keys seen behind" in e.get("for_gemini", "") for e in events_since(before)))
+        check("no keys to be seen: round the trash cans, then the usual find searches from there and says it found none",
+              any("went round the trash cans" in o for o in out) and any("find keys: no keys found" in o for o in out)
+              and not blind.beaconing(), str(out))
+        check("... and Gemini hears it", any("no keys found" in e.get("for_gemini", "") for e in events_since(before)))
         check("... and a new search can start", blind.EXPLORING["name"] == "" and blind.WANTED["name"] == "")
         rig.close()
 
         rig, y, res, out = await behind_run("my keys", say=said)
         check("Gemini drops 'behind' but the person said it: the same routine, from their words",
-              "behind the trash cans" in res.message and any("from its left side" in o for o in out), f"{res.message} {out}")
+              "behind the trash cans" in res.message and any("on its left side" in o for o in out), f"{res.message} {out}")
         check("... the same speeds as when Gemini passed it", y.sent == first, f"{len(y.sent)} vs {len(first)} commands")
         blind.stop_beacon()
         rig.close()
 
         rig, y, res, out = await behind_run("my keys behind the trash cans")
-        check("'behind' inside what: the same routine, looking for 'keys'", any("found the keys behind the trash cans" in o for o in out)
+        check("'behind' inside what: the same routine, looking for 'keys'", any("went round the trash cans" in o for o in out)
               and set(y.asked) <= {"trash cans", "keys", "keys behind the trash cans"}, f"{out} asked {y.asked[:3]}")
         blind.stop_beacon()
         rig.close()
 
         rig, y, res, out = await behind_run("my keys", behind="the trash cans", cans=(-3.0, 0.0), keys=(-3.8, 0.0))
         check("the trash cans behind Pupper: it turns until it sees them, then the same routine",
-              any("found the keys behind the trash cans" in o for o in out) and any("reached the keys" in o for o in out), str(out))
+              any("went round the trash cans" in o for o in out) and any("reached the keys" in o for o in out), str(out))
         blind.stop_beacon()
         rig.close()
     finally:

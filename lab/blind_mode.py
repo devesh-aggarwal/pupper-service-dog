@@ -857,9 +857,7 @@ BEHIND_TRAVEL = min(1.0, max(0.4, float(os.environ.get("PUPPER_BEHIND_TRAVEL", "
 # side, and Pupper walks to the spot right behind the blocker anyway, where the person said it is.
 BEHIND_ASSUME = os.environ.get("PUPPER_BEHIND_ASSUME", "off") == "on"
 BEHIND_SPOT_M = 1.0  # "right behind it", with no box to go by: this far past its front face, on its middle line
-BEHIND_WALK = 0.25  # m/s on this path at most (find's 0.4 covers 0.45 m, the usual stop margin, in a second)
-BEHIND_STOP_M = 0.55  # stop a leg for anything this near in the strips ahead
-BEHIND_SIDE_STOP_M = 0.25  # ... or this near in the left or right strip (a wall closing in from the side)
+BEHIND_WALK = 0.25  # m/s on this path at most (find's 0.4 covers 0.45 m, the obstacle rule's stop margin, in a second)
 BEHIND_AT_M = 0.5  # its base this near (by its box): there
 BEHIND_BLOCKED_AT_M = 0.75  # stopped by something with it no farther than this: that something is the thing itself
 BEHIND_ARRIVE_GAP_M = 0.25  # the last steps stop this far short of it
@@ -869,7 +867,7 @@ BEHIND_REACH_M = 1.5  # ... and are never longer than this
 async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, turn: float, wz_min: float, ask: str = "",
                       say: Callable[[str], None] | None = None, cue_s: float = 0.0,
                       blocked: Callable[[], str | None] | None = None,
-                      face: float | None = None) -> tuple[dict | None, str, list[str]]:
+                      face: float | None = None, hand_over: bool = False) -> tuple[dict | None, str, list[str]]:
     """The fixed path round ``blocker``, from where Pupper stands facing it with its front face D metres ahead
     (range_ahead_m): at a slight angle to the spot beside its front-left corner (BEHIND_SIDE_M to the side of its
     middle), along its side, and BEHIND_STEPS_M past its front turn to face across it and look for ``name``
@@ -881,24 +879,7 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
     dt = 1.0 / LLM_CMD_RATE
     walk = min(walk, BEHIND_WALK)
     rule = blocked or (lambda: vision.path_blocked(walk, 0.0))
-
-    def blocked() -> str | None:
-        """The caller's obstacle rule, and this path's own wider margin on the depth strips (the phone's LiDAR
-        when it measures): on 2026-12-03 Pupper walked into the wall beside the bin with the LiDAR showing it.
-        The usual rule stops 0.45 m from what is straight ahead, too late at 0.4 m/s, and never for a wall
-        closing in from the side."""
-        why = rule()
-        if why:
-            return why
-        for st in vision.fresh_freespace() or []:
-            d = st.get("closest_m")
-            if d is None:
-                continue
-            if st["name"] in vision.AHEAD and d <= BEHIND_STOP_M:
-                return f"blocked: something is {d:.1f} m ahead ({st['name']}); I stop {BEHIND_STOP_M:g} m short on this path"
-            if st["name"] not in vision.AHEAD and d <= BEHIND_SIDE_STOP_M:
-                return f"blocked: something is {d:.1f} m away on my {st['name']}; I won't walk on beside it"
-        return None
+    blocked = rule  # the usual obstacle rule, at this path's slower speed
 
     o = robot.odom
     x0, y0, h0 = o["x"], o["y"], o["heading"]
@@ -1102,6 +1083,9 @@ async def peek_behind(robot: Robot, name: str, blocker: str, *, walk: float, tur
                 return None, which, tried
             if not beside(side):  # stopped before its side: from in front of it there is nothing to look at
                 break
+            if hand_over:  # find: beside it, facing the space behind it; the usual find takes it from here
+                await turn_to(h0 - side * BEHIND_LOOK_TURN_DEG)
+                return {"source": "hand over", "box": None, "hand_over": True}, which, tried
             if looks == 0:
                 await tell(f"Turning {'right' if side > 0 else 'left'} to look behind the {blocker}.")
             hit = await look_across(side)  # a leg that was stopped beside it still ends in a look
@@ -1183,9 +1167,17 @@ async def search_behind(robot: Robot, name: str, blocker: str, stops: int, retri
             if not res.ok:
                 return done(False, res.message)
             hit, which, tried = await peek_behind(robot, name, blocker, walk=speeds.walk, turn=speeds.turn,
-                                                  wz_min=limits.wz_min)
+                                                  wz_min=limits.wz_min, hand_over=True)
             if robot.fallen:
                 return done(False, FELL_MESSAGE)
+            # Round the thing (or as far round it as there was room): from here the usual find, as for any thing:
+            # look, turn to look, walk up to it and beep. Nothing more is special about "behind".
+            robot.send_speed(0, 0, 0)
+            where = f"went round the {blocker} on its {which} side" if hit else f"could not get round the {blocker} ({'; '.join(tried)})"
+            text = f"{where}; now looking for the {name} from here"
+            log.info("behind the %s: %s", blocker, text)
+            await find(robot, name, MAX_S_DEFAULT / 2, retries=retries, again=True, watch_after=watch_after)  # queued right after this job
+            return Result(bool(hit), text)
             if hit and not hit.get("arrived"):
                 return done(False, f"I see the {name} behind the {blocker}, from its {which} side, but something is in"
                                    f" my way: I stopped about {hit['short_m']:.1f} m short of it. Ask the person to"
